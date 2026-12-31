@@ -1,0 +1,102 @@
+namespace vein
+
+/// A small network with every kind of state: momentum, running statistics, a frozen parameter,
+/// dropout and an average.
+priv fn fresh() -> Checkpoint {
+    let rng = std.rand.seeded(31)
+    let p = Params.new()
+    p.add("conv.weight", Dims.of([3, 3, 2, 4]), he(Dims.of([3, 3, 2, 4]), 18, mut rng), .Trained)
+    p.add("bn.weight", Dims.of([4]), Vec.filled<f32>(4, 1.0), .Trained)
+    p.add("bn.bias", Dims.of([4]), Vec.filled<f32>(4, 0.0), .Trained)
+    p.add("bn.running_mean", Dims.of([4]), Vec.filled<f32>(4, 0.0), .Buffer)
+    p.add("bn.running_var", Dims.of([4]), Vec.filled<f32>(4, 1.0), .Buffer)
+    p.add("fc.weight", Dims.of([4, 3]), he(Dims.of([4, 3]), 4, mut rng), .Trained)
+    p.add("fc.bias", Dims.of([3]), [0.1f32, 0.2, 0.3], .Frozen)
+    Checkpoint { params: move p, state: State.new(Rule.adamw(0.01), 0.9) }
+}
+
+priv fn advance(mut c: Checkpoint) -> f32 needs { std.tasks.Tasks } {
+    let n = c.state.optimizer.steps()
+    let rng = std.rand.seeded(std.rand.splitmix_word(99, n))
+    let schedule = Schedule { rate: 0.01, warmup: 3, decay: .Cosine { steps: 20, floor: 0.0001 } }
+    let t = Tape.new()
+    let x = t.input(Dims.of([6, 5, 5, 2]), normal(Dims.of([6, 5, 5, 2]), 1.0, mut rng))
+    let vars = c.params.record(mut t)
+    let w = c.params.weights(vars)
+    let a = t.conv(x, w[0], Weight.none(), Conv.same(3))
+    let b = t.curve(t.batch_norm(a, w[1], w[2], w[3], w[4], BatchNorm {}), .Silu)
+    let d = t.dropout(t.mean(b, [1, 2]), 0.25, mut rng)
+    let loss = t.cross_entropy(t.linear(d, w[5], w[6]), [0, 1, 2, 2, 1, 0], 0.1)
+    t.backward(loss)
+    c.params.keep_stats(t, vars)
+    let g = Grads.new()
+    g.add(t, vars, 1.0)
+    let _ = g.clip(1.0)
+    c.state.optimizer.update(mut c.params, g, schedule.at(n))
+    c.state.average.update(c.params)
+    t.value(loss)[0]
+}
+
+test "a resumed run gives bit-identical weights" {
+    provide { std.tasks.PoolTasks } {
+        let whole = fresh()
+        for _ in 0..24u64 { let _ = advance(mut whole) }
+        // Interrupted at several places, including before the first step.
+        for stop in [0u64, 1, 13] {
+            let half = fresh()
+            for _ in 0..stop { let _ = advance(mut half) }
+            let again = Checkpoint.from_bytes(half.to_bytes()?)?
+            for _ in stop..24 { let _ = advance(mut again) }
+            assert again.to_bytes()? == whole.to_bytes()?
+        }
+        // The state is not trivially equal: training moved everything it should.
+        let start = fresh()
+        for i in 0..start.params.items.len() {
+            let same = start.params.items[i].data == whole.params.items[i].data
+            assert same == (start.params.items[i].role == .Frozen)
+        }
+        assert whole.state.average.params(whole.params).items[0].data != whole.params.items[0].data
+    }
+}
+
+test "every optimiser rule survives a checkpoint" {
+    for r in [Rule.Sgd { momentum: 0.9, nesterov: true, decay: 0.1 }, Rule.Sgd { momentum: 0.0, nesterov: false, decay: 0.0 },
+            Rule.adamw(0.05), Rule.RmsProp { alpha: 0.9, eps: 1.0e-8, momentum: 0.5, decay: 0.2 }] {
+        let c = fresh()
+        c.state.optimizer = Optimizer.new(r)
+        assert Checkpoint.from_bytes(c.to_bytes()?)?.state.optimizer.rule == r
+    }
+}
+
+test "damaged checkpoints are refused without a trap" {
+    provide { std.tasks.PoolTasks } {
+        let c = fresh()
+        for _ in 0..2u64 { let _ = advance(mut c) }
+        let good = vein.io.unseal(c.to_bytes()?)?.to_vec()
+        let rng = std.rand.seeded(8)
+        let refused: u64 = 0
+        for i in 0..400u64 {
+            let bad = good.clone()
+            // Half of the damage is in the metadata and shapes, half anywhere.
+            let limit = if i % 2 == 0 { 2600 } else { bad.len() }
+            for _ in 0..3u64 { bad[rng.below(limit)] = rng.below(256).to_u8() }
+            if i % 5 == 0 { bad.truncate(rng.below(bad.len())) }
+            let got: Result<Checkpoint, Error> = try { Checkpoint.from_bytes(vein.io.seal(bad))? }
+            if got is .Err(_) { refused += 1 }
+        }
+        assert refused > 150
+    }
+}
+
+test "frozen parameters and buffers get no gradient" {
+    provide { std.tasks.PoolTasks } {
+        let c = fresh()
+        let t = Tape.new()
+        let vars = c.params.record(mut t)
+        let w = c.params.weights(vars)
+        let x = t.input(Dims.of([2, 4]), Vec.filled<f32>(8, 1.0))
+        let loss = t.cross_entropy(t.linear(x, w[5], w[6]), [0, 1], 0.0)
+        t.backward(loss)
+        assert t.grad(vars[5]).len() == 12 && t.grad(vars[6]).len() == 0
+    }
+}

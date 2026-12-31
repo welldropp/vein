@@ -1,0 +1,117 @@
+/// What a training run carries besides its network: roles, optimiser state, averaged weights and
+/// the loss scale. Floats are stored bit for bit.
+namespace vein
+
+priv const FIRST: str = "vein.first/"
+priv const SECOND: str = "vein.second/"
+priv const AVERAGE: str = "vein.average/"
+
+/// Everything that changes during training except the parameters.
+pub struct State { pub optimizer: Optimizer, pub average: Average, pub scale: LossScale }
+
+pub fn State.new(rule: Rule, average_decay: f32) -> State requires average_decay >= 0.0 && average_decay < 1.0 {
+    State { optimizer: Optimizer.new(rule), average: Average.new(average_decay), scale: LossScale.new(1.0) }
+}
+
+priv fn put(mut w: vein.io.Writer, prefix: str, name: str, form: Form, data: [f32]) fails { Error } {
+    if data.len() == 0 { return }
+    let (shape, values) = unload(form, data)
+    w.add_f32("$prefix$name", shape, values) catch { _ => fail Error.BadWeights }
+}
+
+/// Writes the parameters and `s`. `forms[i]` is how parameter `i` is laid out in the file.
+priv fn write_state(mut w: vein.io.Writer, s: State, p: Params, forms: [Form]) fails { Error } {
+    let roles = ""
+    for i in 0..p.items.len() {
+        let x = p.items[i]
+        put(mut w, "", x.name, forms[i], x.data)?
+        if i < s.optimizer.first.len() {
+            put(mut w, FIRST, x.name, forms[i], s.optimizer.first[i])?
+            put(mut w, SECOND, x.name, forms[i], s.optimizer.second[i])?
+        }
+        if i < s.average.data.len() { put(mut w, AVERAGE, x.name, forms[i], s.average.data[i])? }
+        roles = "$roles${match x.role { .Trained => "t", .Frozen => "f", .Buffer => "b" }}"
+        // The optimiser goes by position, so the order is stored too.
+        w.metadata("vein.param.$i", x.name)
+    }
+    w.metadata("vein.roles", roles)
+    w.metadata("vein.steps", "${s.optimizer.steps}")
+    w.metadata("vein.rule", rule_text(s.optimizer.rule))
+    w.metadata("vein.average", "${s.average.decay.to_bits()} ${s.average.count}")
+    w.metadata("vein.scale", "${s.scale.factor.to_bits()} ${s.scale.good}")
+}
+
+/// The kind, then each number as the bits of an `f32`.
+priv fn rule_text(r: Rule) -> str {
+    match r {
+        .Sgd { momentum, nesterov, decay } => "sgd ${momentum.to_bits()} ${if nesterov { 1u32 } else { 0u32 }} ${decay.to_bits()} 0",
+        .AdamW { beta1, beta2, eps, decay } => "adamw ${beta1.to_bits()} ${beta2.to_bits()} ${eps.to_bits()} ${decay.to_bits()}",
+        .RmsProp { alpha, eps, momentum, decay } => "rmsprop ${alpha.to_bits()} ${eps.to_bits()} ${momentum.to_bits()} ${decay.to_bits()}",
+    }
+}
+
+priv fn bits(s: str) -> u32 fails { Error } {
+    let n = number(s)?
+    if n > std.u32.MAX.to_u64() { fail Error.BadGraph }
+    n.to_u32()
+}
+
+priv fn read_rule(s: str) -> Rule fails { Error } {
+    let part = std.text.split_whitespace(s)
+    if part.len() != 5 { fail Error.BadGraph }
+    let raw: [u32; 4] = [bits(part[1])?, bits(part[2])?, bits(part[3])?, bits(part[4])?]
+    let a = std.f32.from_bits(raw[0])
+    let b = std.f32.from_bits(raw[1])
+    let c = std.f32.from_bits(raw[2])
+    let d = std.f32.from_bits(raw[3])
+    let kind = part[0].clone()
+    if kind == "sgd" { return Rule.Sgd { momentum: a, nesterov: raw[1] == 1, decay: c } }
+    if kind == "adamw" { return Rule.AdamW { beta1: a, beta2: b, eps: c, decay: d } }
+    if kind == "rmsprop" { return Rule.RmsProp { alpha: a, eps: b, momentum: c, decay: d } }
+    fail Error.BadGraph
+}
+
+priv fn text_of(st: vein.io.Safetensors, key: str) -> str fails { Error } {
+    let .Some(s) = st.metadata(key) else { fail Error.BadGraph }
+    s
+}
+
+/// Tensor `name` in Vein's order if it is there, which must then have the shape `form` says.
+priv fn part(st: vein.io.Safetensors, bytes: [u8], name: str, form: Form) -> Vec<f32> fails { Error } {
+    let .Some(i) = st.find(name) else { return [] }
+    if st.entries[i].shape != file_shape(form) { fail Error.BadShape }
+    let data = st.to_f32(bytes, i) catch { _ => fail Error.BadWeights }
+    from_file(form, move data)
+}
+
+/// Sets the roles of `p`, whose names must be the ones in the file, and reads the rest.
+priv fn read_state(st: vein.io.Safetensors, bytes: [u8], mut p: Params, forms: [Form]) -> State fails { Error } {
+    let roles = text_of(st, "vein.roles")?
+    if roles.len() != p.items.len() { fail Error.BadGraph }
+    let average = std.text.split_whitespace(text_of(st, "vein.average")?)
+    let scale = std.text.split_whitespace(text_of(st, "vein.scale")?)
+    if average.len() != 2 || scale.len() != 2 { fail Error.BadGraph }
+    let decay = std.f32.from_bits(bits(average[0])?)
+    if !(decay >= 0.0 && decay < 1.0) { fail Error.BadGraph }
+    let factor = std.f32.from_bits(bits(scale[0])?)
+    if !(factor >= 1.0 && factor <= 16777216.0) { fail Error.BadGraph }
+    let s = State { optimizer: Optimizer.new(read_rule(text_of(st, "vein.rule")?)?), average: Average.new(decay), scale: LossScale.new(factor) }
+    s.scale.good = bits(scale[1])?
+    if s.scale.good >= 2000 { fail Error.BadGraph }
+    s.optimizer.steps = number(text_of(st, "vein.steps")?)?
+    s.average.count = number(average[1])?
+    let averaged = false
+    for i in 0..p.items.len() {
+        let name = p.items[i].name.clone()
+        if text_of(st, "vein.param.$i")? != name { fail Error.BadGraph }
+        p.items[i].role = match roles[i..i + 1] { "t" => Role.Trained, "f" => Role.Frozen, "b" => Role.Buffer, _ => fail Error.BadGraph }
+        s.optimizer.first.push(part(st, bytes, "$FIRST$name", forms[i])?)
+        s.optimizer.second.push(part(st, bytes, "$SECOND$name", forms[i])?)
+        let mean = part(st, bytes, "$AVERAGE$name", forms[i])?
+        // All parameters have an average or none has.
+        if i > 0 && averaged == mean.is_empty() { fail Error.MissingTensor }
+        averaged = !mean.is_empty()
+        if averaged { s.average.data.push(move mean) }
+    }
+    s
+}

@@ -2,8 +2,8 @@ namespace vis.predict
 
 pub fn classify(weights: [u8], gray: [u8]) -> u64 needs { std.tasks.Tasks } {
     let net = vis.Net.from_bytes(weights)
-    let t = vein.Tape.new()
-    let x = t.leaf(vein.Shape { n: 1, h: 28, w: 28, c: 1 }, vis.batch(gray, [0]))
+    let t = vein.Tape.inference()
+    let x = vis.digits(mut t, vis.batch(gray, [0]))
     let (logits, _) = net.forward(mut t, x)
     vis.argmax(t.value(logits))
 }

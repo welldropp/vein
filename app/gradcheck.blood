@@ -7,13 +7,13 @@ pub fn main() needs { std.sys.Fs } fails { std.sys.IoError } {
         let rng = std.rand.seeded(5)
         let x: Vec<f32> = []
         for _ in 0..8 * 784 { x.push(rng.normal_f32()) }
-        let labels: [u8] = [3, 1, 4, 1, 5, 9, 2, 6]
+        let labels: [u32] = [3, 1, 4, 1, 5, 9, 2, 6]
         let out = net.to_bytes()
         for v in x { out.push_u32_le(v.to_bits()) }
         let t = vein.Tape.new()
-        let input = t.leaf(vein.Shape { n: 8, h: 28, w: 28, c: 1 }, move x)
+        let input = vis.digits(mut t, move x)
         let (logits, vars) = net.forward(mut t, input)
-        let loss = t.cross_entropy(logits, labels)
+        let loss = t.cross_entropy(logits, labels, 0.0)
         t.backward(loss)
         out.push_u32_le(t.value(loss)[0].to_bits())
         for v in vars { for g in t.grad(v) { out.push_u32_le(g.to_bits()) } }

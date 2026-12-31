@@ -1,0 +1,137 @@
+/// Whole networks: `tests/python/test_training.py` compares what these commands write with PyTorch.
+///
+///   parity step   MODEL DATA OUT          one training pass and a gradient step of size 1
+///   parity still  MODEL DATA OUT          the same with fixed batch normalisation
+///   parity tune   MODEL DATA OUT          a new head and adapters, 40 steps
+///   parity run    MODEL DATA OUT FROM TO  steps FROM to TO of a longer run, resumed if FROM > 0
+namespace vein.parity
+
+/// A batch: images `x` and either labels or the weights `mix` of a weighted sum.
+priv struct Batch { x: Vec<f32>, shape: vein.Dims, labels: Vec<u32>, mix: Vec<f32> }
+
+priv fn floats(st: vein.io.Safetensors, file: [u8], name: str) -> Vec<f32> fails { vein.io.Error } {
+    match st.find(name) { .Some(i) => st.to_f32(file, i)?, .None => [] }
+}
+
+priv fn read_batch(file: [u8]) -> Batch fails { vein.io.Error } {
+    let st = vein.io.parse(file)?
+    let .Some(i) = st.find("x") else { fail vein.io.Error.NotFound }
+    let labels: Vec<u32> = []
+    for v in floats(st, file, "labels")? { labels.push(v.to_u32()) }
+    Batch { x: st.to_f32(file, i)?, shape: vein.Dims.of(st.entries[i].shape), labels: move labels, mix: floats(st, file, "mix")? }
+}
+
+/// The network's output for `b` without training.
+priv fn outputs(net: vein.Net, b: Batch) -> Vec<f32> needs { std.tasks.Tasks, vein.CustomBlock } {
+    let t = vein.Tape.inference()
+    let vars = net.params.record(mut t)
+    let x = t.input(b.shape, b.x.clone())
+    let y = net.forward(mut t, x, vars)
+    t.value(y).to_vec()
+}
+
+priv fn one_step(mut net: vein.Net, b: Batch) -> Vec<f32> needs { std.tasks.Tasks, vein.CustomBlock } {
+    let t = vein.Tape.new()
+    let vars = net.params.record(mut t)
+    let x = t.input(b.shape, b.x.clone())
+    let y = net.forward(mut t, x, vars)
+    let out = t.value(y).to_vec()
+    let s = t.shape(y)
+    let weighted = t.mul(y, t.input(s, b.mix.clone()))
+    let loss = t.sum(weighted, [0, 1, 2, 3])
+    t.backward(loss)
+    net.params.keep_stats(t, vars)
+    let g = vein.Grads.new()
+    g.add(t, vars, 1.0)
+    let o = vein.Optimizer.new(.Sgd { momentum: 0.0, nesterov: false, decay: 0.0 })
+    o.update(mut net.params, g, 1.0)
+    out
+}
+
+/// Steps `from` to `to` of a run on half storage. Returns the loss of each.
+priv fn train(mut net: vein.Net, mut s: vein.State, b: Batch, from: u64, to: u64) -> Vec<f32> needs { std.tasks.Tasks, vein.CustomBlock } {
+    let plan = vein.Schedule { rate: 0.01, warmup: 4, decay: .Cosine { steps: 60, floor: 0.0001 } }
+    let losses: Vec<f32> = []
+    for i in from..to {
+        // Noise that depends only on the step's number.
+        let rng = std.rand.seeded(std.rand.splitmix_word(7, i))
+        let x = b.x.clone()
+        for v in mut x { v += 0.02 * rng.normal_f32() }
+        let t = vein.Tape.half()
+        let vars = net.params.record(mut t)
+        let input = t.input(b.shape, move x)
+        let y = net.forward(mut t, input, vars)
+        let flat = t.flatten(y)
+        let loss = t.cross_entropy(flat, b.labels, 0.0)
+        losses.push(t.value(loss)[0])
+        t.backward_scaled(loss, s.scale.scale())
+        net.params.keep_stats(t, vars)
+        let g = vein.Grads.new()
+        g.add(t, vars, 1.0)
+        if s.scale.unscale(mut g) {
+            let _ = g.clip(5.0)
+            s.optimizer.update(mut net.params, g, plan.at(i))
+            s.average.update(net.params)
+        }
+    }
+    losses
+}
+
+priv fn write_floats(path: str, v: [f32]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let out: Vec<u8> = []
+    for x in v { out.push_u32_le(x.to_bits()) }
+    std.sys.Fs.write(path, out)?
+}
+
+priv fn step_of(s: str) -> u64 {
+    let n: u64 = 0
+    let digits: [u8] = s
+    for b in digits { n = n * 10 + (b - '0').to_u64() }
+    n
+}
+
+/// Adapters on every matrix, four classes instead of the old ones; the rest is frozen except
+/// batch normalisation.
+priv fn prepare(mut net: vein.Net) fails { vein.Error } {
+    let rng = std.rand.seeded(3)
+    let _ = net.freeze("")
+    let _ = net.unfreeze("bn")
+    net.new_head(4, mut rng)?
+    assert net.add_lora("", vein.Lora { rank: 4, alpha: 8.0 }, mut rng)? > 0
+}
+
+pub fn whole_networks(args: [str]) needs { std.tasks.Tasks, std.sys.Fs, vein.CustomBlock } fails { std.sys.IoError, vein.io.Error, vein.Error } {
+    let net = vein.Net.load(std.sys.Fs.read(args[1])?)?
+    let b = read_batch(std.sys.Fs.read(args[2])?)?
+    let out = args[3].clone()
+    let kind = args[0].clone()
+    if kind == "step" || kind == "still" {
+        if kind == "still" { for p in mut net.params.items { if p.role == .Buffer { p.role = .Frozen } } }
+        write_floats("$out.values", one_step(mut net, b))?
+        std.sys.Fs.write(out, net.to_bytes(.F32)?)?
+        return
+    }
+    let s = vein.State.new(vein.Rule.adamw(0.01), 0.9)
+    s.scale = vein.LossScale.new(1024.0)
+    if kind == "tune" {
+        prepare(mut net)?
+        write_floats("$out.losses", train(mut net, mut s, b, 0, 40))?
+        write_floats("$out.values", outputs(net, b))?
+        std.sys.Fs.write(out, net.to_bytes(.F32)?)?
+        std.sys.Fs.write("$out.half", net.to_bytes(.F16)?)?
+        std.sys.Fs.write("$out.vein", net.save(s)?)?
+        return
+    }
+    assert kind == "run"
+    let from = step_of(args[4])
+    let to = step_of(args[5])
+    if from == 0 {
+        prepare(mut net)?
+    } else {
+        let (a, c) = vein.Net.resume(std.sys.Fs.read(args[1])?)?
+        net = move a
+        s = move c
+    }
+    let _ = train(mut net, mut s, b, from, to)
+    std.sys.Fs.write(out, net.save(s)?)?
+}

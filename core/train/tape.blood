@@ -1,0 +1,704 @@
+/// A reverse-mode autograd tape over `f32` tensors. Images are NHWC. Blood has no trait objects and
+/// no stored capturing closures, so each recorded step is one variant of the closed `Op` enum.
+///
+/// The same forward code serves both kinds of tape:
+///   Tape.new()        records operations, so `backward` can fill in gradients
+///   Tape.half()       the same, and stores tensors and gradients that are waiting to be read as
+///                     `f16`. Arithmetic stays in `f32`. Use it with `LossScale`.
+///   Tape.inference()  records nothing, borrows weights instead of copying them, turns dropout off
+///                     and makes batch norm use its running statistics
+namespace vein
+
+/// A tensor on one `Tape`.
+@derive(Copy)
+pub struct Var { priv at: u64 }
+
+/// A parameter as an operation sees it: on a training tape it is a `Var`, on an inference tape it
+/// is the caller's own data.
+pub struct Weight { priv var: Var, priv data: Option<[f32]>, priv shape: Dims }
+
+priv const NOWHERE: u64 = std.u64.MAX
+
+/// Stands for a missing bias (or scale).
+pub fn Weight.none() -> Weight { Weight { var: Var { at: NOWHERE }, data: .None, shape: Dims.of([1]) } }
+/// A tensor that is already on a tape, used as a parameter.
+pub fn Weight.of(v: Var) -> Weight from {} { Weight { var: v, data: .None, shape: Dims.of([]) } }
+pub fn Weight.is_none(w: Weight) -> bool { w.var.at == NOWHERE && w.data is .None }
+
+priv enum Op {
+    Leaf,
+    Conv { x: Var, w: Var, b: Var, q: Geometry },
+    ConvTranspose { x: Var, w: Var, b: Var, q: Geometry },
+    Linear { x: Var, w: Var, b: Var },
+    Matmul { x: Var, y: Var },
+    Curve { x: Var, f: Curve },
+    Zip { x: Var, y: Var, f: Arith },
+    Sum { x: Var, axes: Vec<u64>, scale: f32 },
+    Reshape { x: Var },
+    Permute { x: Var, order: Vec<u64> },
+    Concat { xs: Vec<Var>, axis: u64 },
+    Slice { x: Var, axis: u64, from: u64 },
+    Pool { x: Var, p: Pool, v: Cells },
+    Norm { x: Var, w: Var, b: Var, q: NormShape, m: Moments, fixed: bool },
+    Softmax { x: Var },
+    Upsample { x: Var, by: u64, smooth: bool },
+    Boxes { x: Var, slopes: Vec<f32> },
+    Embedding { w: Var, ids: Vec<u32> },
+    Loss { x: Var, f: Loss, target: Vec<f32> },
+    CrossEntropy { x: Var, labels: Vec<u32>, smoothing: f32, probs: Vec<f32> },
+}
+
+/// New running statistics that one training pass worked out for a batch norm layer.
+priv struct Running { mean: Var, var: Var, new_mean: Vec<f32>, new_var: Vec<f32> }
+
+pub struct Tape {
+    priv training: bool
+    priv halve: bool
+    priv shapes: Vec<Dims>
+    priv values: Vec<Vec<f32>>
+    /// Data that moved out of `values` into half the space.
+    priv halves: Vec<Vec<f16>>
+    /// Which entry of `values` holds the data: a reshaped tensor shares its input's.
+    priv store: Vec<u64>
+    priv grads: Vec<Vec<f32>>
+    priv half_grads: Vec<Vec<f16>>
+    /// True if a gradient has to reach this tensor.
+    priv wants: Vec<bool>
+    priv ops: Vec<Op>
+    priv running: Vec<Running>
+    /// Always empty: what a missing weight looks like to a kernel.
+    priv nothing: Vec<f32>
+}
+
+priv fn Tape.start(training: bool, halve: bool) -> Tape {
+    Tape { training, halve, shapes: [], values: [], halves: [], store: [], grads: [], half_grads: [], wants: [], ops: [], running: [], nothing: [] }
+}
+pub fn Tape.new() -> Tape { Tape.start(true, false) }
+pub fn Tape.half() -> Tape { Tape.start(true, true) }
+pub fn Tape.inference() -> Tape { Tape.start(false, false) }
+pub fn Tape.is_training(t: Tape) -> bool { t.training }
+
+pub fn Tape.shape(t: Tape, v: Var) -> Dims { t.shapes[v.at] }
+pub fn Tape.value(t: Tape, v: Var) -> [f32] requires t.halves[t.store[v.at]].is_empty() { t.values[t.store[v.at]].view_of() }
+pub fn Tape.view(t: Tape, v: Var) -> TensorView { TensorView.of(t.value(v), t.shapes[v.at]) }
+/// The gradient of a leaf after `backward`; empty if the loss doesn't depend on it.
+pub fn Tape.grad(t: Tape, v: Var) -> [f32] { t.grads[v.at].view_of() }
+
+/// `Var` has private fields, so only this file can make one that is not on a tape.
+priv fn Tape.wanted(t: Tape, v: Var) -> bool { v.at != NOWHERE && t.wants[v.at] }
+
+priv fn Tape.put(mut t: Tape, shape: Dims, move value: Vec<f32>, wants: bool, move op: Op) -> Var {
+    t.shapes.push(shape)
+    t.values.push(move value)
+    t.halves.push([])
+    t.store.push(t.values.len() - 1)
+    t.grads.push([])
+    t.half_grads.push([])
+    t.wants.push(wants)
+    t.ops.push(move op)
+    Var { at: t.ops.len() - 1 }
+}
+
+/// Data that needs no gradient: images, targets, frozen parameters.
+pub fn Tape.input(mut t: Tape, shape: Dims, move value: Vec<f32>) -> Var requires value.len() == shape.len() {
+    t.put(shape, move value, false, .Leaf)
+}
+
+/// Data whose gradient you want.
+pub fn Tape.leaf(mut t: Tape, shape: Dims, move value: Vec<f32>) -> Var requires value.len() == shape.len() {
+    t.put(shape, move value, t.training, .Leaf)
+}
+
+/// A parameter as an ordinary tensor, for operations that take a `Var`.
+pub fn Tape.var_of(mut t: Tape, w: Weight) -> Var requires !w.is_none() {
+    if w.var.at != NOWHERE { return w.var }
+    t.input(t.shape_of(w), t.look(w).to_vec())
+}
+
+/// The shape of a parameter, wherever its data lives.
+pub fn Tape.shape_of(t: Tape, w: Weight) -> Dims { if w.var.at == NOWHERE { w.shape } else { t.shapes[w.var.at] } }
+
+/// The numbers behind `w`; empty for `Weight.none()`.
+priv fn Tape.look(t: Tape, w: Weight) -> [f32] from { t, w } {
+    if w.var.at != NOWHERE { return t.values[t.store[w.var.at]].view_of() }
+    match w.data { .Some(d) => d, .None => t.nothing.view_of() }
+}
+
+/// Marks a point on the tape for `sweep`.
+pub fn Tape.mark(t: Tape) -> u64 { t.ops.len() }
+
+/// Says that no later operation reads the tensors made since `mark`, except `keep`. An inference
+/// tape frees them, a half tape stores them as `f16`, and a full tape does nothing.
+pub fn Tape.sweep(mut t: Tape, mark: u64, keep: Var) {
+    let kept = t.store[keep.at]
+    for i in mark..t.values.len() { if i != kept { t.put_away(i) } }
+}
+
+/// `sweep` for one tensor, unless `keep` shares its data.
+pub fn Tape.free(mut t: Tape, v: Var, keep: Var) {
+    if t.store[v.at] != t.store[keep.at] { t.put_away(t.store[v.at]) }
+}
+
+priv fn Tape.put_away(mut t: Tape, i: u64) {
+    if !t.training { t.values[i] = []; return }
+    if !t.halve || t.values[i].is_empty() || !t.halves[i].is_empty() { return }
+    if to_half(t.values[i]) is .Some(h) {
+        t.halves[i] = h
+        t.values[i] = []
+    }
+}
+
+/// `x` as `f16`, or `None` if a value is too large for it.
+priv fn to_half(x: [f32]) -> Option<Vec<f16>> {
+    let out = Vec.with_capacity<f16>(x.len())
+    for v in x {
+        if !(v.abs() <= 65504.0) { return .None }
+        out.push(v.to_f16())
+    }
+    .Some(move out)
+}
+
+/// Brings back the data behind `vars`, and returns the places to empty again afterwards.
+priv fn Tape.bring_back(mut t: Tape, vars: [Var]) -> Vec<u64> {
+    let opened: Vec<u64> = []
+    if !t.halve { return opened }
+    for v in vars {
+        if v.at == NOWHERE { continue }
+        let i = t.store[v.at]
+        if t.halves[i].is_empty() || !t.values[i].is_empty() { continue }
+        let full = Vec.with_capacity<f32>(t.halves[i].len())
+        for h in t.halves[i] { full.push(h.to_f32()) }
+        t.values[i] = move full
+        opened.push(i)
+    }
+    opened
+}
+
+/// The gradient of `v` so far, stored in half the space until `wake`.
+priv fn Tape.rest(mut t: Tape, v: Var) {
+    if v.at == NOWHERE || t.grads[v.at].is_empty() || t.ops[v.at] is .Leaf { return }
+    if to_half(t.grads[v.at]) is .Some(h) {
+        t.half_grads[v.at] = h
+        t.grads[v.at] = []
+    }
+}
+
+priv fn Tape.wake(mut t: Tape, v: Var) {
+    if v.at == NOWHERE || t.half_grads[v.at].is_empty() { return }
+    let full = Vec.with_capacity<f32>(t.half_grads[v.at].len())
+    for h in t.half_grads[v.at] { full.push(h.to_f32()) }
+    t.grads[v.at] = move full
+    t.half_grads[v.at] = []
+}
+
+/// Every tensor that `op` reads.
+priv fn inputs_of(op: Op) -> Vec<Var> {
+    match op {
+        .Leaf => [],
+        .Conv { x, w, b, .. } | .ConvTranspose { x, w, b, .. } | .Linear { x, w, b } | .Norm { x, w, b, .. } => [x, w, b],
+        .Matmul { x, y } | .Zip { x, y, .. } => [x, y],
+        .Curve { x, .. } | .Pool { x, .. } | .Loss { x, .. } | .Sum { x, .. } | .Reshape { x } | .Permute { x, .. }
+            | .Slice { x, .. } | .Softmax { x } | .Upsample { x, .. } | .Boxes { x, .. } | .CrossEntropy { x, .. } => [x],
+        .Concat { xs, .. } => xs.clone(),
+        .Embedding { w, .. } => [w],
+    }
+}
+
+/// The tensors whose data the backward pass of operation `me` reads, itself included.
+priv fn needed_by(op: Op, me: Var) -> Vec<Var> {
+    match op {
+        .Conv { x, w, b, .. } | .ConvTranspose { x, w, b, .. } | .Linear { x, w, b } | .Norm { x, w, b, .. } => [x, w, b],
+        .Matmul { x, y } => [x, y],
+        .Zip { x, y, .. } => [x, y, me],
+        .Curve { x, .. } | .Pool { x, .. } => [x, me],
+        .Loss { x, .. } => [x],
+        .Softmax { .. } => [me],
+        _ => [],
+    }
+}
+
+/// Moves the data of `v` out. The tape must not be used after this.
+pub fn Tape.take(mut t: Tape, v: Var) -> Vec<f32> { std.mem.take(mut t.values[t.store[v.at]]) }
+
+/// Bytes of tensor data the tape holds now.
+pub fn Tape.bytes(t: Tape) -> u64 {
+    let n: u64 = 0
+    for v in t.values { n += v.len() * 4 }
+    for v in t.halves { n += v.len() * 2 }
+    for g in t.grads { n += g.len() * 4 }
+    for g in t.half_grads { n += g.len() * 2 }
+    n
+}
+
+/// Two-dimensional convolution. `x` is `[n, h, w, c]`, `w` is `[kh, kw, c / groups, out]` and `b`
+/// is `[out]` or `Weight.none()`. `groups == c` is a depthwise convolution.
+pub fn Tape.conv(mut t: Tape, x: Var, w: Weight, b: Weight, o: Conv) -> Var needs { std.tasks.Tasks }
+    requires o.shape(t.shape(x), t.shape_of(w)) is .Some(_) && (b.is_none() || t.shape_of(b).len() == t.shape_of(w).last())
+{
+    let .Some(q) = geometry_of(o, t.shape(x), t.shape_of(w)) else { return x }
+    let out = conv_forward(q, t.value(x), t.look(w), t.look(b))
+    let wants = t.wanted(x) || t.wanted(w.var) || t.wanted(b.var)
+    t.put(out_shape(q), move out, wants, if wants { .Conv { x, w: w.var, b: b.var, q } } else { .Leaf })
+}
+
+/// The transpose of `conv`, used to enlarge images. `w` is `[kh, kw, out / groups, c]`; `extra` is
+/// PyTorch's `output_padding`.
+pub fn Tape.conv_transpose(mut t: Tape, x: Var, w: Weight, b: Weight, o: Conv, extra: u64) -> Var needs { std.tasks.Tasks }
+    requires o.transposed_shape(t.shape(x), t.shape_of(w), extra) is .Some(_) && (b.is_none() || t.shape_of(b).len() == t.shape_of(w).at(2) * o.groups)
+{
+    let .Some(q) = transposed_of(o, t.shape(x), t.shape_of(w), extra) else { return x }
+    let out = conv_input_grad(q, t.look(w), t.value(x))
+    if !b.is_none() { add_bias(t.look(b), mut out) }
+    let wants = t.wanted(x) || t.wanted(w.var) || t.wanted(b.var)
+    t.put(in_shape(q), move out, wants, if wants { .ConvTranspose { x, w: w.var, b: b.var, q } } else { .Leaf })
+}
+
+/// `x @ w + b` over the last dimension of `x`. `w` is `[in, out]`: PyTorch's weight, transposed.
+pub fn Tape.linear(mut t: Tape, x: Var, w: Weight, b: Weight) -> Var needs { std.tasks.Tasks }
+    requires t.shape(x).rank() > 0 && t.shape_of(w).rank() == 2 && t.shape(x).last() == t.shape_of(w).at(0) && (b.is_none() || t.shape_of(b).len() == t.shape_of(w).at(1))
+{
+    let s = t.shape(x)
+    let k = t.shape_of(w).at(0)
+    let n = t.shape_of(w).at(1)
+    let out = Vec.filled<f32>(s.len() / k * n, 0.0)
+    gemm(false, s.len() / k, n, k, t.value(x), t.look(w), mut out)
+    if !b.is_none() { add_bias(t.look(b), mut out) }
+    let wants = t.wanted(x) || t.wanted(w.var) || t.wanted(b.var)
+    t.put(s.with(s.rank() - 1, n), move out, wants, if wants { .Linear { x, w: w.var, b: b.var } } else { .Leaf })
+}
+
+/// Matrix product of the last two dimensions, with broadcasting over the others.
+pub fn Tape.matmul(mut t: Tape, x: Var, y: Var) -> Var needs { std.tasks.Tasks } {
+    let out = t.view(x).matmul(t.view(y))
+    let wants = t.wanted(x) || t.wanted(y)
+    let shape = out.shape()
+    t.put(shape, out.into_data(), wants, if wants { .Matmul { x, y } } else { .Leaf })
+}
+
+/// Applies `f` to every element.
+pub fn Tape.curve(mut t: Tape, x: Var, f: Curve) -> Var needs { std.tasks.Tasks } {
+    let out = curve_forward(f, t.value(x))
+    let wants = t.wanted(x)
+    t.put(t.shape(x), move out, wants, if wants { .Curve { x, f } } else { .Leaf })
+}
+pub fn Tape.relu(mut t: Tape, x: Var) -> Var needs { std.tasks.Tasks } { t.curve(x, .Relu) }
+
+priv fn Tape.zip(mut t: Tape, x: Var, y: Var, f: Arith) -> Var {
+    let out = t.view(x).zip(t.view(y), f)
+    let wants = t.wanted(x) || t.wanted(y)
+    let shape = out.shape()
+    t.put(shape, out.into_data(), wants, if wants { .Zip { x, y, f } } else { .Leaf })
+}
+/// `x + y` with broadcasting: a residual connection when the shapes are equal.
+pub fn Tape.add(mut t: Tape, x: Var, y: Var) -> Var { t.zip(x, y, .Add) }
+pub fn Tape.sub(mut t: Tape, x: Var, y: Var) -> Var { t.zip(x, y, .Sub) }
+pub fn Tape.mul(mut t: Tape, x: Var, y: Var) -> Var { t.zip(x, y, .Mul) }
+pub fn Tape.div(mut t: Tape, x: Var, y: Var) -> Var { t.zip(x, y, .Div) }
+
+priv fn Tape.reduce(mut t: Tape, x: Var, axes: [u64], scale: f32) -> Var {
+    let out = t.view(x).sum(axes)
+    let shape = out.shape()
+    let data = out.into_data()
+    if scale != 1.0 { scale_run(mut data, scale) }
+    let wants = t.wanted(x)
+    t.put(shape, move data, wants, if wants { .Sum { x, axes: axes.to_vec(), scale } } else { .Leaf })
+}
+/// Sums over `axes` and removes them.
+pub fn Tape.sum(mut t: Tape, x: Var, axes: [u64]) -> Var { t.reduce(x, axes, 1.0) }
+/// Averages over `axes` and removes them.
+pub fn Tape.mean(mut t: Tape, x: Var, axes: [u64]) -> Var {
+    let count: u64 = 1
+    for a in axes { count = count * t.shape(x).at(a) }
+    t.reduce(x, axes, 1.0 / count.to_f32())
+}
+
+/// The same data under another shape. Nothing is copied.
+pub fn Tape.reshape(mut t: Tape, x: Var, shape: Dims) -> Var requires shape.len() == t.shape(x).len() {
+    let from = t.store[x.at]
+    let wants = t.wanted(x)
+    let v = t.put(shape, [], wants, if wants { .Reshape { x } } else { .Leaf })
+    t.store[v.at] = from
+    v
+}
+/// Keeps the first dimension and joins the rest.
+pub fn Tape.flatten(mut t: Tape, x: Var) -> Var requires t.shape(x).rank() > 0 {
+    let s = t.shape(x)
+    t.reshape(x, Dims.of([s.at(0), s.len() / s.at(0)]))
+}
+
+/// Reorders the dimensions: dimension `i` of the result is dimension `order[i]` of `x`.
+pub fn Tape.permute(mut t: Tape, x: Var, order: [u64]) -> Var {
+    let out = t.view(x).permute(order).to_tensor()
+    let shape = out.shape()
+    let wants = t.wanted(x)
+    t.put(shape, out.into_data(), wants, if wants { .Permute { x, order: order.to_vec() } } else { .Leaf })
+}
+
+/// Elements `from..to` along `axis`.
+pub fn Tape.slice(mut t: Tape, x: Var, axis: u64, from: u64, to: u64) -> Var {
+    let out = t.view(x).slice(axis, from, to, 1).to_tensor()
+    let shape = out.shape()
+    let wants = t.wanted(x)
+    t.put(shape, out.into_data(), wants, if wants { .Slice { x, axis, from } } else { .Leaf })
+}
+
+/// Joins tensors along `axis`; every other dimension must match.
+pub fn Tape.concat(mut t: Tape, xs: [Var], axis: u64) -> Var requires xs.len() > 0 && axis < t.shape(xs[0]).rank() {
+    let first = t.shape(xs[0])
+    let total: u64 = 0
+    let wants = false
+    for x in xs {
+        let s = t.shape(x)
+        assert s.rank() == first.rank() && s.with(axis, first.at(axis)) == first
+        total += s.at(axis)
+        if t.wanted(x) { wants = true }
+    }
+    let shape = first.with(axis, total)
+    let (outer, inner) = around(shape, axis)
+    let out = Vec.with_capacity<f32>(shape.len())
+    for r in 0..outer { for x in xs {
+        let run = t.shape(x).at(axis) * inner
+        push_run(mut out, t.value(x)[r * run..(r + 1) * run])
+    } }
+    t.put(shape, move out, wants, if wants { .Concat { xs: xs.to_vec(), axis } } else { .Leaf })
+}
+
+priv fn push_run(mut out: Vec<f32>, xs: [f32]) { for x in xs { out.push(x) } }
+
+/// The number of elements before and after `axis`.
+priv fn around(s: Dims, axis: u64) -> (u64, u64) {
+    let outer: u64 = 1
+    for i in 0..axis { outer = outer * s.at(i) }
+    (outer, s.len() / outer / s.at(axis))
+}
+
+/// Maximum or average pooling.
+pub fn Tape.pool(mut t: Tape, x: Var, p: Pool, v: Cells) -> Var needs { std.tasks.Tasks } requires v.shape(t.shape(x)) is .Some(_) {
+    let s = t.shape(x)
+    let d = v.shape(s) ?? s
+    let out = pool_forward(p, v, s, d, t.value(x))
+    let wants = t.wanted(x)
+    t.put(d, move out, wants, if wants { .Pool { x, p, v } } else { .Leaf })
+}
+/// Makes an `[n, h, w, c]` image `by` times larger: nearest pixel, or bilinear if `smooth`
+/// (PyTorch's `align_corners=False`).
+pub fn Tape.upsample(mut t: Tape, x: Var, by: u64, smooth: bool) -> Var
+    requires t.shape(x).rank() == 4 && by > 0 && by <= 64
+{
+    let s = t.shape(x)
+    let one = image_of(s)
+    let d = Dims.of([s.at(0), s.at(1) * by, s.at(2) * by, s.at(3)])
+    let out = Vec.filled<f32>(d.len(), 0.0)
+    if smooth { bilinear(t.value(x), one, s.at(0), by, mut out) } else { nearest(t.value(x), one, s.at(0), by, mut out) }
+    let wants = t.wanted(x)
+    t.put(d, move out, wants, if wants { .Upsample { x, by, smooth } } else { .Leaf })
+}
+
+/// 2x2 maximum pooling, stride 2.
+pub fn Tape.max_pool2(mut t: Tape, x: Var) -> Var needs { std.tasks.Tasks } {
+    t.pool(x, .Max, Cells.square(2, 2, 0))
+}
+
+priv fn fits(t: Tape, w: Weight, c: u64) -> bool { w.is_none() || t.shape_of(w).len() == c }
+
+priv fn Tape.norm(mut t: Tape, x: Var, w: Weight, b: Weight, q: NormShape, move m: Moments, fixed: bool) -> Var needs { std.tasks.Tasks } {
+    let out = normalise(q, t.value(x), m, t.look(w), t.look(b))
+    let wants = t.wanted(x) || t.wanted(w.var) || t.wanted(b.var)
+    t.put(t.shape(x), move out, wants, if wants { .Norm { x, w: w.var, b: b.var, q, m: move m, fixed } } else { .Leaf })
+}
+
+/// Normalises the last dimension of every row, as `torch.nn.LayerNorm(c)` does.
+pub fn Tape.layer_norm(mut t: Tape, x: Var, w: Weight, b: Weight, eps: f32) -> Var needs { std.tasks.Tasks }
+    requires t.shape(x).rank() > 0 && fits(t, w, t.shape(x).last()) && fits(t, b, t.shape(x).last())
+{
+    let c = t.shape(x).last()
+    let q = NormShape { n: t.shape(x).len() / c, p: 1, c, groups: 1 }
+    t.norm(x, w, b, q, spread_of(q, t.value(x), eps), false)
+}
+
+/// Divides every row by the root of its mean square, as `torch.nn.RMSNorm(c)` does.
+pub fn Tape.rms_norm(mut t: Tape, x: Var, w: Weight, eps: f32) -> Var needs { std.tasks.Tasks }
+    requires t.shape(x).rank() > 0 && fits(t, w, t.shape(x).last())
+{
+    let c = t.shape(x).last()
+    let q = NormShape { n: t.shape(x).len() / c, p: 1, c, groups: 1, centred: false }
+    t.norm(x, w, Weight.none(), q, spread_of(q, t.value(x), eps), false)
+}
+
+/// Normalises groups of channels within each sample. Channels are the last dimension.
+pub fn Tape.group_norm(mut t: Tape, x: Var, w: Weight, b: Weight, groups: u64, eps: f32) -> Var needs { std.tasks.Tasks }
+    requires t.shape(x).rank() > 1 && groups > 0 && t.shape(x).last() % groups == 0 && fits(t, w, t.shape(x).last()) && fits(t, b, t.shape(x).last())
+{
+    let s = t.shape(x)
+    let q = NormShape { n: s.at(0), p: s.len() / s.at(0) / s.last(), c: s.last(), groups }
+    t.norm(x, w, b, q, spread_of(q, t.value(x), eps), false)
+}
+
+/// `momentum` is the share of the new batch in the running statistics. `frozen` uses the running
+/// statistics on a training tape too, for fine-tuning with small batches.
+@derive(Copy, Eq, Show)
+pub struct BatchNorm { pub momentum: f32 = 0.1, pub eps: f32 = 1.0e-5, pub frozen: bool = false }
+
+/// Normalises each channel over the batch. `mean` and `variance` are the running statistics. A
+/// training tape works out their next values, which `Params.keep_stats` stores.
+pub fn Tape.batch_norm(mut t: Tape, x: Var, w: Weight, b: Weight, mean: Weight, variance: Weight, o: BatchNorm) -> Var needs { std.tasks.Tasks }
+    requires t.shape(x).rank() > 1 && fits(t, w, t.shape(x).last()) && fits(t, b, t.shape(x).last()) && t.shape_of(mean).len() == t.shape(x).last() && t.shape_of(variance).len() == t.shape(x).last()
+{
+    let c = t.shape(x).last()
+    let q = NormShape { n: 1, p: t.shape(x).len() / c, c, groups: c }
+    if !t.training || o.frozen {
+        let inv: Vec<f32> = []
+        for v in t.look(variance) { inv.push((1.0 / (v.to_f64() + o.eps.to_f64()).sqrt()).to_f32()) }
+        let m = Moments { mean: t.look(mean).to_vec(), inv: move inv, variance: [] }
+        return t.norm(x, w, b, q, move m, true)
+    }
+    // PyTorch refuses this too: one value has no variance.
+    assert q.p > 1
+    let m = spread_of(q, t.value(x), o.eps)
+    let unbias = q.p.to_f32() / (q.p - 1).to_f32()
+    let new_mean: Vec<f32> = []
+    let new_var: Vec<f32> = []
+    for j in 0..c {
+        new_mean.push((1.0 - o.momentum) * t.look(mean)[j] + o.momentum * m.mean[j])
+        new_var.push((1.0 - o.momentum) * t.look(variance)[j] + o.momentum * unbias * m.variance[j])
+    }
+    t.running.push(Running { mean: mean.var, var: variance.var, new_mean: move new_mean, new_var: move new_var })
+    t.norm(x, w, b, q, move m, false)
+}
+
+/// Sets each element to zero with chance `p` and scales the rest up to match. An inference tape
+/// returns `x`.
+pub fn Tape.dropout(mut t: Tape, x: Var, p: f32, mut rng: std.rand.Rng) -> Var requires p >= 0.0 && p < 1.0 {
+    if !t.training || p == 0.0 { return x }
+    let keep = 1.0 / (1.0 - p)
+    let mask = Vec.with_capacity<f32>(t.shape(x).len())
+    for _ in 0..t.shape(x).len() { mask.push(if rng.unit_f32() < p { 0.0 } else { keep }) }
+    t.mul(x, t.input(t.shape(x), move mask))
+}
+
+/// Softmax over the last dimension.
+pub fn Tape.softmax(mut t: Tape, x: Var) -> Var requires t.shape(x).rank() > 0 {
+    let out = t.value(x).to_vec()
+    softmax_rows(mut out, t.shape(x).last())
+    let wants = t.wanted(x)
+    t.put(t.shape(x), move out, wants, if wants { .Softmax { x } } else { .Leaf })
+}
+
+/// Row `ids[i]` of `w` (`[count, size]`) for every id. The result has shape `[ids.len(), size]`.
+pub fn Tape.embedding(mut t: Tape, w: Weight, ids: [u32]) -> Var requires t.shape_of(w).rank() == 2 && ids.len() > 0 {
+    let size = t.shape_of(w).at(1)
+    let out = Vec.with_capacity<f32>(ids.len() * size)
+    for i in ids {
+        assert i.to_u64() < t.shape_of(w).at(0)
+        push_run(mut out, t.look(w)[i.to_u64() * size..(i.to_u64() + 1) * size])
+    }
+    let wants = t.wanted(w.var)
+    t.put(Dims.of([ids.len(), size]), move out, wants, if wants { .Embedding { w: w.var, ids: ids.to_vec() } } else { .Leaf })
+}
+
+/// The mean of `f` over all elements.
+pub fn Tape.loss(mut t: Tape, x: Var, target: [f32], f: Loss) -> Var requires target.len() == t.shape(x).len() {
+    let mean = loss_mean(f, t.value(x), target)
+    let wants = t.wanted(x)
+    t.put(Dims.of([]), [mean], wants, if wants { .Loss { x, f, target: target.to_vec() } } else { .Leaf })
+}
+
+/// The mean of `f` between predicted and target boxes, both `[count, 4]` as x1, y1, x2, y2.
+pub fn Tape.box_loss(mut t: Tape, x: Var, target: [f32], f: BoxLoss) -> Var
+    requires t.shape(x).last() == 4 && target.len() == t.shape(x).len()
+{
+    let (mean, slopes) = box_loss(f, t.value(x), target)
+    let wants = t.wanted(x)
+    t.put(Dims.of([]), [mean], wants, if wants { .Boxes { x, slopes: move slopes } } else { .Leaf })
+}
+
+/// Mean softmax cross-entropy over the last dimension, one label per row. `smoothing` spreads that
+/// share of the target evenly over all classes.
+pub fn Tape.cross_entropy(mut t: Tape, x: Var, labels: [u32], smoothing: f32) -> Var
+    requires t.shape(x).rank() > 0 && labels.len() == t.shape(x).len() / t.shape(x).last() && smoothing >= 0.0 && smoothing <= 1.0
+{
+    let (mean, probs) = cross_entropy(t.value(x), t.shape(x).last(), labels, smoothing)
+    let wants = t.wanted(x)
+    t.put(Dims.of([]), [mean], wants, if wants { .CrossEntropy { x, labels: labels.to_vec(), smoothing, probs: move probs } } else { .Leaf })
+}
+
+/// Adds `d` to the gradient of `v`, if `v` wants one.
+priv fn give(mut grads: [Vec<f32>], wants: [bool], v: Var, move d: Vec<f32>) {
+    if v.at == NOWHERE || !wants[v.at] { return }
+    if grads[v.at].is_empty() { grads[v.at] = move d } else { add_run(mut grads[v.at], d) }
+}
+
+/// Sums `g` (of shape `from`) down to `to`, undoing a broadcast.
+priv fn unbroadcast(move g: Tensor, to: Dims) -> Vec<f32> {
+    if g.shape() == to { return g.into_data() }
+    let from = g.shape()
+    let axes: Vec<u64> = []
+    let lead = from.rank() - to.rank()
+    for i in 0..from.rank() { if i < lead || to.at(i - lead) != from.at(i) { axes.push(i) } }
+    sum_keep(g.view(), axes)
+}
+
+/// Fills `grad` for every leaf that `loss` depends on. Needs a training tape and a single value.
+pub fn Tape.backward(mut t: Tape, loss: Var) needs { std.tasks.Tasks } requires t.training && t.shape(loss).len() == 1 {
+    t.backward_scaled(loss, 1.0)
+}
+
+/// `backward`, with every gradient `factor` times too large: see `LossScale`.
+pub fn Tape.backward_scaled(mut t: Tape, loss: Var, factor: f32) needs { std.tasks.Tasks } requires t.training && t.shape(loss).len() == 1 {
+    for g in mut t.grads { g = [] }
+    if !t.wants[loss.at] { return }
+    t.grads[loss.at] = [factor]
+    for back in 0..loss.at + 1 {
+        let i = loss.at - back
+        t.wake(Var { at: i })
+        if t.grads[i].is_empty() || t.ops[i] is .Leaf { continue }
+        let g = std.mem.take(mut t.grads[i])
+        let inputs = inputs_of(t.ops[i])
+        for v in inputs { t.wake(v) }
+        let opened = t.bring_back(needed_by(t.ops[i], Var { at: i }))
+        let y: [f32] = t.values[t.store[i]].view_of()
+        match t.ops[i] {
+            .Leaf => {}
+            .Conv { x, w, b, q } => {
+                let src: [f32] = t.values[t.store[x.at]].view_of()
+                if t.wants[w.at] { give(mut t.grads, t.wants, w, conv_weight_grad(q, src, g)) }
+                if b.at != NOWHERE { give(mut t.grads, t.wants, b, sum_rows(g, q.oc)) }
+                if t.wants[x.at] { give(mut t.grads, t.wants, x, conv_input_grad(q, t.values[t.store[w.at]], g)) }
+            }
+            .ConvTranspose { x, w, b, q } => {
+                if t.wants[w.at] { give(mut t.grads, t.wants, w, conv_weight_grad(q, g, t.values[t.store[x.at]])) }
+                if b.at != NOWHERE { give(mut t.grads, t.wants, b, sum_rows(g, q.c)) }
+                if t.wants[x.at] { give(mut t.grads, t.wants, x, conv_forward(q, g, t.values[t.store[w.at]], [])) }
+            }
+            .Linear { x, w, b } => {
+                let k = t.shapes[w.at].at(0)
+                let n = t.shapes[w.at].at(1)
+                let m = g.len() / n
+                if t.wants[w.at] {
+                    let d = Vec.filled<f32>(k * n, 0.0)
+                    gemm(true, k, n, m, t.values[t.store[x.at]], g, mut d)
+                    give(mut t.grads, t.wants, w, move d)
+                }
+                if b.at != NOWHERE { give(mut t.grads, t.wants, b, sum_rows(g, n)) }
+                if t.wants[x.at] {
+                    let d = Vec.filled<f32>(m * k, 0.0)
+                    gemm(false, m, k, n, g, transpose(t.values[t.store[w.at]], k, n), mut d)
+                    give(mut t.grads, t.wants, x, move d)
+                }
+            }
+            .Matmul { x, y: z } => {
+                let gv = TensorView.of(g, t.shapes[i])
+                let a = TensorView.of(t.values[t.store[x.at]], t.shapes[x.at])
+                let b = TensorView.of(t.values[t.store[z.at]], t.shapes[z.at])
+                if t.wants[x.at] { give(mut t.grads, t.wants, x, unbroadcast(gv.matmul(b.flip()), t.shapes[x.at])) }
+                if t.wants[z.at] { give(mut t.grads, t.wants, z, unbroadcast(a.flip().matmul(gv), t.shapes[z.at])) }
+            }
+            .Curve { x, f } => give(mut t.grads, t.wants, x, curve_backward(f, t.values[t.store[x.at]], y, g)),
+            .Zip { x, y: z, f } => {
+                let gv = TensorView.of(g, t.shapes[i])
+                let a = TensorView.of(t.values[t.store[x.at]], t.shapes[x.at])
+                let b = TensorView.of(t.values[t.store[z.at]], t.shapes[z.at])
+                if t.wants[x.at] {
+                    let d = match f { .Add | .Sub => gv.to_tensor(), .Mul => gv.mul(b), .Div => gv.div(b) }
+                    give(mut t.grads, t.wants, x, unbroadcast(move d, t.shapes[x.at]))
+                }
+                if t.wants[z.at] {
+                    let d = match f {
+                        .Add | .Sub => gv.to_tensor(),
+                        .Mul => gv.mul(a),
+                        // d(a / b)/db = -(a / b) / b
+                        .Div => gv.mul(TensorView.of(y, t.shapes[i])).view().div(b),
+                    }
+                    let e = unbroadcast(move d, t.shapes[z.at])
+                    if f == .Sub || f == .Div { scale_run(mut e, -1.0) }
+                    give(mut t.grads, t.wants, z, move e)
+                }
+            }
+            .Sum { x, axes, scale } => {
+                let s = t.shapes[x.at]
+                let d = TensorView.of(g, collapsed(s, axes)).broadcast_to(s).to_tensor().into_data()
+                if scale != 1.0 { scale_run(mut d, scale) }
+                give(mut t.grads, t.wants, x, move d)
+            }
+            .Reshape { x } => give(mut t.grads, t.wants, x, move g),
+            .Permute { x, order } => {
+                give(mut t.grads, t.wants, x, TensorView.of(g, t.shapes[i]).permute(inverse_order(order)).to_tensor().into_data())
+            }
+            .Concat { xs, axis } => {
+                let at: u64 = 0
+                for x in xs {
+                    let n = t.shapes[x.at].at(axis)
+                    if t.wants[x.at] {
+                        give(mut t.grads, t.wants, x, TensorView.of(g, t.shapes[i]).slice(axis, at, at + n, 1).to_tensor().into_data())
+                    }
+                    at += n
+                }
+            }
+            .Slice { x, axis, from } => {
+                let s = t.shapes[x.at]
+                let (outer, inner) = around(s, axis)
+                let run = t.shapes[i].at(axis) * inner
+                let d = Vec.filled<f32>(s.len(), 0.0)
+                for r in 0..outer {
+                    let to = (r * s.at(axis) + from) * inner
+                    copy_run(mut d[to..to + run], g[r * run..(r + 1) * run])
+                }
+                give(mut t.grads, t.wants, x, move d)
+            }
+            .Pool { x, p, v } => {
+                give(mut t.grads, t.wants, x, pool_backward(p, v, t.shapes[x.at], t.shapes[i], t.values[t.store[x.at]], y, g))
+            }
+            .Norm { x, w, b, q, m, fixed } => {
+                let src: [f32] = t.values[t.store[x.at]].view_of()
+                if w.at != NOWHERE && t.wants[w.at] { give(mut t.grads, t.wants, w, norm_scale_grad(q, src, m, g)) }
+                if b.at != NOWHERE { give(mut t.grads, t.wants, b, sum_rows(g, q.c)) }
+                if t.wants[x.at] {
+                    let scale: [f32] = if w.at == NOWHERE { [] } else { t.values[t.store[w.at]].view_of() }
+                    give(mut t.grads, t.wants, x, norm_input_grad(q, src, m, scale, g, fixed))
+                }
+            }
+            .Softmax { x } => {
+                let n = t.shapes[i].last()
+                let d = g.clone()
+                for r in 0..d.len() / n {
+                    let dot: f32 = 0.0
+                    for j in r * n..(r + 1) * n { dot += g[j] * y[j] }
+                    for j in r * n..(r + 1) * n { d[j] = y[j] * (g[j] - dot) }
+                }
+                give(mut t.grads, t.wants, x, move d)
+            }
+            .Upsample { x, by, smooth } => {
+                give(mut t.grads, t.wants, x, upsample_back(g, image_of(t.shapes[x.at]), t.shapes[x.at].at(0), by, smooth))
+            }
+            .Boxes { x, slopes } => {
+                let d = slopes.clone()
+                scale_run(mut d, g[0])
+                give(mut t.grads, t.wants, x, move d)
+            }
+            .Embedding { w, ids } => {
+                let n = t.shapes[w.at].at(1)
+                let d = Vec.filled<f32>(t.shapes[w.at].len(), 0.0)
+                for r in 0..ids.len() {
+                    let to = ids[r].to_u64() * n
+                    add_run(mut d[to..to + n], g[r * n..(r + 1) * n])
+                }
+                give(mut t.grads, t.wants, w, move d)
+            }
+            .Loss { x, f, target } => give(mut t.grads, t.wants, x, loss_grad(f, t.values[t.store[x.at]], target, g[0])),
+            .CrossEntropy { x, labels, smoothing, probs } => {
+                let c = t.shapes[x.at].last()
+                let scale = g[0] / labels.len().to_f32()
+                let spread = smoothing / c.to_f32()
+                let d = Vec.with_capacity<f32>(probs.len())
+                for r in 0..labels.len() { for j in 0..c {
+                    let hit: f32 = if labels[r].to_u64() == j { 1.0 - smoothing } else { 0.0 }
+                    d.push(scale * (probs[r * c + j] - hit - spread))
+                } }
+                give(mut t.grads, t.wants, x, move d)
+            }
+        }
+        for j in opened { t.values[j] = [] }
+        // The next step reads the gradient just before this one, so that one stays as it is.
+        if t.halve { for v in inputs { if v.at != NOWHERE && v.at + 1 != i { t.rest(v) } } }
+    }
+}

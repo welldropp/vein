@@ -1,0 +1,366 @@
+/// A network from a model file, ready to be trained or fine-tuned and written back.
+///
+///   let net = Net.load(file)?
+///   net.freeze("")                                    // everything
+///   net.add_lora("blocks.", Lora { rank: 8 }, mut rng)?  // small trained corrections
+///   net.new_head(10, mut rng)?                        // ten classes of your own
+///   loop:
+///     let t = Tape.new()
+///     let vars = net.params.record(mut t)
+///     let y = net.forward(mut t, x, vars)
+///     ... loss, t.backward(loss), net.params.keep_stats(t, vars), Grads, Optimizer
+///   net.to_bytes(.F32)?                               // loads in PyTorch and in Vein
+namespace vein
+
+pub struct Net {
+    /// Under their PyTorch names, but in Vein's order. Adapters come last.
+    pub params: Params
+    /// The layers; the parameters live in `params`.
+    priv plan: Model
+    /// Where each parameter of `plan` is in `params`; `NOWHERE` for one the file leaves out.
+    priv spots: Vec<u64>
+    /// How the file stores each entry of `params`.
+    priv forms: Vec<Form>
+    priv graph: str
+    priv adapters: Vec<Adapter>
+    /// Tensors in the file that the graph doesn't use.
+    priv extra: Vec<Extra>
+}
+
+priv struct Extra { name: str, label: str, shape: Vec<u64>, data: Vec<u8> }
+
+/// Adds `a @ b * scale` to parameter `target`.
+@derive(Copy)
+priv struct Adapter { target: u64, a: u64, b: u64, scale: f32 }
+
+/// Low-rank adaptation (Hu et al., 2021): the weight stays frozen and a product of two thin
+/// matrices is added to it, times `alpha / rank`. The product starts at zero.
+@derive(Copy, Eq, Show)
+pub struct Lora { pub rank: u64 = 8, pub alpha: f32 = 8.0 }
+
+/// How `Net.to_bytes` stores numbers.
+@derive(Copy, Eq, Show)
+pub enum Store { F32, F16 }
+
+priv fn row_dims(s: Shape) -> Dims { if s.w == 1 { Dims.of([s.c]) } else { Dims.of([s.w, s.c]) } }
+
+/// Loads a model file, plain or `.vein`. Every tensor is trained except running statistics.
+pub fn Net.load(bytes: [u8]) -> Net needs { CustomBlock } fails { Error } {
+    let file = vein.io.unseal(bytes) catch { _ => fail Error.BadWeights }
+    let st = vein.io.parse(file) catch { _ => fail Error.BadWeights }
+    let graph = text_of(st, "vein.graph")?
+    let Loader { m, st: _, origins } = open(file, move st)?
+    let st = vein.io.parse(file) catch { _ => fail Error.BadWeights }
+    for layer in m.layers {
+        // Statistics that the file leaves out can't be updated.
+        if layer is .BatchNorm { mean, spread, .. } {
+            for p in [mean, spread] { if origins[p].form is .Absent { fail Error.Unsupported } }
+        }
+    }
+    let shapes = tape_shapes(m)
+    let net = Net { params: Params.new(), plan: move m, spots: [], forms: [], graph: move graph, adapters: [], extra: [] }
+    let used: std.Set<str> = std.Set.new()
+    let i: u64 = 0
+    for o in move origins {
+        let Origin { name, form } = move o
+        let data = std.mem.take(mut net.plan.params[i])
+        if form is .Absent {
+            net.spots.push(NOWHERE)
+        } else {
+            // One tensor read in two different layouts could not be written back.
+            if !used.insert(name.clone()) { fail Error.Unsupported }
+            let s = if shapes[i].rank() == 2 { row_dims(net.plan.shapes[i]) } else { shapes[i] }
+            net.spots.push(net.params.add(name, s, move data, .Trained))
+            net.forms.push(move form)
+        }
+        i += 1
+    }
+    for p in buffers(net) { net.params.items[p].role = .Buffer }
+    net.read_adapters(st, file)?
+    for e in st.entries { let _ = used.insert(e.name.clone()) }
+    for k in 0..st.entries.len() {
+        let e = st.entries[k]
+        if net.params.find(e.name) is .Some(_) || e.name.starts_with("vein.") { continue }
+        net.extra.push(Extra { name: e.name.clone(), label: e.label.clone(), shape: e.shape.clone(), data: st.raw(file, k).to_vec() })
+    }
+    net
+}
+
+/// The running statistics, as places in `params`.
+priv fn buffers(net: Net) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for layer in net.plan.layers {
+        if layer is .BatchNorm { mean, spread, .. } {
+            for p in [mean, spread] {
+                if net.spots[p] != NOWHERE { out.push(net.spots[p]) }
+            }
+        }
+    }
+    out
+}
+
+pub fn Net.input(net: Net) -> Shape { net.plan.input() }
+pub fn Net.output(net: Net) -> Shape { net.plan.output() }
+/// `vein.pre`: how to prepare a picture.
+pub fn Net.pre(net: Net) -> str { net.plan.pre.clone() }
+
+/// Stops training every parameter whose name starts with `prefix`, and returns how many there are.
+/// Frozen batch normalisation uses its running statistics and leaves them alone.
+pub fn Net.freeze(mut net: Net, prefix: str) -> u64 {
+    let n: u64 = 0
+    for p in mut net.params.items {
+        if p.name.starts_with(prefix) && p.role != .Frozen { p.role = .Frozen; n += 1 }
+    }
+    n
+}
+
+/// The reverse of `freeze`.
+pub fn Net.unfreeze(mut net: Net, prefix: str) -> u64 {
+    let still = buffers(net)
+    let n: u64 = 0
+    for i in 0..net.params.items.len() {
+        if !net.params.items[i].name.starts_with(prefix) || net.params.items[i].role != .Frozen { continue }
+        net.params.items[i].role = if still.contains(i) { .Buffer } else { .Trained }
+        n += 1
+    }
+    n
+}
+
+/// Gives every convolution, linear and attention matrix whose name starts with `prefix` an adapter
+/// and freezes the matrix itself. Returns how many there are. Call it before training starts: an
+/// optimiser that has already run goes by position.
+pub fn Net.add_lora(mut net: Net, prefix: str, o: Lora, mut rng: std.rand.Rng) -> u64 fails { Error } {
+    if o.rank == 0 || o.rank > 4096 || !o.alpha.is_finite() { fail Error.BadShape }
+    let wanted: Vec<u64> = []
+    for layer in net.plan.layers {
+        match layer {
+            .Conv2d { w, .. } | .Linear { w, .. } | .Dense { w, .. } => wanted.push(w),
+            .Attention { qkv, out, .. } => { wanted.push(qkv); wanted.push(out) }
+            _ => {}
+        }
+    }
+    let made: u64 = 0
+    for w in wanted {
+        let at = net.spots[w]
+        let name = net.params.items[at].name.clone()
+        let taken = for a in net.adapters { if a.target == at { break true } } else { false }
+        if taken || !name.starts_with(prefix) { continue }
+        let s = net.plan.shapes[w]
+        // PyTorch's PEFT starts `a` like a linear layer and `b` at zero.
+        let edge = 1.0 / s.w.to_f32().sqrt()
+        let a = Vec.with_capacity<f32>(s.w * o.rank)
+        for _ in 0..s.w * o.rank { a.push((2.0 * rng.unit_f32() - 1.0) * edge) }
+        let down = net.attach("$name.lora_a", s.w, o.rank, move a)
+        let up = net.attach("$name.lora_b", o.rank, s.c, Vec.filled<f32>(o.rank * s.c, 0.0))
+        net.adapters.push(Adapter { target: at, a: down, b: up, scale: o.alpha / o.rank.to_f32() })
+        net.params.items[at].role = .Frozen
+        made += 1
+    }
+    made
+}
+
+priv fn Net.attach(mut net: Net, name: str, rows: u64, cols: u64, move data: Vec<f32>) -> u64 {
+    net.forms.push(.Plain { shape: [rows, cols] })
+    net.params.add(name, Dims.of([rows, cols]), move data, .Trained)
+}
+
+/// Replaces the last linear layer or convolution by a new one with `classes` outputs. Call it
+/// before training starts.
+pub fn Net.new_head(mut net: Net, classes: u64, mut rng: std.rand.Rng) fails { Error } {
+    if classes == 0 || classes > MAX_DIM { fail Error.BadShape }
+    let head: Option<(u64, u64)> = .None
+    for layer in net.plan.layers {
+        match layer {
+            .Conv2d { w, b, groups, .. } => { head = if groups == 1 { .Some((w, b)) } else { .None } }
+            .Linear { w, b } | .Dense { w, b } => { head = .Some((w, b)) }
+            _ => {}
+        }
+    }
+    let .Some(found) = head else { fail Error.Unsupported }
+    let (w, b) = found
+    let at = net.spots[w]
+    for a in net.adapters { if a.target == at { fail Error.Unsupported } }
+    // The rest of the network must fit the new size.
+    let next = Model.new(net.plan.input())
+    next.pre = net.plan.pre.clone()
+    next.shapes = net.plan.shapes.clone()
+    next.shapes[w].c = classes
+    next.shapes[b].c = classes
+    for _ in next.shapes { next.params.push([]) }
+    for i in 0..net.plan.layers.len() { rebuild(mut next, net.plan.layers[i].clone(), net.plan.reads[i])? }
+    let rows = next.shapes[w].w
+    net.params.items[at].shape = net.params.items[at].shape.with(net.params.items[at].shape.rank() - 1, classes)
+    net.params.items[at].data = normal(Dims.of([rows, classes]), 0.01, mut rng)
+    net.params.items[at].role = .Trained
+    net.forms[at] = match net.forms[at] {
+        .Kernel { in_c, kh, kw, .. } => Form.Kernel { out_c: classes, in_c, kh, kw },
+        .Matrix { from, .. } => Form.Matrix { out_c: classes, from },
+        _ => fail Error.Unsupported,
+    }
+    if net.spots[b] != NOWHERE {
+        let k = net.spots[b]
+        net.params.items[k].shape = Dims.of([classes])
+        net.params.items[k].data = Vec.filled<f32>(classes, 0.0)
+        net.params.items[k].role = .Trained
+        net.forms[k] = .Plain { shape: [classes] }
+    }
+    net.plan = move next
+}
+
+/// `push` for a layer that was accepted before. Custom blocks need their own layer in scope, so a
+/// network that holds one keeps its head.
+priv fn rebuild(mut m: Model, move layer: Layer, reads: [u64]) fails { Error } {
+    if layer is .Custom { .. } { fail Error.Unsupported }
+    provide { NoCustom } { m.push(move layer, reads)? }
+}
+
+/// Records the network on `t`. `x` is `[n, h, w, c]` and `vars` comes from `params.record`.
+pub fn Net.forward(net: Net, mut t: Tape, x: Var, vars: [Var]) -> Var needs { std.tasks.Tasks, CustomBlock }
+    requires suits(net.plan.sizes[0], t.shape(x)) && vars.len() == net.params.items.len()
+{
+    let w = net.params.weights(vars)
+    let p: Vec<Weight> = []
+    for i in 0..net.spots.len() {
+        let at = net.spots[i]
+        if at == NOWHERE { p.push(Weight.none()); continue }
+        let k: u64 = for k in 0..net.adapters.len() { if net.adapters[k].target == at { break k } } else { NOWHERE }
+        if k != NOWHERE {
+            let base = t.var_of(w[at])
+            let change = t.linear(t.var_of(w[net.adapters[k].a]), w[net.adapters[k].b], Weight.none())
+            let scaled = t.curve(t.reshape(change, t.shape(base)), .Affine { scale: net.adapters[k].scale, shift: 0.0 })
+            p.push(Weight.of(t.add(base, scaled)))
+        } else {
+            p.push(Weight { var: w[at].var, data: w[at].data, shape: w[at].shape })
+        }
+    }
+    let still: Vec<bool> = []
+    for layer in net.plan.layers {
+        still.push(if layer is .BatchNorm { mean, .. } { net.params.items[net.spots[mean]].role == .Frozen } else { false })
+    }
+    play_all(net.plan, mut t, x, p, still)
+}
+
+/// Parameter `at` with its adapter worked in.
+priv fn Net.merged(net: Net, at: u64) -> Vec<f32> {
+    let out = net.params.items[at].data.clone()
+    for d in net.adapters {
+        if d.target != at { continue }
+        let a: [f32] = net.params.items[d.a].data
+        let b: [f32] = net.params.items[d.b].data
+        let rank = net.params.items[d.a].shape.at(1)
+        let cols = b.len() / rank
+        let sum = Vec.filled<f32>(out.len(), 0.0)
+        slabs(false, a.len() / rank, cols, rank, 0, rank, a, b, mut sum)
+        for i in 0..out.len() { out[i] += d.scale * sum[i] }
+    }
+    out
+}
+
+priv fn Net.is_adapter(net: Net, at: u64) -> bool {
+    for d in net.adapters { if d.a == at || d.b == at { return true } }
+    false
+}
+
+/// A copy for inference, with adapters merged.
+pub fn Net.to_model(net: Net) -> Model {
+    let m = Model.new(net.plan.input())
+    m.pre = net.plan.pre.clone()
+    m.sizes = net.plan.sizes.clone()
+    m.reads = net.plan.reads.clone()
+    m.layers = net.plan.layers.clone()
+    m.shapes = net.plan.shapes.clone()
+    for i in 0..net.spots.len() {
+        m.params.push(if net.spots[i] == NOWHERE { absent(net.plan, i) } else { net.merged(net.spots[i]) })
+    }
+    m.fold()
+    m
+}
+
+/// What `-` stands for: zeros for a bias, ones for a scale.
+priv fn absent(m: Model, i: u64) -> Vec<f32> {
+    let ones = for layer in m.layers {
+        match layer {
+            .Affine { w, .. } | .BatchNorm { w, .. } | .LayerNorm { w, .. } | .RmsNorm { w, .. } => { if w == i { break true } }
+            _ => {}
+        }
+    } else { false }
+    Vec.filled<f32>(m.shapes[i].len(), if ones { 1.0 } else { 0.0 })
+}
+
+priv fn Net.describe(net: Net, mut w: vein.io.Writer) {
+    let s = net.plan.input()
+    w.metadata("vein.input", "${s.h} ${s.w} ${s.c}")
+    w.metadata("vein.graph", net.graph)
+    if net.plan.pre.len() > 0 { w.metadata("vein.pre", net.plan.pre) }
+}
+
+/// The trained network as a model file with adapters merged. PyTorch's `load_state_dict` reads it.
+pub fn Net.to_bytes(net: Net, store: Store) -> Vec<u8> fails { Error } {
+    let w = vein.io.Writer.new()
+    for i in 0..net.params.items.len() {
+        if net.is_adapter(i) { continue }
+        let (shape, data) = unload(net.forms[i], net.merged(i))
+        let name = net.params.items[i].name
+        match store {
+            .F32 => { w.add_f32(name, shape, data) catch { _ => fail Error.BadWeights } }
+            .F16 => { w.add_f16(name, shape, data) catch { _ => fail Error.BadWeights } }
+        }
+    }
+    net.write_extra(mut w)?
+    net.describe(mut w)
+    w.finish()
+}
+
+priv fn Net.write_extra(net: Net, mut w: vein.io.Writer) fails { Error } {
+    for e in net.extra { w.add_raw(e.name, e.label, e.shape, e.data) catch { _ => fail Error.BadWeights } }
+}
+
+/// Everything needed to go on training, as a `.vein` file. `Model.load` can run it too.
+pub fn Net.save(net: Net, s: State) -> Vec<u8> fails { Error } {
+    let w = vein.io.Writer.new()
+    write_state(mut w, s, net.params, net.forms)?
+    net.write_extra(mut w)?
+    net.describe(mut w)
+    if net.adapters.len() > 0 { w.metadata("vein.lora", "${net.adapters.len()}") }
+    for i in 0..net.adapters.len() {
+        w.metadata("vein.lora.$i", net.params.items[net.adapters[i].target].name)
+        w.metadata("vein.lora.scale.$i", "${net.adapters[i].scale.to_bits()}")
+    }
+    vein.io.seal(w.finish())
+}
+
+/// Goes on from `save`. The run then gives the same bits as one that never stopped.
+pub fn Net.resume(bytes: [u8]) -> (Net, State) needs { CustomBlock } fails { Error } {
+    let net = Net.load(bytes)?
+    let file = vein.io.unseal(bytes) catch { _ => fail Error.BadWeights }
+    let st = vein.io.parse(file) catch { _ => fail Error.BadWeights }
+    let state = read_state(st, file, mut net.params, net.forms)?
+    (move net, move state)
+}
+
+priv fn Net.read_adapters(mut net: Net, st: vein.io.Safetensors, file: [u8]) fails { Error } {
+    let .Some(count) = st.metadata("vein.lora") else { return }
+    let n = number(count)?
+    if n > net.params.items.len() { fail Error.BadGraph }
+    for i in 0..n {
+        let name = text_of(st, "vein.lora.$i")?
+        let scale = std.f32.from_bits(bits(text_of(st, "vein.lora.scale.$i")?)?)
+        let .Some(target) = net.params.find(name) else { fail Error.MissingTensor }
+        if !scale.is_finite() { fail Error.BadGraph }
+        let found: Vec<u64> = []
+        for end in ["lora_a", "lora_b"] {
+            let .Some(k) = st.find("$name.$end") else { fail Error.MissingTensor }
+            let shape = st.entries[k].shape.clone()
+            if shape.len() != 2 || Dims.check(shape) is .None { fail Error.BadShape }
+            let data = st.to_f32(file, k) catch { _ => fail Error.BadWeights }
+            if net.params.find("$name.$end") is .Some(_) { fail Error.BadGraph }
+            found.push(net.attach("$name.$end", shape[0], shape[1], move data))
+        }
+        let a = net.params.items[found[0]].shape
+        let b = net.params.items[found[1]].shape
+        let s = net.params.items[target].shape
+        if a.at(1) != b.at(0) || b.at(1) != s.last() || a.at(0) != s.len() / s.last() { fail Error.BadShape }
+        net.params.items[target].role = .Frozen
+        net.adapters.push(Adapter { target, a: found[0], b: found[1], scale })
+    }
+}

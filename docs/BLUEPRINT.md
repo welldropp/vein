@@ -19,7 +19,7 @@ The prototype has two parts: a small neural-network proof in `app/`, and a copy 
 
 | Prototype file | What it proves | What Vein does with it |
 |---|---|---|
-| `app/tape.blood` | Reverse-mode gradients with a closed `Op` enum, no stored closures | **Moved** to `core/tape.blood`; only the namespace line changed. New operations are new `Op` variants. Needed next: an inference path without the tape |
+| `app/tape.blood` | Reverse-mode gradients with a closed `Op` enum, no stored closures | **Moved** to `core/train/tape.blood`; only the namespace line changed. New operations are new `Op` variants. Needed next: an inference path without the tape |
 | `app/gemm.blood` | Packed 6×16 multiply with FMA, split over cores | **Moved** to `core/gemm.blood`, same change. Serves WebAssembly and custom blocks. Convolution already goes through it |
 | `app/net.blood` | Convolution, pooling, dense, Adam, weight file | Stays as the MNIST example. Larger training goes through PyTorch or Heme. The private weight file gives way to safetensors |
 | `app/gradcheck.blood` | Gradients agree with PyTorch | Now a test: `tests/python/test_gradients.py` |

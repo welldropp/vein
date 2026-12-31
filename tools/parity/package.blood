@@ -1,0 +1,10 @@
+/// Test-only: writes the result of every operation to one file, which
+/// `tests/python/test_parity.py` compares with PyTorch. Also holds the tests that need to watch a
+/// trap, because `core/` may not use C.
+Package {
+    name: "vein.parity"
+    src: "."
+    entry: "vein.parity.main"
+    deps: [Dep { name: "vein" }, Dep { name: "vein.io" }]
+    ffi: Ffi {}
+}

@@ -22,7 +22,7 @@ vein.graph = "conv2d a.weight a.bias s=2 p=3;batchnorm b.weight b.bias b.running
 | `maxpool` | `k`, `s` (k), `p` (0), `d` (1) | `maxpool2` is short for `maxpool k=2` |
 | `avgpool` | `k`, `s` (k), `p` (0), `pad` (1) | `pad=0` leaves padding out of the average |
 | `adaptiveavg` | `o` (1) | Averages to a fixed size |
-| `batchnorm W B MEAN VAR` | `eps` (1e-5) | Uses the running statistics; merged into the convolution before it when possible |
+| `batchnorm W B MEAN VAR` | `eps` (1e-5), `momentum` (0.1) | Uses the running statistics; merged into the convolution before it when possible. Training uses the batch and moves the statistics by `momentum` |
 | `affine W B` | | `x * W + B` for each channel |
 | `layernorm W B` | `eps` (1e-5) | Over channels |
 | `rmsnorm W` | `eps` (1e-6) | Over channels |

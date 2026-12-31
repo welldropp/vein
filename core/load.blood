@@ -82,8 +82,66 @@ priv fn Phrase.expect(s: Phrase, n: u64, keys: [str]) fails { Error } {
     }
 }
 
-/// An open file and the model being built from it.
-priv struct Loader { m: Model, st: vein.io.Safetensors }
+/// How PyTorch stores a parameter. `Loader` reorders the numbers and `unload` puts them back.
+priv enum Form {
+    /// `-`: nothing is stored.
+    Absent,
+    /// The same order.
+    Plain { shape: Vec<u64> },
+    /// `[out, in, kh, kw]`
+    Kernel { out_c: u64, in_c: u64, kh: u64, kw: u64 },
+    /// `[out, c*h*w]`, for an input of this shape.
+    Matrix { out_c: u64, from: Shape },
+}
+
+/// A parameter's name in the file, and its form there.
+priv struct Origin { name: str, form: Form }
+
+/// An open file and the model being built from it. `origins` has one entry per parameter.
+priv struct Loader { m: Model, st: vein.io.Safetensors, origins: Vec<Origin> }
+
+/// A tensor that is used twice is stored once.
+priv fn known(l: Loader, name: str, rows: u64, cols: u64) -> Option<u64> {
+    for i in 0..l.origins.len() {
+        if l.origins[i].name == name && l.m.shapes[i].w == rows && l.m.shapes[i].c == cols { return .Some(i) }
+    }
+    .None
+}
+
+priv fn keep(mut l: Loader, name: str, move form: Form, rows: u64, cols: u64, move data: Vec<f32>) -> u64 {
+    if name != "-" { if known(l, name, rows, cols) is .Some(i) { return i } }
+    l.origins.push(Origin { name: name.clone(), form: move form })
+    l.m.param(rows, cols, move data)
+}
+
+/// The shape in the file.
+priv fn file_shape(f: Form) -> Vec<u64> {
+    match f {
+        .Absent => [],
+        .Plain { shape } => shape.clone(),
+        .Kernel { out_c, in_c, kh, kw } => [out_c, in_c, kh, kw],
+        .Matrix { out_c, from } => [out_c, from.len()],
+    }
+}
+
+/// Numbers from the file, in Vein's order.
+priv fn from_file(f: Form, move data: Vec<f32>) -> Vec<f32> {
+    match f {
+        .Absent | .Plain { .. } => data,
+        .Kernel { out_c, in_c, kh, kw } => conv_order(data, out_c, in_c, kh, kw, false),
+        .Matrix { out_c, from } => linear_order(data, out_c, from, false),
+    }
+}
+
+/// A parameter in PyTorch's shape and order: the reverse of loading it.
+priv fn unload(f: Form, data: [f32]) -> (Vec<u64>, Vec<f32>) {
+    let values = match f {
+        .Absent | .Plain { .. } => data.to_vec(),
+        .Kernel { out_c, in_c, kh, kw } => conv_order(data, out_c, in_c, kh, kw, true),
+        .Matrix { out_c, from } => linear_order(data, out_c, from, true),
+    }
+    (file_shape(f), move values)
+}
 
 /// Reads tensor `name`, checking its rank.
 priv fn Loader.tensor(l: Loader, bytes: [u8], name: str, rank: u64) -> (Vec<u64>, Vec<f32>) fails { Error } {
@@ -96,15 +154,15 @@ priv fn Loader.tensor(l: Loader, bytes: [u8], name: str, rank: u64) -> (Vec<u64>
 
 /// A one-dimensional tensor; `-` gives `len` zeros.
 priv fn Loader.vector(mut l: Loader, bytes: [u8], name: str, len: u64) -> u64 fails { Error } {
-    if name == "-" { return l.m.param(1, len, Vec.filled<f32>(len, 0.0)) }
+    if name == "-" { return keep(mut l, name, .Absent, 1, len, Vec.filled<f32>(len, 0.0)) }
     let (shape, data) = l.tensor(bytes, name, 1)?
     if shape[0] != len { fail Error.BadShape }
-    l.m.param(1, len, move data)
+    keep(mut l, name, .Plain { shape: move shape }, 1, len, move data)
 }
 
 /// Like `vector`, but `-` gives ones: a missing scale.
 priv fn Loader.scale(mut l: Loader, bytes: [u8], name: str, len: u64) -> u64 fails { Error } {
-    if name == "-" { l.m.param(1, len, Vec.filled<f32>(len, 1.0)) } else { l.vector(bytes, name, len)? }
+    if name == "-" { keep(mut l, name, .Absent, 1, len, Vec.filled<f32>(len, 1.0)) } else { l.vector(bytes, name, len)? }
 }
 
 /// A stored tensor of any rank whose last dimension is `c`.
@@ -114,24 +172,29 @@ priv fn Loader.any(mut l: Loader, bytes: [u8], name: str) -> u64 fails { Error }
     let rank = l.st.entries[i].shape.len()
     let c = if rank == 0 { 1 } else { l.st.entries[i].shape[rank - 1] }
     if c == 0 || data.len() == 0 { fail Error.BadShape }
-    l.m.param(data.len() / c, c, move data)
+    let shape = l.st.entries[i].shape.clone()
+    keep(mut l, name, .Plain { shape: move shape }, data.len() / c, c, move data)
 }
 
-/// PyTorch `[out, in, kh, kw]` to `[kh*kw*in, out]`.
-priv fn conv_weight(src: [f32], out_c: u64, in_c: u64, kh: u64, kw: u64) -> Vec<f32> {
+/// PyTorch `[out, in, kh, kw]` to `[kh*kw*in, out]`, or the other way if `back`.
+priv fn conv_order(src: [f32], out_c: u64, in_c: u64, kh: u64, kw: u64, back: bool) -> Vec<f32> {
     let out = Vec.filled<f32>(src.len(), 0.0)
     for o in 0..out_c { for i in 0..in_c { for y in 0..kh { for x in 0..kw {
-        out[((y * kw + x) * in_c + i) * out_c + o] = src[((o * in_c + i) * kh + y) * kw + x]
+        let here = ((y * kw + x) * in_c + i) * out_c + o
+        let there = ((o * in_c + i) * kh + y) * kw + x
+        if back { out[there] = src[here] } else { out[here] = src[there] }
     } } } }
     out
 }
 
-/// PyTorch `[out, c*h*w]` (flattened channels first) to `[h*w*c, out]`.
-priv fn linear_weight(src: [f32], out_c: u64, s: Shape) -> Vec<f32> {
+/// PyTorch `[out, c*h*w]` (flattened channels first) to `[h*w*c, out]`, or the other way if `back`.
+priv fn linear_order(src: [f32], out_c: u64, s: Shape, back: bool) -> Vec<f32> {
     let cols = s.h * s.w * s.c
     let out = Vec.filled<f32>(cols * out_c, 0.0)
     for o in 0..out_c { for c in 0..s.c { for y in 0..s.h { for x in 0..s.w {
-        out[((y * s.w + x) * s.c + c) * out_c + o] = src[o * cols + (c * s.h + y) * s.w + x]
+        let here = ((y * s.w + x) * s.c + c) * out_c + o
+        let there = o * cols + (c * s.h + y) * s.w + x
+        if back { out[there] = src[here] } else { out[here] = src[there] }
     } } } }
     out
 }
@@ -140,7 +203,8 @@ priv fn linear_weight(src: [f32], out_c: u64, s: Shape) -> Vec<f32> {
 priv fn Loader.matrix(mut l: Loader, bytes: [u8], name: str, s: Shape) -> (u64, u64) fails { Error } {
     let (shape, data) = l.tensor(bytes, name, 2)?
     if shape[1] != s.h * s.w * s.c { fail Error.BadShape }
-    (l.m.param(shape[1], shape[0], linear_weight(data, shape[0], s)), shape[0])
+    let form = Form.Matrix { out_c: shape[0], from: s }
+    (keep(mut l, name, move form, shape[1], shape[0], linear_order(data, shape[0], s, false)), shape[0])
 }
 
 priv fn act_named(op: str) -> Option<Act> {
@@ -170,7 +234,8 @@ priv fn Loader.layer(mut l: Loader, bytes: [u8], s: Phrase) -> Layer fails { Err
             // Without p= the size is kept, which needs an odd kernel.
             if s.text("p") is .None && (kh % 2 == 0 || kw % 2 == 0) { fail Error.BadGraph }
             let win = s.window((kh, kw), (1, 1), (kh / 2, kw / 2))?
-            let w = l.m.param(kh * kw * shape[1], shape[0], conv_weight(data, shape[0], shape[1], kh, kw))
+            let form = Form.Kernel { out_c: shape[0], in_c: shape[1], kh, kw }
+            let w = keep(mut l, s.names[0], move form, kh * kw * shape[1], shape[0], conv_order(data, shape[0], shape[1], kh, kw, false))
             let b = l.vector(bytes, s.names[1], shape[0])?
             .Conv2d { win, groups: s.int("g", 1)?, w, b }
         }
@@ -195,18 +260,14 @@ priv fn Loader.layer(mut l: Loader, bytes: [u8], s: Phrase) -> Layer fails { Err
             .Affine { w: l.scale(bytes, s.names[0], at.c)?, b: l.vector(bytes, s.names[1], at.c)? }
         }
         "batchnorm" => {
-            s.expect(4, ["eps"])?
+            s.expect(4, ["eps", "momentum"])?
             let w = l.scale(bytes, s.names[0], at.c)?
             let b = l.vector(bytes, s.names[1], at.c)?
             let mean = l.vector(bytes, s.names[2], at.c)?
             let spread = l.vector(bytes, s.names[3], at.c)?
-            let eps = s.float("eps", 1.0e-5)?
-            for k in 0..at.c {
-                let by = l.m.params[w][k].to_f64() / (l.m.params[spread][k].to_f64() + eps.to_f64()).sqrt()
-                l.m.params[b][k] = (l.m.params[b][k].to_f64() - l.m.params[mean][k].to_f64() * by).to_f32()
-                l.m.params[w][k] = by.to_f32()
-            }
-            .Affine { w, b }
+            let momentum = s.float("momentum", 0.1)?
+            if momentum > 1.0 { fail Error.BadGraph }
+            .BatchNorm { w, b, mean, spread, eps: s.float("eps", 1.0e-5)?, momentum }
         }
         "layernorm" => {
             s.expect(2, ["eps"])?
@@ -259,16 +320,17 @@ priv fn Loader.layer(mut l: Loader, bytes: [u8], s: Phrase) -> Layer fails { Err
     }
 }
 
-pub fn Model.load(bytes: [u8]) -> Model needs { CustomBlock } fails { Error } {
-    let st = vein.io.parse(bytes) catch { _ => fail Error.BadWeights }
+/// Reads the network as the file describes it, before anything is merged.
+priv fn open(bytes: [u8], move st: vein.io.Safetensors) -> Loader needs { CustomBlock } fails { Error } {
     let .Some(input) = st.metadata("vein.input") else { fail Error.BadGraph }
     let .Some(graph) = st.metadata("vein.graph") else { fail Error.BadGraph }
-    let st_pre = st.metadata("vein.pre")
+    let pre = st.metadata("vein.pre") ?? ""
     let dims = std.text.split_whitespace(input)
     if dims.len() != 3 { fail Error.BadGraph }
     let at = Shape { n: 1, h: number(dims[0])?, w: number(dims[1])?, c: number(dims[2])? }
     if !at.sane() { fail Error.BadShape }
-    let l = Loader { m: Model.new(at), st: move st }
+    let l = Loader { m: Model.new(at), st: move st, origins: [] }
+    l.m.pre = move pre
     let steps = std.text.split(graph, ";")
     if steps.len() > MAX_STEPS { fail Error.BadGraph }
     for i in 0..steps.len() {
@@ -276,8 +338,16 @@ pub fn Model.load(bytes: [u8]) -> Model needs { CustomBlock } fails { Error } {
         let layer = l.layer(bytes, s)?
         l.m.push(move layer, s.reads)?
     }
-    if st_pre is .Some(text) { l.m.pre = text }
-    let Loader { m, .. } = move l
+    l
+}
+
+/// Loads a model file, plain or `.vein`, ready for inference.
+pub fn Model.load(bytes: [u8]) -> Model needs { CustomBlock } fails { Error } {
+    let file = vein.io.unseal(bytes) catch { _ => fail Error.BadWeights }
+    let st = vein.io.parse(file) catch { _ => fail Error.BadWeights }
+    // Adapters that aren't merged yet change the weights.
+    if st.metadata("vein.lora") is .Some(_) { return Net.load(bytes)?.to_model() }
+    let Loader { m, .. } = open(file, move st)?
     m.fold()
     m
 }

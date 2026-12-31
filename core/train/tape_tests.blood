@@ -1,0 +1,394 @@
+namespace vein
+
+/// Compares every gradient of `f` with central differences. The loss is the output times fixed
+/// random numbers, so no element's gradient is zero by accident.
+priv fn check_grad(shapes: [Dims], spread: f32, f: |mut Tape, [Var]| -> Var from {}) needs { std.tasks.Tasks } {
+    check_sparse_grad(shapes, spread, 3, f)
+}
+
+/// `check_grad` for operations that ignore most of their input: at least one gradient in `one_in`
+/// must be clearly non-zero.
+priv fn check_sparse_grad(shapes: [Dims], spread: f32, one_in: u64, f: |mut Tape, [Var]| -> Var from {}) needs { std.tasks.Tasks } {
+    let rng = std.rand.seeded(17)
+    let data: Vec<Vec<f32>> = []
+    for s in shapes { data.push(normal(s, spread, mut rng)) }
+    let t = Tape.new()
+    let vars = leaves(mut t, shapes, data)
+    let out = f(mut t, vars)
+    let mix = normal(t.shape(out), 1.0, mut rng)
+    let loss = weigh(mut t, out, mix)
+    t.backward(loss)
+    let checked: u64 = 0
+    let clear: u64 = 0
+    let corners: u64 = 0
+    for i in 0..shapes.len() {
+        let g = t.grad(vars[i]).to_vec()
+        assert g.len() == shapes[i].len()
+        for j in 0..data[i].len() {
+            let old = data[i][j]
+            let h: f32 = 0.004
+            data[i][j] = old + h
+            let up = total(shapes, data, mix, f)
+            data[i][j] = old - h
+            let down = total(shapes, data, mix, f)
+            data[i][j] = old
+            let slope = ((up - down) / (2.0 * h.to_f64())).to_f32()
+            let limit = 0.01 * std.f32.max(1.0, slope.abs())
+            if (slope - g[j]).abs() >= limit {
+                // Within one step of a corner (two nearly equal pixels under a maximum) the central
+                // difference blends two slopes, and the tape must give one of them.
+                let mid = total(shapes, data, mix, f)
+                let right = ((up - mid) / h.to_f64()).to_f32()
+                let left = ((mid - down) / h.to_f64()).to_f32()
+                let ok = std.f32.min((right - g[j]).abs(), (left - g[j]).abs()) < limit
+                if !ok { let _ = dbg("input $i element $j: tape ${g[j]}, differences $left and $right") }
+                assert ok
+                corners += 1
+            }
+            checked += 1
+            if g[j].abs() > 0.02 { clear += 1 }
+        }
+    }
+    // A gradient that is zero everywhere would pass for the wrong reason.
+    assert clear * one_in >= checked
+    assert corners * 50 <= checked
+}
+
+priv fn leaves(mut t: Tape, shapes: [Dims], data: [Vec<f32>]) -> Vec<Var> {
+    let out: Vec<Var> = []
+    for i in 0..shapes.len() { out.push(t.leaf(shapes[i], data[i].clone())) }
+    out
+}
+
+priv fn weigh(mut t: Tape, out: Var, mix: [f32]) -> Var {
+    let axes: Vec<u64> = []
+    for i in 0..t.shape(out).rank() { axes.push(i) }
+    let m = t.input(t.shape(out), mix.to_vec())
+    t.sum(t.mul(out, m), axes)
+}
+
+/// The same loss, added up in `f64` so that rounding doesn't drown the difference.
+priv fn total(shapes: [Dims], data: [Vec<f32>], mix: [f32], f: |mut Tape, [Var]| -> Var from {}) -> f64 {
+    let t = Tape.new()
+    let vars = leaves(mut t, shapes, data)
+    let out = f(mut t, vars)
+    let sum: f64 = 0.0
+    let v = t.value(out)
+    for i in 0..v.len() { sum += v[i].to_f64() * mix[i].to_f64() }
+    sum
+}
+
+priv fn dims(d: [u64]) -> Dims { Dims.of(d) }
+
+test "gradients: convolution" {
+    provide { std.tasks.PoolTasks } {
+        for o in [Conv.same(3), Conv { sh: 2, sw: 2 }, Conv { sh: 2, sw: 1, ph: 1, pw: 2, dh: 1, dw: 2 }] {
+            check_grad([dims([2, 7, 6, 2]), dims([3, 3, 2, 3]), dims([3])], 0.7, { (mut t: Tape, v: [Var]) -> Var =>
+                t.conv(v[0], Weight.of(v[1]), Weight.of(v[2]), o)
+            })
+        }
+        check_grad([dims([2, 4, 3, 5]), dims([1, 1, 5, 3])], 0.7, { (mut t: Tape, v: [Var]) -> Var =>
+            t.conv(v[0], Weight.of(v[1]), Weight.none(), Conv {})
+        })
+    }
+}
+
+test "gradients: grouped and depthwise convolution" {
+    provide { std.tasks.PoolTasks } {
+        check_grad([dims([2, 5, 5, 4]), dims([3, 3, 2, 6]), dims([6])], 0.7, { (mut t: Tape, v: [Var]) -> Var =>
+            t.conv(v[0], Weight.of(v[1]), Weight.of(v[2]), Conv { ph: 1, pw: 1, groups: 2 })
+        })
+        check_grad([dims([2, 5, 5, 4]), dims([3, 3, 1, 4]), dims([4])], 0.7, { (mut t: Tape, v: [Var]) -> Var =>
+            t.conv(v[0], Weight.of(v[1]), Weight.of(v[2]), Conv { sh: 2, sw: 1, ph: 1, pw: 1, groups: 4 })
+        })
+    }
+}
+
+test "gradients: transposed convolution" {
+    provide { std.tasks.PoolTasks } {
+        check_grad([dims([2, 3, 4, 3]), dims([3, 3, 2, 3]), dims([2])], 0.7, { (mut t: Tape, v: [Var]) -> Var =>
+            t.conv_transpose(v[0], Weight.of(v[1]), Weight.of(v[2]), Conv { sh: 2, sw: 2, ph: 1, pw: 1 }, 1)
+        })
+        check_grad([dims([2, 3, 3, 4]), dims([2, 2, 1, 4]), dims([2])], 0.7, { (mut t: Tape, v: [Var]) -> Var =>
+            t.conv_transpose(v[0], Weight.of(v[1]), Weight.of(v[2]), Conv { sh: 2, sw: 1, groups: 2 }, 0)
+        })
+    }
+}
+
+test "gradients: linear, matmul and embedding" {
+    provide { std.tasks.PoolTasks } {
+        check_grad([dims([2, 3, 4]), dims([4, 5]), dims([5])], 0.7, { (mut t: Tape, v: [Var]) -> Var =>
+            t.linear(v[0], Weight.of(v[1]), Weight.of(v[2]))
+        })
+        check_grad([dims([2, 1, 3, 4]), dims([3, 4, 2])], 0.7, { (mut t: Tape, v: [Var]) -> Var => t.matmul(v[0], v[1]) })
+        check_grad([dims([3, 4])], 0.7, { (mut t: Tape, v: [Var]) -> Var => t.embedding(Weight.of(v[0]), [2, 0, 1, 2]) })
+    }
+}
+
+test "gradients: activation curves" {
+    provide { std.tasks.PoolTasks } {
+        for f in [Curve.Relu6, Curve.GeluTanh, Curve.Hardswish, Curve.Hardsigmoid] {
+            check_grad([dims([5, 9])], 1.5, { (mut t: Tape, v: [Var]) -> Var => t.curve(v[0], f) })
+        }
+        for f in [Curve.Relu, Curve.LeakyRelu { slope: 0.1 }, Curve.Gelu, Curve.Silu, Curve.Sigmoid, Curve.Tanh,
+                Curve.Square, Curve.Affine { scale: -2.0, shift: 0.5 }] {
+            check_grad([dims([5, 9])], 1.0, { (mut t: Tape, v: [Var]) -> Var => t.curve(v[0], f) })
+        }
+        check_grad([dims([5, 9])], 0.5, { (mut t: Tape, v: [Var]) -> Var =>
+            t.curve(t.curve(t.curve(v[0], .Square), .Affine { scale: 1.0, shift: 0.5 }), .Sqrt)
+        })
+    }
+}
+
+test "gradients: arithmetic with broadcasting" {
+    provide { std.tasks.PoolTasks } {
+        for i in 0..4u64 {
+            check_grad([dims([2, 3, 4]), dims([3, 1])], 0.5, { (mut t: Tape, v: [Var]) -> Var =>
+                // Kept away from 0 for the division.
+                let y = t.curve(v[1], .Affine { scale: 0.2, shift: 2.0 })
+                match i { 0 => t.add(v[0], y), 1 => t.sub(v[0], y), 2 => t.mul(v[0], y), _ => t.div(v[0], y) }
+            })
+        }
+        // One tensor used twice gets both gradients.
+        check_grad([dims([3, 3])], 0.7, { (mut t: Tape, v: [Var]) -> Var => t.mul(v[0], v[0]) })
+    }
+}
+
+test "gradients: sums, reshape, permute, slice and concatenation" {
+    provide { std.tasks.PoolTasks } {
+        check_grad([dims([2, 3, 4])], 1.0, { (mut t: Tape, v: [Var]) -> Var => t.sum(v[0], [0, 2]) })
+        check_grad([dims([2, 3, 2])], 3.0, { (mut t: Tape, v: [Var]) -> Var => t.mean(v[0], [1]) })
+        check_grad([dims([2, 3, 4])], 1.0, { (mut t: Tape, v: [Var]) -> Var =>
+            t.permute(t.reshape(t.curve(v[0], .Tanh), Dims.of([3, 4, 2])), [2, 0, 1])
+        })
+        check_grad([dims([3, 5, 2])], 1.0, { (mut t: Tape, v: [Var]) -> Var =>
+            t.concat([t.slice(v[0], 1, 0, 2), t.slice(v[0], 1, 1, 5)], 1)
+        })
+        check_grad([dims([2, 2, 3]), dims([2, 2, 1])], 1.0, { (mut t: Tape, v: [Var]) -> Var => t.concat(v, 2) })
+    }
+}
+
+test "gradients: pooling" {
+    provide { std.tasks.PoolTasks } {
+        for p in [Pool.Max, Pool.Average] {
+            for v in [Cells.square(2, 2, 0), Cells.square(3, 2, 1), Cells.Adaptive { h: 3, w: 2 }] {
+                // A maximum passes its gradient to one pixel per window: 12 of 70 for the first one.
+                check_sparse_grad([dims([2, 7, 5, 3])], 1.0, if p == .Max { 7 } else { 3 }, { (mut t: Tape, x: [Var]) -> Var =>
+                    // Weighted so that the pooled gradient isn't spread too thin to measure.
+                    t.curve(t.pool(x[0], p, v), .Affine { scale: 4.0, shift: 0.0 })
+                })
+            }
+        }
+    }
+}
+
+test "gradients: uneven windows and enlarging" {
+    provide { std.tasks.PoolTasks } {
+        let win = Window { kh: 3, kw: 2, sh: 2, sw: 1, ph: 1, pw: 1, dh: 1, dw: 2 }
+        for p in [Pool.Max, Pool.Average, Pool.AverageInside] {
+            check_sparse_grad([dims([2, 6, 5, 2])], 1.0, 4, { (mut t: Tape, x: [Var]) -> Var =>
+                t.curve(t.pool(x[0], p, .Sliding { win }), .Affine { scale: 4.0, shift: 0.0 })
+            })
+        }
+        for smooth in [false, true] {
+            check_grad([dims([2, 3, 4, 2])], 1.0, { (mut t: Tape, x: [Var]) -> Var => t.upsample(x[0], 3, smooth) })
+        }
+    }
+}
+
+test "gradients: losses between boxes" {
+    provide { std.tasks.PoolTasks } {
+        let target: [f32] = [0.0, 0.0, 2.0, 1.0, 5.0, 5.0, 6.0, 7.0]
+        for f in [BoxLoss.Giou, BoxLoss.Diou] {
+            check_grad([dims([2, 4])], 0.2, { (mut t: Tape, x: [Var]) -> Var =>
+                let base = t.input(Dims.of([2, 4]), [0.5f32, 0.3, 2.6, 1.7, 1.0, 1.5, 2.5, 3.0])
+                t.curve(t.box_loss(t.add(x[0], base), target, f), .Affine { scale: 6.0, shift: 0.0 })
+            })
+        }
+        // Equal boxes cost nothing.
+        for f in [BoxLoss.Iou, BoxLoss.Giou, BoxLoss.Diou, BoxLoss.Ciou] {
+            let t = Tape.new()
+            let x = t.leaf(Dims.of([2, 4]), target.to_vec())
+            assert t.value(t.box_loss(x, target, f))[0].abs() < 1.0e-6
+        }
+    }
+}
+
+test "gradients: normalisation" {
+    provide { std.tasks.PoolTasks } {
+        check_grad([dims([3, 4, 6]), dims([6]), dims([6])], 1.0, { (mut t: Tape, v: [Var]) -> Var =>
+            t.layer_norm(v[0], Weight.of(v[1]), Weight.of(v[2]), 1.0e-5)
+        })
+        check_grad([dims([3, 4, 6]), dims([6])], 1.0, { (mut t: Tape, v: [Var]) -> Var => t.rms_norm(v[0], Weight.of(v[1]), 1.0e-6) })
+        check_grad([dims([2, 3, 2, 6]), dims([6]), dims([6])], 1.0, { (mut t: Tape, v: [Var]) -> Var =>
+            t.group_norm(v[0], Weight.of(v[1]), Weight.of(v[2]), 3, 1.0e-5)
+        })
+        for frozen in [false, true] {
+            check_grad([dims([3, 2, 2, 4]), dims([4]), dims([4])], 1.0, { (mut t: Tape, v: [Var]) -> Var =>
+                let mean = t.input(Dims.of([4]), [0.1f32, -0.2, 0.3, 0.0])
+                let variance = t.input(Dims.of([4]), [1.1f32, 0.7, 0.9, 1.3])
+                t.batch_norm(v[0], Weight.of(v[1]), Weight.of(v[2]), Weight.of(mean), Weight.of(variance), BatchNorm { frozen })
+            })
+        }
+    }
+}
+
+test "gradients: softmax and attention" {
+    provide { std.tasks.PoolTasks } {
+        check_grad([dims([4, 3])], 1.0, { (mut t: Tape, v: [Var]) -> Var =>
+            t.curve(t.softmax(v[0]), .Affine { scale: 3.0, shift: 0.0 })
+        })
+        let e: u64 = 4
+        check_grad([dims([2, 3, e]), dims([2, 5, e]), dims([e, e]), dims([e]), dims([e, e]), dims([e, e]), dims([e, e]), dims([e])], 0.9,
+            { (mut t: Tape, v: [Var]) -> Var =>
+                let p = AttentionWeights {
+                    q: Weight.of(v[2]), q_bias: Weight.of(v[3]), k: Weight.of(v[4]), k_bias: Weight.none(),
+                    v: Weight.of(v[5]), v_bias: Weight.none(), out: Weight.of(v[6]), out_bias: Weight.of(v[7]),
+                }
+                t.attention(v[0], v[1], v[1], p, 2, .None)
+            })
+    }
+}
+
+test "gradients: losses" {
+    provide { std.tasks.PoolTasks } {
+        // Targets no input comes near, so no difference crosses a corner.
+        let y: [f32] = [0.0, 1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0, 0.0, 1.0, 0.0]
+        for f in [Loss.Mse, Loss.L1, Loss.Huber { delta: 0.8 }, Loss.SmoothL1 { beta: 0.7 }, Loss.Bce, Loss.Focal { alpha: 0.25, gamma: 2.0 }] {
+            check_grad([dims([4, 3])], 1.0, { (mut t: Tape, v: [Var]) -> Var =>
+                // Scaled up: a mean over 12 values has small gradients.
+                t.curve(t.loss(v[0], y, f), .Affine { scale: 20.0, shift: 0.0 })
+            })
+        }
+        for smoothing in [0.0f32, 0.1] {
+            check_grad([dims([4, 3])], 1.0, { (mut t: Tape, v: [Var]) -> Var =>
+                t.curve(t.cross_entropy(v[0], [2, 0, 1, 1], smoothing), .Affine { scale: 9.0, shift: 0.0 })
+            })
+        }
+        check_grad([dims([4, 3])], 1.0, { (mut t: Tape, v: [Var]) -> Var =>
+            let target = t.input(Dims.of([4, 3]), y.to_vec())
+            t.curve(t.dice(v[0], target, 1.0), .Affine { scale: 30.0, shift: 0.0 })
+        })
+        check_grad([dims([4, 5]), dims([4, 5]), dims([4, 5])], 1.0, { (mut t: Tape, v: [Var]) -> Var =>
+            t.curve(t.triplet(v[0], v[1], v[2], 2.0), .Affine { scale: 9.0, shift: 0.0 })
+        })
+    }
+}
+
+test "dropout keeps the mean, and an inference tape skips it" {
+    let rng = std.rand.seeded(5)
+    let t = Tape.new()
+    let x = t.leaf(Dims.of([10000]), Vec.filled<f32>(10000, 1.0))
+    let y = t.dropout(x, 0.3, mut rng)
+    let zeros: u64 = 0
+    for v in t.value(y) {
+        assert v == 0.0 || (v - 1.0 / 0.7).abs() < 1.0e-6
+        if v == 0.0 { zeros += 1 }
+    }
+    assert zeros > 2800 && zeros < 3200
+    provide { std.tasks.PoolTasks } {
+        let loss = t.sum(y, [0])
+        t.backward(loss)
+        assert t.grad(x) == t.value(y)
+        let u = Tape.inference()
+        let a = u.input(Dims.of([4]), [1.0f32, 2.0, 3.0, 4.0])
+        let b = u.dropout(a, 0.3, mut rng)
+        assert u.value(b) == [1.0f32, 2.0, 3.0, 4.0]
+    }
+}
+
+test "only tensors that want a gradient get one" {
+    provide { std.tasks.PoolTasks } {
+        let t = Tape.new()
+        let x = t.input(Dims.of([2, 2]), [1.0f32, 2.0, 3.0, 4.0])
+        let w = t.leaf(Dims.of([2, 1]), [1.0f32, 1.0])
+        let unused = t.leaf(Dims.of([1]), [1.0f32])
+        let loss = t.sum(t.linear(x, Weight.of(w), Weight.none()), [0, 1])
+        t.backward(loss)
+        assert t.grad(w) == [4.0f32, 6.0]
+        assert t.grad(x).len() == 0 && t.grad(unused).len() == 0
+        // Asking again starts from zero instead of adding up.
+        t.backward(loss)
+        assert t.grad(w) == [4.0f32, 6.0]
+    }
+}
+
+test "sizes that don't fit are refused before any work" {
+    let x = Dims.of([1, 8, 8, 4])
+    let k = Dims.of([3, 3, 4, 8])
+    assert Conv {}.shape(x, k) == .Some(Dims.of([1, 6, 6, 8]))
+    assert Conv { sh: 2, sw: 2, ph: 1, pw: 1 }.shape(x, k) == .Some(Dims.of([1, 4, 4, 8]))
+    for o in [Conv { sh: 0 }, Conv { dw: 0 }, Conv { groups: 0 }, Conv { groups: 3 }, Conv { groups: 2 }, Conv { dh: 4, dw: 4 },
+            Conv { pw: std.u64.MAX }, Conv { sh: std.u64.MAX }, Conv { dw: std.u64.MAX }, Conv { groups: std.u64.MAX }] {
+        assert o.shape(x, k) is .None
+        assert o.transposed_shape(x, k, 0) is .None
+    }
+    assert Conv {}.shape(Dims.of([1, 2, 8, 4]), k) is .None
+    assert Conv {}.shape(Dims.of([8, 8, 4]), k) is .None
+    let big = Dims.of([3, 3, 8, 4])
+    assert Conv { sh: 2, sw: 2, ph: 1, pw: 1 }.transposed_shape(x, big, 1) == .Some(Dims.of([1, 16, 16, 8]))
+    assert Conv { sh: 2, sw: 2, ph: 1, pw: 1 }.transposed_shape(x, big, 2) is .None
+    assert Cells.square(9, 1, 0).shape(x) is .None
+    assert Cells.square(2, 0, 0).shape(x) is .None
+    assert Cells.square(2, 1, 2).shape(x) is .None
+    assert Cells.Adaptive { h: 0, w: 1 }.shape(x) is .None
+}
+
+/// A network with a long branch, ending in one number. Swept as `Net` does it.
+priv fn branched(mut t: Tape, x: Var, w: Var, v: Var, b: Var) -> Var needs { std.tasks.Tasks } {
+    let m = t.mark()
+    let a = t.conv(x, Weight.of(w), Weight.of(b), Conv.same(3))
+    let c = t.curve(a, .Silu)
+    let d = t.pool(c, .Max, Cells.square(3, 1, 1))
+    let e = t.softmax(t.conv(d, Weight.of(v), Weight.none(), Conv.same(3)))
+    let f = t.concat([t.add(e, c), t.div(a, t.curve(c, .Affine { scale: 0.0, shift: 2.0 }))], 3)
+    let y = t.sum(t.mul(f, f), [0, 1, 2, 3])
+    t.sweep(m, y)
+    y
+}
+
+test "half storage gives nearly the same gradients in less memory" {
+    provide { std.tasks.PoolTasks } {
+        let rng = std.rand.seeded(12)
+        let shapes: [Dims] = [dims([2, 9, 8, 4]), dims([3, 3, 4, 6]), dims([3, 3, 6, 6]), dims([6])]
+        let data: Vec<Vec<f32>> = []
+        for s in shapes { data.push(normal(s, 0.5, mut rng)) }
+        let full = Tape.new()
+        let half = Tape.half()
+        let a = leaves(mut full, shapes, data)
+        let b = leaves(mut half, shapes, data)
+        let ya = branched(mut full, a[0], a[1], a[2], a[3])
+        let yb = branched(mut half, b[0], b[1], b[2], b[3])
+        assert half.bytes() * 10 < full.bytes() * 7
+        full.backward(ya)
+        half.backward_scaled(yb, 1024.0)
+        let g = Grads.new()
+        g.add(half, b, 1.0)
+        let s = LossScale.new(1024.0)
+        assert s.unscale(mut g)
+        for i in 0..4u64 {
+            let want = full.grad(a[i])
+            let largest: f32 = 0.0
+            let off: f32 = 0.0
+            for j in 0..want.len() {
+                largest = std.f32.max(largest, want[j].abs())
+                off = std.f32.max(off, (want[j] - g.of(i)[j]).abs())
+            }
+            // `f16` keeps 11 bits, so the results differ, but only that much.
+            assert largest > 0.1 && off > 0.0 && off < largest * 0.004
+        }
+    }
+}
+
+test "a gradient that overflows is reported and lowers the loss scale" {
+    provide { std.tasks.PoolTasks } {
+        let t = Tape.new()
+        let x = t.leaf(Dims.of([1]), [1.0e30f32])
+        let loss = t.sum(t.mul(x, x), [0])
+        let s = LossScale.new(65536.0)
+        t.backward_scaled(t.curve(loss, .Square), s.scale())
+        let g = Grads.new()
+        g.add(t, [x], 1.0)
+        assert !s.unscale(mut g) && s.scale() == 32768.0
+    }
+}

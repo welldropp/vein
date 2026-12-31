@@ -1,0 +1,318 @@
+namespace vein.parity
+
+struct Report { file: vein.io.Writer, rng: std.rand.Rng }
+
+priv fn dims(d: [u64]) -> vein.Dims { vein.Dims.of(d) }
+priv fn wt(v: vein.Var) -> vein.Weight { vein.Weight.of(v) }
+
+/// Runs `f` on random inputs and writes them, its output, the random numbers that weigh the output
+/// into a loss, and the gradient of every input. Weights and loss are scaled as in real training,
+/// which keeps every number near 1, where `f32` can resolve the 1e-5 limit.
+priv fn case(mut r: Report, name: str, shapes: [vein.Dims], f: |mut vein.Tape, [vein.Var]| -> vein.Var from {}) needs { std.tasks.Tasks } fails { vein.io.Error } {
+    let t = vein.Tape.new()
+    let vars: Vec<vein.Var> = []
+    for i in 0..shapes.len() {
+        let s = shapes[i]
+        let fan = if i == 0 || s.rank() < 2 { 1 } else { s.len() / s.last() }
+        let x = vein.normal(s, 1.0 / fan.to_f32().sqrt(), mut r.rng)
+        r.file.add_f32("$name/in$i", shapes[i].list(), x)?
+        vars.push(t.leaf(shapes[i], move x))
+    }
+    let out = f(mut t, vars)
+    let shape = t.shape(out)
+    // A loss is a single number: weigh it by 1, as training does.
+    let mix = if shape.len() == 1 { [1.0f32].to_vec() } else { vein.normal(shape, 1.0 / shape.len().to_f32().sqrt(), mut r.rng) }
+    r.file.add_f32("$name/out", shape.list(), t.value(out))?
+    r.file.add_f32("$name/mix", shape.list(), mix)?
+    let axes: Vec<u64> = []
+    for i in 0..shape.rank() { axes.push(i) }
+    let m = t.input(shape, move mix)
+    let loss = t.sum(t.mul(out, m), axes)
+    t.backward(loss)
+    for i in 0..shapes.len() { r.file.add_f32("$name/grad$i", shapes[i].list(), t.grad(vars[i]))? }
+}
+
+priv fn convolutions(mut r: Report) needs { std.tasks.Tasks } fails { vein.io.Error } {
+    let x = dims([3, 17, 14, 8])
+    for (name, k, in_c, out_c, o) in [
+        ("conv", 3u64, 8u64, 21u64, vein.Conv { ph: 1, pw: 1 }), ("conv_strided", 3, 8, 16, vein.Conv { sh: 2, sw: 2, ph: 1, pw: 1 }),
+        ("conv_dilated", 3, 8, 7, vein.Conv { ph: 2, pw: 2, dh: 2, dw: 2 }), ("conv_grouped", 3, 2, 12, vein.Conv { ph: 1, pw: 1, groups: 4 }),
+        ("conv_depthwise", 5, 1, 8, vein.Conv { sh: 2, sw: 2, ph: 2, pw: 2, groups: 8 }), ("conv_multiplier", 3, 1, 16, vein.Conv { groups: 8 }),
+        ("conv_pointwise", 1, 8, 33, vein.Conv {}),
+    ] {
+        case(mut r, name, [x, dims([k, k, in_c, out_c]), dims([out_c])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var =>
+            t.conv(v[0], wt(v[1]), wt(v[2]), o)
+        })?
+    }
+    // Padding this wide leaves the in-place kernel for the one that copies patches.
+    case(mut r, "conv_wide_pad", [dims([2, 4, 5, 3]), dims([3, 3, 3, 5]), dims([5])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var =>
+        t.conv(v[0], wt(v[1]), wt(v[2]), vein.Conv { ph: 6, pw: 6, dh: 5, dw: 5 })
+    })?
+    case(mut r, "conv_wide_pad_grouped", [dims([2, 4, 5, 6]), dims([3, 3, 3, 4]), dims([4])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var =>
+        t.conv(v[0], wt(v[1]), wt(v[2]), vein.Conv { sh: 2, sw: 2, ph: 6, pw: 6, groups: 2 })
+    })?
+    case(mut r, "conv_depthwise_dense", [x, dims([3, 3, 1, 8]), dims([8])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var =>
+        t.conv(v[0], wt(v[1]), wt(v[2]), vein.Conv { ph: 1, pw: 1, groups: 8 })
+    })?
+    // More patch entries than one slab holds, and more rows than one strip.
+    case(mut r, "conv_deep", [dims([2, 24, 40, 40]), dims([3, 3, 40, 18]), dims([18])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var =>
+        t.conv(v[0], wt(v[1]), wt(v[2]), vein.Conv { ph: 1, pw: 1 })
+    })?
+    case(mut r, "conv_uneven", [x, dims([3, 5, 8, 10]), dims([10])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var =>
+        t.conv(v[0], wt(v[1]), wt(v[2]), vein.Conv { sh: 2, sw: 1, ph: 1, pw: 4, dh: 1, dw: 2 })
+    })?
+    case(mut r, "conv_uneven_grouped", [x, dims([5, 3, 2, 12]), dims([12])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var =>
+        t.conv(v[0], wt(v[1]), wt(v[2]), vein.Conv { sh: 1, sw: 3, ph: 0, pw: 2, dh: 2, dw: 1, groups: 4 })
+    })?
+    case(mut r, "conv_uneven_depthwise", [x, dims([3, 5, 1, 8]), dims([8])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var =>
+        t.conv(v[0], wt(v[1]), wt(v[2]), vein.Conv { sh: 1, sw: 2, ph: 2, pw: 1, dh: 2, dw: 1, groups: 8 })
+    })?
+    case(mut r, "conv_oblong", [x, dims([1, 5, 8, 6])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var =>
+        t.conv(v[0], wt(v[1]), vein.Weight.none(), vein.Conv {})
+    })?
+    case(mut r, "conv_transposed", [dims([3, 7, 6, 8]), dims([3, 3, 5, 8]), dims([5])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var =>
+        t.conv_transpose(v[0], wt(v[1]), wt(v[2]), vein.Conv { sh: 2, sw: 2, ph: 1, pw: 1 }, 1)
+    })?
+    case(mut r, "conv_transposed_grouped", [dims([2, 5, 6, 8]), dims([4, 4, 3, 8]), dims([6])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var =>
+        t.conv_transpose(v[0], wt(v[1]), wt(v[2]), vein.Conv { sh: 2, sw: 2, ph: 1, pw: 1, groups: 2 }, 0)
+    })?
+}
+
+priv fn layers(mut r: Report) needs { std.tasks.Tasks } fails { vein.io.Error } {
+    for (name, p) in [("max", vein.Pool.Max), ("average", vein.Pool.Average)] {
+        for (kind, w) in [("2x2", vein.Cells.square(2, 2, 0)), ("3x3", vein.Cells.square(3, 2, 1)),
+                ("adaptive", vein.Cells.Adaptive { h: 4, w: 3 }), ("global", vein.Cells.Adaptive { h: 1, w: 1 })] {
+            case(mut r, "pool_${name}_$kind", [dims([3, 11, 10, 6])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var => t.pool(v[0], p, w) })?
+        }
+    }
+    let win = vein.Window { kh: 3, kw: 2, sh: 1, sw: 2, ph: 1, pw: 1, dh: 2, dw: 3 }
+    case(mut r, "pool_max_uneven", [dims([3, 11, 10, 6])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var => t.pool(v[0], .Max, .Sliding { win }) })?
+    let slab = vein.Window { kh: 3, kw: 5, sh: 2, sw: 1, ph: 1, pw: 2 }
+    case(mut r, "pool_average_uneven", [dims([3, 11, 10, 6])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var => t.pool(v[0], .Average, .Sliding { win: slab }) })?
+    case(mut r, "pool_average_inside", [dims([3, 11, 10, 6])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var => t.pool(v[0], .AverageInside, .Sliding { win: slab }) })?
+    for (name, by, smooth) in [("upsample_nearest", 3u64, false), ("upsample_bilinear", 2, true), ("upsample_bilinear_3", 3, true)] {
+        case(mut r, name, [dims([2, 4, 5, 3])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var => t.upsample(v[0], by, smooth) })?
+    }
+    for (name, f) in [("relu6", vein.Curve.Relu6), ("gelu_tanh", vein.Curve.GeluTanh), ("hardswish", vein.Curve.Hardswish), ("hardsigmoid", vein.Curve.Hardsigmoid)] {
+        // Four times wider, to reach the flat ends.
+        case(mut r, name, [dims([7, 31])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var => t.curve(t.curve(v[0], .Affine { scale: 4.0, shift: 0.0 }), f) })?
+    }
+    case(mut r, "rms_norm", [dims([4, 9, 24]), dims([24])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var => t.rms_norm(v[0], wt(v[1]), 1.0e-6) })?
+    for (name, f) in [("relu", vein.Curve.Relu), ("leaky_relu", vein.Curve.LeakyRelu { slope: 0.1 }), ("gelu", vein.Curve.Gelu),
+            ("silu", vein.Curve.Silu), ("sigmoid", vein.Curve.Sigmoid), ("tanh", vein.Curve.Tanh), ("square", vein.Curve.Square),
+            ("affine", vein.Curve.Affine { scale: -1.5, shift: 0.25 })] {
+        case(mut r, name, [dims([7, 31])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var => t.curve(v[0], f) })?
+    }
+    case(mut r, "sqrt", [dims([7, 31])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var =>
+        t.curve(t.curve(t.curve(v[0], .Square), .Affine { scale: 1.0, shift: 0.5 }), .Sqrt)
+    })?
+    case(mut r, "layer_norm", [dims([4, 9, 24]), dims([24]), dims([24])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var =>
+        t.layer_norm(v[0], wt(v[1]), wt(v[2]), 1.0e-5)
+    })?
+    case(mut r, "group_norm", [dims([3, 6, 5, 12]), dims([12]), dims([12])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var =>
+        t.group_norm(v[0], wt(v[1]), wt(v[2]), 4, 1.0e-5)
+    })?
+    case(mut r, "linear", [dims([4, 9, 20]), dims([20, 35]), dims([35])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var =>
+        t.linear(v[0], wt(v[1]), wt(v[2]))
+    })?
+    case(mut r, "embedding", [dims([10, 6])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var => t.embedding(wt(v[0]), [3, 0, 9, 3, 7]) })?
+    let e: u64 = 24
+    case(mut r, "attention", [dims([3, 7, e]), dims([3, 5, e]), dims([e, e]), dims([e]), dims([e, e]), dims([e]), dims([e, e]), dims([e]), dims([e, e]), dims([e])],
+        { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var =>
+            let p = vein.AttentionWeights { q: wt(v[2]), q_bias: wt(v[3]), k: wt(v[4]), k_bias: wt(v[5]), v: wt(v[6]), v_bias: wt(v[7]), out: wt(v[8]), out_bias: wt(v[9]) }
+            t.attention(v[0], v[1], v[1], p, 4, .None)
+        })?
+    case(mut r, "attention_causal", [dims([2, 6, e]), dims([e, e]), dims([e, e]), dims([e, e]), dims([e, e])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var =>
+        let none = vein.Weight.none()
+        let p = vein.AttentionWeights { q: wt(v[1]), q_bias: none, k: wt(v[2]), k_bias: vein.Weight.none(), v: wt(v[3]), v_bias: vein.Weight.none(), out: wt(v[4]), out_bias: vein.Weight.none() }
+        let hide = Vec.filled<f32>(36, 0.0)
+        for i in 0..6u64 { for j in i + 1..6 { hide[i * 6 + j] = std.f32.NEG_INFINITY } }
+        let mask = t.input(dims([6, 6]), move hide)
+        t.attention(v[0], v[0], v[0], p, 3, .Some(mask))
+    })?
+}
+
+priv fn arithmetic(mut r: Report) needs { std.tasks.Tasks } fails { vein.io.Error } {
+    let a = dims([4, 1, 5, 3])
+    let b = dims([6, 5, 1])
+    case(mut r, "add", [a, b], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var => t.add(v[0], v[1]) })?
+    case(mut r, "sub", [a, b], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var => t.sub(v[0], v[1]) })?
+    case(mut r, "mul", [a, b], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var => t.mul(v[0], v[1]) })?
+    case(mut r, "div", [a, b], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var =>
+        t.div(v[0], t.curve(t.curve(v[1], .Square), .Affine { scale: 1.0, shift: 1.0 }))
+    })?
+    case(mut r, "matmul", [dims([4, 1, 7, 9]), dims([3, 9, 8])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var => t.matmul(v[0], v[1]) })?
+    // Large enough for the threaded kernel.
+    case(mut r, "matmul_large", [dims([130, 70]), dims([70, 90])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var => t.matmul(v[0], v[1]) })?
+    case(mut r, "sum", [dims([3, 4, 5])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var => t.sum(v[0], [0, 2]) })?
+    case(mut r, "mean", [dims([3, 4, 5])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var => t.mean(v[0], [1]) })?
+    case(mut r, "reshape", [dims([3, 4, 5])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var => t.reshape(v[0], dims([2, 30])) })?
+    case(mut r, "permute", [dims([3, 4, 5, 2])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var => t.permute(v[0], [3, 1, 0, 2]) })?
+    case(mut r, "slice", [dims([3, 8, 5])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var => t.slice(v[0], 1, 2, 7) })?
+    case(mut r, "concat", [dims([3, 2, 5]), dims([3, 4, 5]), dims([3, 1, 5])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var => t.concat(v, 1) })?
+    case(mut r, "softmax", [dims([6, 11])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var => t.softmax(v[0]) })?
+    let x = vein.normal(dims([3, 4, 5]), 1.0, mut r.rng)
+    r.file.add_f32("tensor_max/in0", [3, 4, 5], x)?
+    let top = vein.TensorView.of(x, dims([3, 4, 5])).max([0, 2])
+    r.file.add_f32("tensor_max/out", [4], top.data())?
+    let soft = vein.TensorView.of(x, dims([3, 4, 5])).softmax(1)
+    r.file.add_f32("tensor_softmax/out", [3, 4, 5], soft.data())?
+}
+
+priv fn losses(mut r: Report) needs { std.tasks.Tasks } fails { vein.io.Error } {
+    let target: Vec<f32> = []
+    for _ in 0..40u64 { target.push(r.rng.unit_f32()) }
+    r.file.add_f32("target", [8, 5], target)?
+    for (name, f) in [("mse", vein.Loss.Mse), ("l1", vein.Loss.L1), ("huber", vein.Loss.Huber { delta: 0.6 }), ("smooth_l1", vein.Loss.SmoothL1 { beta: 0.4 }), ("bce", vein.Loss.Bce),
+            ("focal", vein.Loss.Focal { alpha: 0.25, gamma: 2.0 })] {
+        case(mut r, "loss_$name", [dims([8, 5])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var => t.loss(v[0], target, f) })?
+    }
+    for (name, s) in [("cross_entropy", 0.0f32), ("label_smoothing", 0.1)] {
+        case(mut r, "loss_$name", [dims([8, 5])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var => t.cross_entropy(v[0], [0, 1, 2, 3, 4, 3, 2, 1], s) })?
+    }
+    case(mut r, "loss_dice", [dims([8, 5])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var =>
+        let y = t.input(dims([8, 5]), target.clone())
+        t.dice(v[0], y, 1.0)
+    })?
+    case(mut r, "loss_triplet", [dims([8, 5]), dims([8, 5]), dims([8, 5])], { (mut t: vein.Tape, v: [vein.Var]) -> vein.Var =>
+        t.triplet(v[0], v[1], v[2], 1.0)
+    })?
+}
+
+/// Losses between boxes, a quarter of which do not touch.
+priv fn boxes(mut r: Report) needs { std.tasks.Tasks } fails { vein.io.Error } {
+    let from: Vec<f32> = []
+    let to: Vec<f32> = []
+    for i in 0..12u64 {
+        for (which, away) in [(0u64, 0.0f32), (1, if i % 4 == 3 { 3.0 } else { 0.0 })] {
+            let x = r.rng.unit_f32() * 0.5 + away
+            let y = r.rng.unit_f32() * 0.5
+            let all: [f32; 4] = [x, y, x + 0.4 + r.rng.unit_f32(), y + 0.4 + r.rng.unit_f32()]
+            for v in all { if which == 0 { from.push(v) } else { to.push(v) } }
+        }
+    }
+    r.file.add_f32("boxes", [12, 4], to)?
+    for (name, f) in [("iou", vein.BoxLoss.Iou), ("giou", vein.BoxLoss.Giou), ("diou", vein.BoxLoss.Diou), ("ciou", vein.BoxLoss.Ciou)] {
+        let t = vein.Tape.new()
+        let x = t.leaf(dims([12, 4]), from.clone())
+        let loss = t.box_loss(x, to, f)
+        t.backward(loss)
+        r.file.add_f32("box_$name/in0", [12, 4], from)?
+        r.file.add_f32("box_$name/out", [], t.value(loss))?
+        r.file.add_f32("box_$name/grad0", [12, 4], t.grad(x))?
+    }
+}
+
+/// Batch norm: three training passes, then one with the running statistics they left.
+priv fn batch_norm(mut r: Report) needs { std.tasks.Tasks } fails { vein.io.Error } {
+    let p = vein.Params.new()
+    let c = dims([6])
+    p.add("weight", c, vein.normal(c, 1.0, mut r.rng), .Trained)
+    p.add("bias", c, vein.normal(c, 1.0, mut r.rng), .Trained)
+    p.add("mean", c, Vec.filled<f32>(6, 0.0), .Buffer)
+    p.add("var", c, Vec.filled<f32>(6, 1.0), .Buffer)
+    r.file.add_f32("batch_norm/weight", [6], p.items[0].data)?
+    r.file.add_f32("batch_norm/bias", [6], p.items[1].data)?
+    let shape = dims([4, 5, 3, 6])
+    for pass in 0..4u64 {
+        let x = vein.normal(shape, 1.0 + pass.to_f32(), mut r.rng)
+        let mix = vein.normal(shape, 1.0, mut r.rng)
+        r.file.add_f32("batch_norm/in$pass", shape.list(), x)?
+        r.file.add_f32("batch_norm/mix$pass", shape.list(), mix)?
+        let t = if pass < 3 { vein.Tape.new() } else { vein.Tape.inference() }
+        let vars = p.record(mut t)
+        let w = p.weights(vars)
+        let v = t.leaf(shape, move x)
+        let out = t.batch_norm(v, w[0], w[1], w[2], w[3], vein.BatchNorm {})
+        r.file.add_f32("batch_norm/out$pass", shape.list(), t.value(out))?
+        if pass < 3 {
+            let m = t.input(shape, move mix)
+            let loss = t.sum(t.mul(out, m), [0, 1, 2, 3])
+            t.backward(loss)
+            r.file.add_f32("batch_norm/grad$pass", shape.list(), t.grad(v))?
+            r.file.add_f32("batch_norm/weight_grad$pass", [6], t.grad(vars[0]))?
+            r.file.add_f32("batch_norm/bias_grad$pass", [6], t.grad(vars[1]))?
+            p.keep_stats(t, vars)
+        }
+    }
+    r.file.add_f32("batch_norm/mean", [6], p.items[2].data)?
+    r.file.add_f32("batch_norm/var", [6], p.items[3].data)?
+}
+
+/// Twelve updates of one parameter with gradients that both sides know.
+priv fn optimisers(mut r: Report) needs { std.tasks.Tasks } fails { vein.io.Error } {
+    let shape = dims([5, 4])
+    let start = vein.normal(shape, 1.0, mut r.rng)
+    let grads = vein.normal(dims([12, 5, 4]), 1.0, mut r.rng)
+    r.file.add_f32("optim/start", shape.list(), start)?
+    r.file.add_f32("optim/grads", [12, 5, 4], grads)?
+    for (name, rule) in [
+        ("sgd", vein.Rule.Sgd { momentum: 0.0, nesterov: false, decay: 0.0 }), ("momentum", vein.Rule.Sgd { momentum: 0.9, nesterov: false, decay: 0.01 }),
+        ("nesterov", vein.Rule.Sgd { momentum: 0.9, nesterov: true, decay: 0.01 }), ("adam", vein.Rule.adamw(0.0)), ("adamw", vein.Rule.adamw(0.05)),
+        ("rmsprop", vein.Rule.RmsProp { alpha: 0.95, eps: 1.0e-8, momentum: 0.8, decay: 0.01 }),
+    ] {
+        let p = vein.Params.new()
+        p.add("p", shape, start.clone(), .Trained)
+        p.add("still", dims([1]), [3.0f32], .Frozen)
+        let o = vein.Optimizer.new(rule)
+        let ema = vein.Average.new(0.9)
+        let swa = vein.Average.new(0.0)
+        for step in 0..12u64 {
+            let g = given(p, grads[step * 20..step * 20 + 20])
+            o.update(mut p, g, 0.02)
+            ema.update(p)
+            swa.update(p)
+        }
+        r.file.add_f32("optim/$name", shape.list(), p.items[0].data)?
+        r.file.add_f32("optim/${name}_ema", shape.list(), ema.params(p).items[0].data)?
+        r.file.add_f32("optim/${name}_swa", shape.list(), swa.params(p).items[0].data)?
+        assert p.items[1].data[0] == 3.0
+    }
+    // Clipping, and two batches added up with half the weight each.
+    let p = vein.Params.new()
+    p.add("p", shape, start.clone(), .Trained)
+    let g = given(p, grads[0..20])
+    r.file.add_f32("optim/norm", [1], [g.clip(0.5)])?
+    r.file.add_f32("optim/clipped", shape.list(), g.of(0))?
+}
+
+/// The gradients of `sum(p * g)`, which are `g`, through the tape.
+priv fn given(p: vein.Params, g: [f32]) -> vein.Grads needs { std.tasks.Tasks } {
+    let t = vein.Tape.new()
+    let vars = p.record(mut t)
+    let m = t.input(p.items[0].shape, g.to_vec())
+    let loss = t.sum(t.mul(vars[0], m), [0, 1])
+    t.backward(loss)
+    let out = vein.Grads.new()
+    // In two halves, to cover accumulation.
+    out.add(t, vars, 0.5)
+    out.add(t, vars, 0.5)
+    out
+}
+
+priv fn schedules(mut r: Report) fails { vein.io.Error } {
+    for (name, s) in [("step", vein.Schedule { rate: 0.1, decay: .Step { every: 7, factor: 0.5 } }),
+            ("cosine", vein.Schedule { rate: 0.1, decay: .Cosine { steps: 30, floor: 0.001 } }),
+            ("warmup", vein.Schedule { rate: 0.1, warmup: 5, decay: .Constant })] {
+        let v: Vec<f32> = []
+        for i in 0..30u64 { v.push(s.at(i)) }
+        r.file.add_f32("schedule/$name", [30], v)?
+    }
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, vein.io.Error, vein.Error } {
+    let args = std.os.args()
+    provide { std.tasks.PoolTasks, vein.NoCustom } {
+        if args.len() > 1 { return whole_networks(args)? }
+        let r = Report { file: vein.io.Writer.new(), rng: std.rand.seeded(23) }
+        convolutions(mut r)?
+        layers(mut r)?
+        arithmetic(mut r)?
+        losses(mut r)?
+        boxes(mut r)?
+        batch_norm(mut r)?
+        optimisers(mut r)?
+        schedules(mut r)?
+        std.sys.Fs.write(args[0], r.file.finish())?
+    }
+}

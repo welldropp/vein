@@ -130,6 +130,7 @@ priv fn columns(src: [f32], cols: u64, from: u64, to: u64) -> Vec<f32> {
 }
 
 pub fn Infer.new(move m: Model) -> Infer {
+    m.settle()
     let Model { sizes, layers, reads, shapes, params, pre } = move m
     let count = sizes.len()
     // The last layer that reads each value. The output is read by the caller.
@@ -292,10 +293,10 @@ priv fn step(s: Step, slots: [Vec<f32>], params: [Vec<f32>], shapes: [Shape], n:
         .Upsample { by, smooth } => { if smooth { bilinear(x, a, n, by, mut out) } else { nearest(x, a, n, by, mut out) } }
         .Attention { heads, qkv_b, out_b, .. } => attention(x, a, n, heads, s.packed, params[qkv_b], params[out_b], mut out),
         .Custom { id, params: mine } => {
-            let t = Tape.new()
-            let input = t.leaf(Shape { n, ..a }, x.to_vec())
+            let t = Tape.inference()
+            let input = t.input(Shape { n, ..a }.dims(), x.to_vec())
             let vars: Vec<Var> = []
-            for j in mine { vars.push(t.leaf(shapes[j], params[j].clone())) }
+            for j in mine { vars.push(t.input(Dims.of([shapes[j].w, shapes[j].c]), params[j].clone())) }
             let y = CustomBlock.forward(id, mut t, input, vars)
             let _ = std.slice.copy_from(mut out.view_of_mut(), t.value(y))
         }

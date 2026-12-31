@@ -7,13 +7,14 @@ namespace vein.io
 pub const MAX_HEADER_BYTES: u64 = 100_000_000
 
 @derive(Copy, Eq, Show)
-pub enum Error { Truncated, BadHeader, BadTensor, UnsupportedDtype, NotFound }
+pub enum Error { Truncated, BadHeader, BadTensor, UnsupportedDtype, NotFound, Damaged }
 
 /// `Bf16` can be read (it widens to `f32`), although Blood has no `bfloat16` type to compute in.
 @derive(Copy, Eq, Show)
 pub enum Dtype { F32, F16, Bf16, Other }
 
-pub struct Entry { pub name: str, pub dtype: Dtype, pub shape: Vec<u64>, pub begin: u64, pub end: u64 }
+/// `label` is the dtype as the file spells it.
+pub struct Entry { pub name: str, pub dtype: Dtype, pub label: str, pub shape: Vec<u64>, pub begin: u64, pub end: u64 }
 
 pub struct Safetensors { pub entries: Vec<Entry>, pub meta: Vec<(str, str)>, pub data_at: u64 }
 
@@ -63,7 +64,7 @@ priv fn read_entry(name: str, v: std.json.Value) -> Entry fails { Error } {
     if size == 0 { fail Error.UnsupportedDtype }
     let .Some(want) = byte_len(shape, size) else { fail Error.BadTensor }
     if want != end - begin { fail Error.BadTensor }
-    Entry { name: name.clone(), dtype: dtype_of(dtype), shape: move shape, begin, end }
+    Entry { name: name.clone(), dtype: dtype_of(dtype), label: dtype.clone(), shape: move shape, begin, end }
 }
 
 /// Reads and validates the header. Tensors must cover the data section with no gap or overlap.

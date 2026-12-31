@@ -184,7 +184,9 @@ class _Writer:
         if t is nn.BatchNorm2d:
             if x.kind != "image" or m.running_mean is None:
                 self.fail(node, "needs an image and running statistics")
-            return self.add(f"batchnorm {self.names(name, 'weight', 'bias', 'running_mean', 'running_var')} eps={m.eps:g}", x, kind="image")
+            # Only training needs it. None, a plain average over all batches, has no counterpart.
+            rate = "" if m.momentum in (None, 0.1) else f" momentum={m.momentum:g}"
+            return self.add(f"batchnorm {self.names(name, 'weight', 'bias', 'running_mean', 'running_var')} eps={m.eps:g}{rate}", x, kind="image")
         if t is nn.LayerNorm:
             width = self.seen[node][-1]
             if x.kind not in ("tokens", "last", "vector") or tuple(m.normalized_shape) != (width,):

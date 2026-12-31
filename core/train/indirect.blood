@@ -1,0 +1,194 @@
+/// Convolution that reads its pixels where they are, instead of copying every patch out first.
+/// Entry `(r, p)` of the matrix that `kernel` in `gemm.blood` expects packed is here
+/// `x[down[r] + across[p]]`. With pixels down and patch entries across that is a convolution; with
+/// the two swapped it is the gradient of the weights.
+namespace vein
+
+/// Whether an image with its padding stays within four times its own size. Beyond that, extreme
+/// padding from a model file would cost more memory than the network itself.
+priv fn in_place(q: Geometry) -> bool {
+    !is_depthwise(q) && !is_pointwise(q) && (q.h + 2 * q.ph) * (q.w + 2 * q.pw) <= 4 * q.h * q.w
+}
+
+/// Output rows per strip.
+priv fn strip_rows(q: Geometry) -> u64 { 16384 / (q.w * q.c * q.sh) + 1 }
+
+/// The rows of one image that output rows `y0..y1` read, with zeros for the padding.
+priv fn strip(q: Geometry, image: [f32], y0: u64, y1: u64) -> Vec<f32> {
+    let line = (q.w + 2 * q.pw) * q.c
+    let rows = (y1 - y0 - 1) * q.sh + (q.kh - 1) * q.dh + 1
+    let out = Vec.filled<f32>(rows * line, 0.0)
+    let run = q.w * q.c
+    for r in 0..rows {
+        let y = y0 * q.sh + r
+        if y < q.ph || y - q.ph >= q.h { continue }
+        let to = r * line + q.pw * q.c
+        copy_run(mut out[to..to + run], image[(y - q.ph) * run..(y - q.ph + 1) * run])
+    }
+    out
+}
+
+/// Where the patch of each output pixel starts in a strip of `rows` output rows.
+priv fn patch_starts(q: Geometry, rows: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(rows * q.ow)
+    for y in 0..rows { for z in 0..q.ow { out.push((y * q.sh * (q.w + 2 * q.pw) + z * q.sw) * q.c) } }
+    out
+}
+
+/// Where each entry of a patch of group `g` lies, counted from the start of the patch.
+priv fn patch_entries(q: Geometry, g: u64) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(patch_len(q))
+    for ky in 0..q.kh { for kx in 0..q.kw { for i in 0..group_in(q) {
+        out.push((ky * q.dh * (q.w + 2 * q.pw) + kx * q.dw) * q.c + g * group_in(q) + i)
+    } } }
+    out
+}
+
+/// Convolves output rows `y0..y1` of one image. `packed` holds the weights of each group.
+priv fn strip_forward(q: Geometry, image: [f32], packed: [Packed], y0: u64, y1: u64, mut out: [f32]) {
+    let x = strip(q, image, y0, y1)
+    let starts = patch_starts(q, y1 - y0)
+    let wide = (group_out(q) + NR - 1) / NR * NR
+    for g in 0..q.groups {
+        let entries = patch_entries(q, g)
+        let p0: u64 = 0
+        while p0 < entries.len() {
+            let p1 = std.num.min(p0 + KC, entries.len())
+            indirect_rows(x, starts, entries[p0..p1], group_out(q), packed[g].data[wide * p0..wide * p1], mut out, g * group_out(q), q.oc)
+            p0 = p1
+        }
+    }
+}
+
+/// Adds the weight gradient of output rows `y0..y1` of one image to `out`. `d` is the gradient of
+/// those rows.
+priv fn strip_weight_grad(q: Geometry, image: [f32], d: [f32], y0: u64, y1: u64, mut out: [f32]) {
+    let x = strip(q, image, y0, y1)
+    let starts = patch_starts(q, y1 - y0)
+    let og = group_out(q)
+    let packed = Vec.filled<f32>((og + NR - 1) / NR * NR * KC, 0.0)
+    for g in 0..q.groups {
+        let mine: Vec<f32> = []
+        if q.groups > 1 {
+            mine = Vec.filled<f32>(starts.len() * og, 0.0)
+            take_group(d, q.oc, g, og, mut mine)
+        }
+        let entries = patch_entries(q, g)
+        let p0: u64 = 0
+        while p0 < starts.len() {
+            let p1 = std.num.min(p0 + KC, starts.len())
+            pack_b(if q.groups > 1 { mine.view_of() } else { d }, og, p0, p1 - p0, mut packed)
+            indirect_rows(x, entries, starts[p0..p1], og, packed, mut out, g * og, q.oc)
+            p0 = p1
+        }
+    }
+}
+
+/// The input gradient of a convolution with stride 1 is a convolution too: the kernel turned by
+/// 180 degrees, with inputs and outputs swapped. `None` if this one has no such form.
+priv fn turned(q: Geometry) -> Option<Geometry> {
+    let down = (q.kh - 1) * q.dh
+    let across = (q.kw - 1) * q.dw
+    if q.sh != 1 || q.sw != 1 || q.ph > down || q.pw > across || is_pointwise(q) { return .None }
+    .Some(Geometry {
+        n: q.n, h: q.oh, w: q.ow, c: q.oc, kh: q.kh, kw: q.kw, oh: q.h, ow: q.w, oc: q.c
+        sh: 1, sw: 1, ph: down - q.ph, pw: across - q.pw, dh: q.dh, dw: q.dw, groups: q.groups
+    })
+}
+
+/// The weights that go with `turned`.
+priv fn turned_weight(q: Geometry, w: [f32]) -> Vec<f32> {
+    let out = Vec.filled<f32>(w.len(), 0.0)
+    let (cg, og) = (group_in(q), group_out(q))
+    let cells = q.kh * q.kw
+    for k in 0..cells { for g in 0..q.groups { for i in 0..cg { for o in 0..og {
+        out[((cells - 1 - k) * og + o) * q.c + g * cg + i] = w[(k * cg + i) * q.oc + g * og + o]
+    } } } }
+    out
+}
+
+/// Adds the product to the rows of `c` that start at `first`, `first + ldc`, ... `bp` is packed by
+/// `pack_b`.
+priv fn indirect_rows(x: [f32], down: [u64], across: [u64], n: u64, bp: [f32], mut c: [f32], first: u64, ldc: u64) {
+    let size = across.len() * NR
+    let span: u64 = 0
+    for e in across { span = std.num.max(span, e + 1) }
+    let i: u64 = 0
+    while i < down.len() {
+        let h = std.num.min(MR, down.len() - i)
+        // Rows past the end repeat the first one, and their results are dropped.
+        let d: [u64; 6] = [down[i]; 6]
+        for r in 1..h { d[r] = down[i + r] }
+        let j: u64 = 0
+        let panel: u64 = 0
+        while j < n {
+            let w = std.num.min(NR, n - j)
+            let at = first + i * ldc + j
+            if h == MR && w == NR {
+                indirect_kernel(x, d, span, across, bp[panel..panel + size], mut c, at, ldc)
+            } else {
+                let t: [f32; 96] = [0.0; 96]
+                indirect_kernel(x, d, span, across, bp[panel..panel + size], mut t, 0, NR)
+                for r in 0..h { add_run(mut c[at + r * ldc..at + r * ldc + w], t[r * NR..r * NR + w]) }
+            }
+            j += NR
+            panel += size
+        }
+        i += MR
+    }
+}
+
+/// `span` is larger than every entry of `across`. Six rows of one length need one bounds check
+/// instead of six.
+@inline(never)
+@overflow(wrap)
+priv fn indirect_kernel(x: [f32], d: [u64; 6], span: u64, across: [u64], b: [f32], mut c: [f32], at: u64, ldc: u64) {
+    let z = std.simd.f32x8.splat(0.0)
+    let x0 = z
+    let y0 = z
+    let x1 = z
+    let y1 = z
+    let x2 = z
+    let y2 = z
+    let x3 = z
+    let y3 = z
+    let x4 = z
+    let y4 = z
+    let x5 = z
+    let y5 = z
+    let r0 = x[d[0]..d[0] + span]
+    let r1 = x[d[1]..d[1] + span]
+    let r2 = x[d[2]..d[2] + span]
+    let r3 = x[d[3]..d[3] + span]
+    let r4 = x[d[4]..d[4] + span]
+    let r5 = x[d[5]..d[5] + span]
+    for p in 0..across.len() {
+        let e = across[p]
+        let b0 = load(b, p * 16)
+        let b1 = load(b, p * 16 + 8)
+        let v0 = std.simd.f32x8.splat(r0[e])
+        x0 = std.simd.f32x8.fma(v0, b0, x0)
+        y0 = std.simd.f32x8.fma(v0, b1, y0)
+        let v1 = std.simd.f32x8.splat(r1[e])
+        x1 = std.simd.f32x8.fma(v1, b0, x1)
+        y1 = std.simd.f32x8.fma(v1, b1, y1)
+        let v2 = std.simd.f32x8.splat(r2[e])
+        x2 = std.simd.f32x8.fma(v2, b0, x2)
+        y2 = std.simd.f32x8.fma(v2, b1, y2)
+        let v3 = std.simd.f32x8.splat(r3[e])
+        x3 = std.simd.f32x8.fma(v3, b0, x3)
+        y3 = std.simd.f32x8.fma(v3, b1, y3)
+        let v4 = std.simd.f32x8.splat(r4[e])
+        x4 = std.simd.f32x8.fma(v4, b0, x4)
+        y4 = std.simd.f32x8.fma(v4, b1, y4)
+        let v5 = std.simd.f32x8.splat(r5[e])
+        x5 = std.simd.f32x8.fma(v5, b0, x5)
+        y5 = std.simd.f32x8.fma(v5, b1, y5)
+    }
+    bump(mut c, at + 0 * ldc, x0, y0)
+    bump(mut c, at + 1 * ldc, x1, y1)
+    bump(mut c, at + 2 * ldc, x2, y2)
+    bump(mut c, at + 3 * ldc, x3, y3)
+    bump(mut c, at + 4 * ldc, x4, y4)
+    bump(mut c, at + 5 * ldc, x5, y5)
+}

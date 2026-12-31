@@ -1,0 +1,124 @@
+/// Losses. Each one averages over every element, sample or pixel, as PyTorch does by default.
+namespace vein
+
+/// Losses that compare each value with its own target.
+@derive(Copy, Eq, Show)
+pub enum Loss {
+    Mse,
+    L1,
+    /// Squared below `delta`, straight above it.
+    Huber { delta: f32 },
+    /// Huber divided by `beta`: PyTorch's `smooth_l1_loss`.
+    SmoothL1 { beta: f32 },
+    /// Binary cross-entropy. The input is a logit, the target lies in 0..=1.
+    Bce,
+    /// BCE that plays down easy examples (Lin et al., 2017). `alpha` weighs the positive class.
+    Focal { alpha: f32, gamma: f32 },
+}
+
+/// `ln(1 + exp(x))` without overflow.
+@inline(always)
+priv fn softplus(x: f32) -> f32 { std.f32.max(x, 0.0) + std.f32.log1p(std.f32.exp(-x.abs())) }
+@inline(always)
+priv fn bce(x: f32, y: f32) -> f32 { softplus(x) - x * y }
+
+priv fn Loss.value(f: Loss, x: f32, y: f32) -> f32 {
+    let d = x - y
+    match f {
+        .Mse => d * d,
+        .L1 => d.abs(),
+        .Huber { delta } => if d.abs() < delta { 0.5 * d * d } else { delta * (d.abs() - 0.5 * delta) },
+        .SmoothL1 { beta } => if d.abs() < beta { 0.5 * d * d / beta } else { d.abs() - 0.5 * beta },
+        .Bce => bce(x, y),
+        .Focal { alpha, gamma } => {
+            let p = sigmoid(x)
+            let miss = p * (1.0 - y) + (1.0 - p) * y
+            (alpha * y + (1.0 - alpha) * (1.0 - y)) * std.f32.pow(miss, gamma) * bce(x, y)
+        }
+    }
+}
+
+priv fn Loss.slope(f: Loss, x: f32, y: f32) -> f32 {
+    let d = x - y
+    match f {
+        .Mse => 2.0 * d,
+        .L1 => if d > 0.0 { 1.0 } else if d < 0.0 { -1.0 } else { 0.0 },
+        .Huber { delta } => std.f32.clamp(d, -delta, delta),
+        .SmoothL1 { beta } => if d.abs() < beta { d / beta } else if d > 0.0 { 1.0 } else { -1.0 },
+        .Bce => sigmoid(x) - y,
+        .Focal { alpha, gamma } => {
+            let p = sigmoid(x)
+            let miss = p * (1.0 - y) + (1.0 - p) * y
+            if miss == 0.0 { return 0.0 }
+            // d(miss)/dx = p (1 - p) (1 - 2y)
+            let bend = gamma * std.f32.pow(miss, gamma - 1.0) * p * (1.0 - p) * (1.0 - 2.0 * y) * bce(x, y)
+            (alpha * y + (1.0 - alpha) * (1.0 - y)) * (bend + std.f32.pow(miss, gamma) * (p - y))
+        }
+    }
+}
+
+priv fn loss_mean(f: Loss, x: [f32], y: [f32]) -> f32 {
+    let total: f64 = 0.0
+    for i in 0..x.len() { total += f.value(x[i], y[i]).to_f64() }
+    (total / x.len().to_f64()).to_f32()
+}
+
+priv fn loss_grad(f: Loss, x: [f32], y: [f32], scale: f32) -> Vec<f32> {
+    let k = scale / x.len().to_f32()
+    let out = Vec.with_capacity<f32>(x.len())
+    for i in 0..x.len() { out.push(k * f.slope(x[i], y[i])) }
+    out
+}
+
+/// Softmax cross-entropy over rows of `c` logits. Returns the mean and the probabilities.
+priv fn cross_entropy(x: [f32], c: u64, labels: [u32], smoothing: f32) -> (f32, Vec<f32>) {
+    let probs = x.to_vec()
+    softmax_rows(mut probs, c)
+    let total: f64 = 0.0
+    for r in 0..labels.len() {
+        let row = x[r * c..(r + 1) * c]
+        let top = std.f32.NEG_INFINITY
+        for v in row { top = std.f32.maximum(top, v) }
+        let sum: f64 = 0.0
+        let mean: f64 = 0.0
+        for v in row { sum += std.f32.exp(v - top).to_f64(); mean += (v - top).to_f64() / c.to_f64() }
+        // -log p[j] = ln(sum) - (x[j] - top)
+        let hit = (row[labels[r].to_u64()] - top).to_f64()
+        let s = smoothing.to_f64()
+        total += sum.ln() - (1.0 - s) * hit - s * mean
+    }
+    ((total / labels.len().to_f64()).to_f32(), move probs)
+}
+
+/// 1 - Dice coefficient of `sigmoid(x)` and `target`, over all elements. `smooth` keeps an empty
+/// target from dividing by zero.
+pub fn Tape.dice(mut t: Tape, x: Var, target: Var, smooth: f32) -> Var needs { std.tasks.Tasks } {
+    let all = every_axis(t.shape(x))
+    let p = t.curve(x, .Sigmoid)
+    let both = t.sum(t.mul(p, target), all)
+    let either = t.add(t.sum(p, all), t.sum(target, all))
+    let top = t.curve(both, .Affine { scale: 2.0, shift: smooth })
+    let bottom = t.curve(either, .Affine { scale: 1.0, shift: smooth })
+    t.curve(t.div(top, bottom), .Affine { scale: -1.0, shift: 1.0 })
+}
+
+/// Mean of `max(|a - p| - |a - n| + margin, 0)` over rows. Like PyTorch, it adds 1e-6 to each
+/// difference, so equal rows have a finite gradient.
+pub fn Tape.triplet(mut t: Tape, anchor: Var, positive: Var, negative: Var, margin: f32) -> Var needs { std.tasks.Tasks } {
+    let near = t.distance(anchor, positive)
+    let far = t.distance(anchor, negative)
+    let gap = t.curve(t.sub(near, far), .Affine { scale: 1.0, shift: margin })
+    t.mean(t.curve(gap, .Relu), [0])
+}
+
+/// The Euclidean distance between matching rows.
+pub fn Tape.distance(mut t: Tape, x: Var, y: Var) -> Var needs { std.tasks.Tasks } requires t.shape(x).rank() == 2 {
+    let d = t.curve(t.sub(x, y), .Affine { scale: 1.0, shift: 1.0e-6 })
+    t.curve(t.sum(t.curve(d, .Square), [1]), .Sqrt)
+}
+
+priv fn every_axis(s: Dims) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.rank() { out.push(i) }
+    out
+}

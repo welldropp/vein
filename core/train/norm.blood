@@ -1,0 +1,123 @@
+/// Batch, layer and group normalisation share one kernel.
+///
+/// The input is seen as `n` samples of `p` pixels of `c` channels, split into `groups`. Every
+/// (sample, group) pair is brought to mean 0 and variance 1.
+///   layer norm over the last dimension:  p = 1, groups = 1
+///   group norm:                          p = h * w
+///   RMS norm:                            as layer norm, with the mean left at 0
+///   batch norm:                          n = 1, p = every pixel of the batch, groups = c
+namespace vein
+
+@derive(Copy)
+priv struct NormShape { n: u64, p: u64, c: u64, groups: u64, centred: bool = true }
+
+/// Per sample and channel: the mean, and 1 / sqrt(variance + eps).
+priv struct Moments { mean: Vec<f32>, inv: Vec<f32>, variance: Vec<f32> }
+
+/// Replaces each channel's entry by the total of its group.
+priv fn merge_groups(mut v: [f64], q: NormShape) {
+    let cg = q.c / q.groups
+    if cg == 1 { return }
+    for g in 0..v.len() / cg {
+        let total: f64 = 0.0
+        for j in 0..cg { total += v[g * cg + j] }
+        for j in 0..cg { v[g * cg + j] = total }
+    }
+}
+
+priv fn spread_of(q: NormShape, x: [f32], eps: f32) -> Moments {
+    let count = (q.p * (q.c / q.groups)).to_f64()
+    let out = Moments { mean: [], inv: [], variance: [] }
+    for i in 0..q.n {
+        let mine = x[i * q.p * q.c..(i + 1) * q.p * q.c]
+        let sum = Vec.filled<f64>(q.c, 0.0)
+        if q.centred { for r in 0..q.p { sum_run(mut sum, mine[r * q.c..(r + 1) * q.c]) } }
+        merge_groups(mut sum, q)
+        for v in mut sum { v = v / count }
+        let sq = Vec.filled<f64>(q.c, 0.0)
+        for r in 0..q.p { square_run(mut sq, mine[r * q.c..(r + 1) * q.c], sum) }
+        merge_groups(mut sq, q)
+        for j in 0..q.c {
+            let v = sq[j] / count
+            out.mean.push(sum[j].to_f32())
+            out.variance.push(v.to_f32())
+            out.inv.push((1.0 / (v + eps.to_f64()).sqrt()).to_f32())
+        }
+    }
+    out
+}
+
+@inline(always)
+priv fn sum_run(mut to: [f64], x: [f32]) { for i in 0..to.len() { to[i] += x[i].to_f64() } }
+@inline(always)
+priv fn square_run(mut to: [f64], x: [f32], mean: [f64]) {
+    for i in 0..to.len() { let d = x[i].to_f64() - mean[i]; to[i] += d * d }
+}
+
+/// `(x - mean) * inv * w + b`. An empty `w` or `b` is left out.
+priv fn normalise(q: NormShape, x: [f32], m: Moments, w: [f32], b: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out = Vec.filled<f32>(x.len(), 0.0)
+    let rows = (1 << 15) / q.c + 1
+    std.tasks.par_for_chunks_mut<f32>(mut out, rows * q.c, { t: u64, mut part: [f32] => {
+        for r in 0..part.len() / q.c {
+            let row = t * rows + r
+            let s = row / q.p * q.c
+            normalise_run(mut part[r * q.c..(r + 1) * q.c], x[row * q.c..(row + 1) * q.c], m.mean[s..s + q.c], m.inv[s..s + q.c])
+            if w.len() > 0 { times_run(mut part[r * q.c..(r + 1) * q.c], w) }
+            if b.len() > 0 { add_run(mut part[r * q.c..(r + 1) * q.c], b) }
+        }
+    } })
+    out
+}
+
+@inline(always)
+priv fn normalise_run(mut to: [f32], x: [f32], mean: [f32], inv: [f32]) {
+    for i in 0..to.len() { to[i] = (x[i] - mean[i]) * inv[i] }
+}
+@inline(always)
+priv fn times_run(mut to: [f32], by: [f32]) { for i in 0..to.len() { to[i] = to[i] * by[i] } }
+
+/// The gradient of `w`: the sum over rows of `g` times the normalised input.
+priv fn norm_scale_grad(q: NormShape, x: [f32], m: Moments, g: [f32]) -> Vec<f32> {
+    let total = Vec.filled<f64>(q.c, 0.0)
+    for row in 0..q.n * q.p {
+        let s = row / q.p * q.c
+        let at = row * q.c
+        for j in 0..q.c { total[j] += (g[at + j] * ((x[at + j] - m.mean[s + j]) * m.inv[s + j])).to_f64() }
+    }
+    let out: Vec<f32> = []
+    for v in total { out.push(v.to_f32()) }
+    out
+}
+
+/// The gradient of `x`. With `fixed` moments (batch norm with running statistics) the mean and
+/// variance are constants; otherwise they depend on `x` too.
+priv fn norm_input_grad(q: NormShape, x: [f32], m: Moments, w: [f32], g: [f32], fixed: bool) -> Vec<f32> {
+    let out = g.to_vec()
+    if w.len() > 0 { for r in 0..q.n * q.p { times_run(mut out[r * q.c..(r + 1) * q.c], w) } }
+    let count = (q.p * (q.c / q.groups)).to_f64()
+    for i in 0..q.n {
+        let s = i * q.c
+        let sum = Vec.filled<f64>(q.c, 0.0)
+        let dot = Vec.filled<f64>(q.c, 0.0)
+        if !fixed {
+            for r in 0..q.p {
+                let at = (i * q.p + r) * q.c
+                for j in 0..q.c {
+                    if q.centred { sum[j] += out[at + j].to_f64() }
+                    dot[j] += (out[at + j] * ((x[at + j] - m.mean[s + j]) * m.inv[s + j])).to_f64()
+                }
+            }
+            merge_groups(mut sum, q)
+            merge_groups(mut dot, q)
+        }
+        for r in 0..q.p {
+            let at = (i * q.p + r) * q.c
+            for j in 0..q.c {
+                let z = (x[at + j] - m.mean[s + j]) * m.inv[s + j]
+                out[at + j] = m.inv[s + j] * (out[at + j] - (sum[j] / count).to_f32() - z * (dot[j] / count).to_f32())
+            }
+        }
+    }
+    out
+}

@@ -1,0 +1,352 @@
+/// `Tensor` owns `f32` values in row-major order. `TensorView` borrows values and adds strides, so
+/// `permute`, `slice` and `broadcast_to` copy nothing. Every operation reads views and returns a
+/// new `Tensor`. Blood has no operator overloading: write `a.view().add(b.view())`.
+namespace vein
+
+pub struct Tensor { priv data: Vec<f32>, priv shape: Dims }
+
+pub fn Tensor.new(shape: Dims, move data: Vec<f32>) -> Tensor requires data.len() == shape.len() {
+    Tensor { data: move data, shape }
+}
+pub fn Tensor.full(shape: Dims, value: f32) -> Tensor { Tensor { data: Vec.filled<f32>(shape.len(), value), shape } }
+pub fn Tensor.zeros(shape: Dims) -> Tensor { Tensor.full(shape, 0.0) }
+
+pub fn Tensor.shape(t: Tensor) -> Dims { t.shape }
+/// The values in row-major order.
+pub fn Tensor.data(t: Tensor) -> [f32] { t.data.view_of() }
+pub fn Tensor.into_data(move t: Tensor) -> Vec<f32> { let Tensor { data, .. } = move t; data }
+pub fn Tensor.view(t: Tensor) -> TensorView {
+    TensorView { data: t.data.view_of(), shape: t.shape, strides: t.shape.strides(), offset: 0 }
+}
+pub fn Tensor.at(t: Tensor, index: [u64]) -> f32 { t.view().at(index) }
+pub fn Tensor.set(mut t: Tensor, index: [u64], value: f32) {
+    let i = offset_of(t.shape, t.shape.strides(), 0, index)
+    t.data[i] = value
+}
+/// The same values under another shape, without a copy.
+pub fn Tensor.reshape(move t: Tensor, shape: Dims) -> Tensor requires shape.len() == t.shape.len() {
+    let Tensor { data, .. } = move t
+    Tensor { data: move data, shape }
+}
+
+/// Borrowed values. Element `[i, j, ..]` is `data[offset + i * strides[0] + j * strides[1] + ..]`.
+pub struct TensorView { priv data: [f32], priv shape: Dims, priv strides: [u64; 6], priv offset: u64 }
+
+/// A view with strides of your choice. Fails unless every element it can reach is inside `data`.
+pub fn TensorView.over(data: [f32], shape: Dims, strides: [u64], offset: u64) -> TensorView fails { Error } {
+    if strides.len() != shape.rank() { fail Error.BadShape }
+    let own: [u64; 6] = [0; 6]
+    let last = offset
+    for i in 0..strides.len() {
+        own[i] = strides[i]
+        let reach = std.u64.checked_mul(shape.at(i) - 1, strides[i]) catch { _ => fail Error.BadShape }
+        last = std.u64.checked_add(last, reach) catch { _ => fail Error.BadShape }
+    }
+    if last >= data.len() { fail Error.BadShape }
+    TensorView { data, shape, strides: own, offset }
+}
+
+/// A plain row-major view of a slice.
+pub fn TensorView.of(data: [f32], shape: Dims) -> TensorView requires data.len() == shape.len() {
+    TensorView { data, shape, strides: shape.strides(), offset: 0 }
+}
+
+pub fn TensorView.shape(v: TensorView) -> Dims { v.shape }
+pub fn TensorView.at(v: TensorView, index: [u64]) -> f32 { v.data[offset_of(v.shape, v.strides, v.offset, index)] }
+
+priv fn offset_of(shape: Dims, strides: [u64; 6], offset: u64, index: [u64]) -> u64 requires index.len() == shape.rank() {
+    let at = offset
+    for i in 0..index.len() {
+        assert index[i] < shape.at(i)
+        at += index[i] * strides[i]
+    }
+    at
+}
+
+/// True if the elements lie one after another in row-major order.
+pub fn TensorView.is_contiguous(v: TensorView) -> bool {
+    let want = v.shape.strides()
+    for i in 0..v.shape.rank() { if v.shape.at(i) != 1 && v.strides[i] != want[i] { return false } }
+    true
+}
+
+/// Reorders the dimensions: dimension `i` of the result is dimension `order[i]` of this view.
+pub fn TensorView.permute(v: TensorView, order: [u64]) -> TensorView requires is_order(order, v.shape.rank()) {
+    let dims: [u64; 6] = [1; 6]
+    let strides: [u64; 6] = [0; 6]
+    for i in 0..order.len() {
+        dims[i] = v.shape.at(order[i])
+        strides[i] = v.strides[order[i]]
+    }
+    TensorView { data: v.data, shape: Dims.of(dims[0..order.len()]), strides, offset: v.offset }
+}
+
+/// True if `order` holds each of `0..rank` once.
+priv fn is_order(order: [u64], rank: u64) -> bool {
+    if order.len() != rank { return false }
+    let seen: [bool; 6] = [false; 6]
+    for a in order {
+        if a >= rank || seen[a] { return false }
+        seen[a] = true
+    }
+    true
+}
+
+/// The order that undoes `permute(order)`.
+priv fn inverse_order(order: [u64]) -> Vec<u64> {
+    let out = Vec.filled<u64>(order.len(), 0)
+    for i in 0..order.len() { out[order[i]] = i }
+    out
+}
+
+/// Swaps the last two dimensions: the transpose of every matrix.
+pub fn TensorView.flip(v: TensorView) -> TensorView requires v.shape.rank() >= 2 {
+    let order: [u64; 6] = [0, 1, 2, 3, 4, 5]
+    let r = v.shape.rank()
+    order[r - 2] = r - 1
+    order[r - 1] = r - 2
+    v.permute(order[0..r])
+}
+
+/// Elements `from..to` along `axis`, taking every `step`-th.
+pub fn TensorView.slice(v: TensorView, axis: u64, from: u64, to: u64, step: u64) -> TensorView
+    requires axis < v.shape.rank() && from < to && to <= v.shape.at(axis) && step > 0
+{
+    let strides = v.strides
+    // Multiplying only when it matters keeps a huge `step` from overflowing.
+    let n = (to - from - 1) / step + 1
+    if n > 1 { strides[axis] = strides[axis] * step }
+    TensorView { data: v.data, shape: v.shape.with(axis, n), strides, offset: v.offset + from * v.strides[axis] }
+}
+
+/// True if broadcasting `from` with `to` gives exactly `to`.
+priv fn stretches(from: Dims, to: Dims) -> bool {
+    match from.broadcast(to) { .Some(s) => s == to, .None => false }
+}
+
+/// Repeats dimensions of size 1, and adds leading dimensions, without copying.
+pub fn TensorView.broadcast_to(v: TensorView, shape: Dims) -> TensorView {
+    assert stretches(v.shape, shape)
+    let strides: [u64; 6] = [0; 6]
+    let lead = shape.rank() - v.shape.rank()
+    for i in 0..v.shape.rank() { if v.shape.at(i) != 1 { strides[lead + i] = v.strides[i] } }
+    TensorView { data: v.data, shape, strides, offset: v.offset }
+}
+
+/// The same elements under another shape. Only a contiguous view can do this without a copy.
+pub fn TensorView.reshape(v: TensorView, shape: Dims) -> TensorView
+    requires shape.len() == v.shape.len() && v.is_contiguous()
+{
+    TensorView { data: v.data, shape, strides: shape.strides(), offset: v.offset }
+}
+
+/// Where row `r` starts, counting rows of the last dimension in row-major order.
+@inline
+priv fn row_start(shape: Dims, strides: [u64; 6], offset: u64, r: u64) -> u64 {
+    let at = offset
+    let left = r
+    for back in 1..shape.rank() {
+        let axis = shape.rank() - 1 - back
+        at += left % shape.at(axis) * strides[axis]
+        left = left / shape.at(axis)
+    }
+    at
+}
+
+priv fn last_stride(shape: Dims, strides: [u64; 6]) -> u64 { if shape.rank() == 0 { 0 } else { strides[shape.rank() - 1] } }
+
+/// Copies the elements into a new tensor.
+pub fn TensorView.to_tensor(v: TensorView) -> Tensor {
+    if v.is_contiguous() { return Tensor { data: v.data[v.offset..v.offset + v.shape.len()].to_vec(), shape: v.shape } }
+    let n = v.shape.last()
+    let step = last_stride(v.shape, v.strides)
+    let out = Vec.with_capacity<f32>(v.shape.len())
+    for r in 0..v.shape.len() / n {
+        let at = row_start(v.shape, v.strides, v.offset, r)
+        for j in 0..n { out.push(v.data[at + j * step]) }
+    }
+    Tensor { data: move out, shape: v.shape }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Arith { Add, Sub, Mul, Div }
+
+@inline(always)
+priv fn Arith.apply(f: Arith, x: f32, y: f32) -> f32 {
+    match f { .Add => x + y, .Sub => x - y, .Mul => x * y, .Div => x / y }
+}
+
+@inline(always)
+priv fn zip_row(f: Arith, x: [f32], y: [f32], sx: u64, sy: u64, mut out: [f32]) {
+    let n = out.len()
+    if sx == 1 && sy == 1 {
+        let p = x[0..n]
+        let q = y[0..n]
+        for j in 0..n { out[j] = f.apply(p[j], q[j]) }
+    } else if sx == 1 && sy == 0 {
+        let p = x[0..n]
+        let q = y[0]
+        for j in 0..n { out[j] = f.apply(p[j], q) }
+    } else {
+        for j in 0..n { out[j] = f.apply(x[j * sx], y[j * sy]) }
+    }
+}
+
+/// Writes rows `first..` of `f(x, y)`; both views already have the shape of the result.
+priv fn zip_rows(f: Arith, x: TensorView, y: TensorView, first: u64, mut out: [f32]) {
+    let n = x.shape.last()
+    let sx = last_stride(x.shape, x.strides)
+    let sy = last_stride(y.shape, y.strides)
+    for r in 0..out.len() / n {
+        let p = x.data[row_start(x.shape, x.strides, x.offset, first + r)..]
+        let q = y.data[row_start(y.shape, y.strides, y.offset, first + r)..]
+        // One loop per operation, so each is compiled to vector code.
+        match f {
+            .Add => zip_row(.Add, p, q, sx, sy, mut out[r * n..r * n + n]),
+            .Sub => zip_row(.Sub, p, q, sx, sy, mut out[r * n..r * n + n]),
+            .Mul => zip_row(.Mul, p, q, sx, sy, mut out[r * n..r * n + n]),
+            .Div => zip_row(.Div, p, q, sx, sy, mut out[r * n..r * n + n]),
+        }
+    }
+}
+
+priv fn joined(a: Dims, b: Dims) -> Dims requires a.broadcast(b) is .Some(_) { a.broadcast(b) ?? a }
+
+/// `f(x, y)` element by element, with broadcasting. Shapes that don't broadcast trap.
+pub fn TensorView.zip(x: TensorView, y: TensorView, f: Arith) -> Tensor {
+    let shape = joined(x.shape, y.shape)
+    let out = Vec.filled<f32>(shape.len(), 0.0)
+    zip_rows(f, x.broadcast_to(shape), y.broadcast_to(shape), 0, mut out)
+    Tensor { data: move out, shape }
+}
+pub fn TensorView.add(x: TensorView, y: TensorView) -> Tensor { x.zip(y, .Add) }
+pub fn TensorView.sub(x: TensorView, y: TensorView) -> Tensor { x.zip(y, .Sub) }
+pub fn TensorView.mul(x: TensorView, y: TensorView) -> Tensor { x.zip(y, .Mul) }
+pub fn TensorView.div(x: TensorView, y: TensorView) -> Tensor { x.zip(y, .Div) }
+
+/// `shape` with every dimension listed in `axes` set to 1.
+priv fn collapsed(shape: Dims, axes: [u64]) -> Dims {
+    let out = shape
+    for a in axes { out = out.with(a, 1) }
+    out
+}
+
+/// `shape` without the dimensions listed in `axes`.
+priv fn dropped(shape: Dims, axes: [u64]) -> Dims {
+    let d: Vec<u64> = []
+    for i in 0..shape.rank() { if !holds(axes, i) { d.push(shape.at(i)) } }
+    Dims.of(d)
+}
+
+priv fn holds(axes: [u64], axis: u64) -> bool {
+    for a in axes { if a == axis { return true } }
+    false
+}
+
+/// The sum over `axes`, which stay as dimensions of size 1. Adds in `f64`.
+priv fn sum_keep(v: TensorView, axes: [u64]) -> Vec<f32> {
+    let small = collapsed(v.shape, axes)
+    let total = Vec.filled<f64>(small.len(), 0.0)
+    let into = TensorView { data: [], shape: small, strides: small.strides(), offset: 0 }.broadcast_to(v.shape).strides
+    let n = v.shape.last()
+    let step = last_stride(v.shape, v.strides)
+    let step2 = last_stride(v.shape, into)
+    for r in 0..v.shape.len() / n {
+        let from = row_start(v.shape, v.strides, v.offset, r)
+        let to = row_start(v.shape, into, 0, r)
+        for j in 0..n { total[to + j * step2] += v.data[from + j * step].to_f64() }
+    }
+    let out = Vec.with_capacity<f32>(total.len())
+    for t in total { out.push(t.to_f32()) }
+    out
+}
+
+/// Sums over `axes` and removes them. An empty list copies the tensor.
+pub fn TensorView.sum(v: TensorView, axes: [u64]) -> Tensor {
+    Tensor { data: sum_keep(v, axes), shape: dropped(v.shape, axes) }
+}
+pub fn TensorView.mean(v: TensorView, axes: [u64]) -> Tensor {
+    let out = v.sum(axes)
+    let count = (v.shape.len() / out.shape.len()).to_f32()
+    for x in mut out.data { x = x / count }
+    out
+}
+/// The largest value over `axes`. NaN if any of them is NaN, as in PyTorch.
+pub fn TensorView.max(v: TensorView, axes: [u64]) -> Tensor {
+    let small = collapsed(v.shape, axes)
+    let into = TensorView { data: [], shape: small, strides: small.strides(), offset: 0 }.broadcast_to(v.shape).strides
+    let out = Vec.filled<f32>(small.len(), std.f32.NEG_INFINITY)
+    let n = v.shape.last()
+    let step = last_stride(v.shape, v.strides)
+    let step2 = last_stride(v.shape, into)
+    for r in 0..v.shape.len() / n {
+        let from = row_start(v.shape, v.strides, v.offset, r)
+        let to = row_start(v.shape, into, 0, r)
+        for j in 0..n { out[to + j * step2] = std.f32.maximum(out[to + j * step2], v.data[from + j * step]) }
+    }
+    Tensor { data: move out, shape: dropped(v.shape, axes) }
+}
+
+/// Every row of `n` values becomes its softmax.
+priv fn softmax_rows(mut x: [f32], n: u64) { for r in 0..x.len() / n { softmax_row(mut x[r * n..r * n + n]) } }
+
+priv fn softmax_row(mut row: [f32]) {
+    let top = std.f32.NEG_INFINITY
+    for v in row { top = std.f32.maximum(top, v) }
+    let sum: f64 = 0.0
+    for v in mut row {
+        v = std.f32.exp(v - top)
+        sum += v.to_f64()
+    }
+    let scale = (1.0 / sum).to_f32()
+    for v in mut row { v = v * scale }
+}
+
+/// Softmax along `axis`.
+pub fn TensorView.softmax(v: TensorView, axis: u64) -> Tensor requires axis < v.shape.rank() {
+    let rank = v.shape.rank()
+    // Swap `axis` with the last dimension, so that each softmax runs over one row.
+    let order: Vec<u64> = []
+    for i in 0..rank { order.push(if i == axis { rank - 1 } else if i == rank - 1 { axis } else { i }) }
+    let t = v.permute(order).to_tensor()
+    softmax_rows(mut t.data, t.shape.last())
+    if axis == rank - 1 { t } else { t.view().permute(order).to_tensor() }
+}
+
+/// Matrix product of the last two dimensions; the ones before them broadcast.
+pub fn TensorView.matmul(x: TensorView, y: TensorView) -> Tensor needs { std.tasks.Tasks }
+    requires x.shape.rank() >= 2 && y.shape.rank() >= 2 && x.shape.last() == y.shape.at(y.shape.rank() - 2)
+{
+    let m = x.shape.at(x.shape.rank() - 2)
+    let k = x.shape.last()
+    let n = y.shape.last()
+    let bx = Dims.of(x.shape.list()[0..x.shape.rank() - 2])
+    let by = Dims.of(y.shape.list()[0..y.shape.rank() - 2])
+    let batch = joined(bx, by)
+    let dims = batch.list().to_vec()
+    dims.push(m)
+    dims.push(n)
+    let p = x.to_tensor()
+    let q = y.to_tensor()
+    let ox = TensorView { data: [], shape: bx, strides: bx.strides(), offset: 0 }.broadcast_to(batch).strides
+    let oy = TensorView { data: [], shape: by, strides: by.strides(), offset: 0 }.broadcast_to(batch).strides
+    let out = Vec.filled<f32>(batch.len() * m * n, 0.0)
+    if batch.len() == 1 {
+        gemm(false, m, n, k, p.data, q.data, mut out)
+    } else {
+        let work = std.num.max(SPLIT / (m * n * k) + 1, 1)
+        std.tasks.par_for_chunks_mut<f32>(mut out, work * m * n, { g: u64, mut part: [f32] => {
+            for i in 0..part.len() / (m * n) {
+                let a = matrix_at(batch, ox, g * work + i) * m * k
+                let b = matrix_at(batch, oy, g * work + i) * k * n
+                slabs(false, m, n, k, 0, k, p.data[a..a + m * k], q.data[b..b + k * n], mut part[i * m * n..(i + 1) * m * n])
+            }
+        } })
+    }
+    Tensor { data: move out, shape: Dims.of(dims) }
+}
+
+/// The matrix number that batch entry `r` reads.
+priv fn matrix_at(batch: Dims, strides: [u64; 6], r: u64) -> u64 {
+    row_start(batch, strides, 0, r / batch.last()) + r % batch.last() * last_stride(batch, strides)
+}

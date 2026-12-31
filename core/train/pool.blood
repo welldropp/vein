@@ -1,0 +1,170 @@
+/// Maximum and average pooling over windows of an NHWC image.
+namespace vein
+
+/// Which pixels each output sees.
+@derive(Copy, Eq, Show)
+pub enum Cells {
+    /// The padding may be at most half of the kernel.
+    Sliding { win: Window },
+    /// Splits the image into `h x w` nearly equal cells, as PyTorch's adaptive pooling does.
+    Adaptive { h: u64, w: u64 },
+}
+
+@derive(Copy, Eq, Show)
+pub enum Pool {
+    Max,
+    /// Padding counts as zeros, PyTorch's default.
+    Average,
+    /// Averages the pixels inside the image only.
+    AverageInside,
+}
+
+/// Square `k x k` windows.
+pub fn Cells.square(k: u64, stride: u64, pad: u64) -> Cells {
+    .Sliding { win: Window { kh: k, kw: k, sh: stride, sw: stride, ph: pad, pw: pad } }
+}
+
+/// Kernel, stride, padding and dilation along one axis.
+@inline(always)
+priv fn along(win: Window, axis: u64) -> (u64, u64, u64, u64) {
+    if axis == 0 { (win.kh, win.sh, win.ph, win.dh) } else { (win.kw, win.sw, win.pw, win.dw) }
+}
+
+/// Outputs along one axis of `size` pixels.
+priv fn cells_along(v: Cells, size: u64, axis: u64) -> Option<u64> {
+    match v {
+        .Sliding { win } => {
+            let (k, stride, pad, dilation) = along(win, axis)
+            if stride == 0 || dilation == 0 || stride > MAX_STEP || dilation > MAX_STEP || pad > k / 2 { return .None }
+            spots(size, k, stride, pad, dilation)
+        }
+        .Adaptive { h, w } => {
+            let n = if axis == 0 { h } else { w }
+            if n == 0 || n > MAX_STEP || size > MAX_ELEMENTS { return .None }
+            .Some(n)
+        }
+    }
+}
+
+/// The pixels that output `i` sees along one axis: the first, one past the last, and the step.
+@inline(always)
+priv fn span(v: Cells, size: u64, count: u64, i: u64, axis: u64) -> (u64, u64, u64) {
+    match v {
+        .Sliding { win } => {
+            let (k, stride, pad, dilation) = along(win, axis)
+            let at = i * stride
+            // The first kernel position past the padding.
+            let skip = if at >= pad { 0 } else { (pad - at + dilation - 1) / dilation }
+            (at + skip * dilation - pad, std.num.min(at + (k - 1) * dilation + 1, size + pad) - pad, dilation)
+        }
+        .Adaptive { .. } => (i * size / count, ((i + 1) * size + count - 1) / count, 1),
+    }
+}
+
+pub fn Cells.shape(v: Cells, x: Dims) -> Option<Dims> {
+    if x.rank() != 4 { return .None }
+    let .Some(h) = cells_along(v, x.at(1), 0) else { return .None }
+    let .Some(w) = cells_along(v, x.at(2), 1) else { return .None }
+    Dims.check([x.at(0), h, w, x.at(3)])
+}
+
+/// One divided by what an average of `seen` pixels divides by.
+@inline(always)
+priv fn share_of(p: Pool, v: Cells, seen: u64) -> f32 {
+    if p == .Average { if v is .Sliding { win } { return 1.0 / (win.kh * win.kw).to_f32() } }
+    1.0 / seen.to_f32()
+}
+
+@inline(always)
+priv fn max_run(mut to: [f32], from: [f32]) { for i in 0..to.len() { to[i] = if from[i] > to[i] { from[i] } else { to[i] } } }
+@inline(always)
+priv fn scale_run(mut to: [f32], by: f32) { for i in 0..to.len() { to[i] = to[i] * by } }
+
+/// Images per task.
+priv fn pool_grain(s: Dims) -> u64 { (1 << 16) / (s.at(1) * s.at(2) * s.at(3)) + 1 }
+
+/// `s` is the shape of `x`, `d` the shape of the result.
+priv fn pool_forward(p: Pool, v: Cells, s: Dims, d: Dims, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out = Vec.filled<f32>(d.len(), if p == .Max { std.f32.NEG_INFINITY } else { 0.0 })
+    let c = s.at(3)
+    let each = s.len() / s.at(0)
+    let small = d.len() / d.at(0)
+    let grain = pool_grain(s)
+    std.tasks.par_for_chunks_mut<f32>(mut out, grain * small, { t: u64, mut part: [f32] => {
+        for i in 0..part.len() / small {
+            let image = x[(t * grain + i) * each..(t * grain + i + 1) * each]
+            for y in 0..d.at(1) { for z in 0..d.at(2) {
+                let (y0, y1, dy) = span(v, s.at(1), d.at(1), y, 0)
+                let (z0, z1, dz) = span(v, s.at(2), d.at(2), z, 1)
+                let to = i * small + (y * d.at(2) + z) * c
+                let seen: u64 = 0
+                let r = y0
+                while r < y1 {
+                    let q = z0
+                    while q < z1 {
+                        let from = (r * s.at(2) + q) * c
+                        if p == .Max {
+                            max_run(mut part[to..to + c], image[from..from + c])
+                        } else {
+                            add_run(mut part[to..to + c], image[from..from + c])
+                        }
+                        seen += 1
+                        q += dz
+                    }
+                    r += dy
+                }
+                if p != .Max { scale_run(mut part[to..to + c], share_of(p, v, seen)) }
+            } }
+        }
+    } })
+    out
+}
+
+/// Gives `g` to the first pixel of the window that holds the maximum. `free` is 1 where no pixel
+/// has taken it yet.
+@inline(always)
+priv fn claim_run(mut to: [f32], x: [f32], y: [f32], g: [f32], mut free: [f32]) {
+    for i in 0..to.len() {
+        let hit = if x[i] == y[i] { free[i] } else { 0.0 }
+        to[i] += g[i] * hit
+        free[i] -= hit
+    }
+}
+
+priv fn pool_backward(p: Pool, v: Cells, s: Dims, d: Dims, x: [f32], y: [f32], g: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out = Vec.filled<f32>(s.len(), 0.0)
+    let c = s.at(3)
+    let each = s.len() / s.at(0)
+    let small = d.len() / d.at(0)
+    let grain = pool_grain(s)
+    std.tasks.par_for_chunks_mut<f32>(mut out, grain * each, { t: u64, mut part: [f32] => {
+        let free = Vec.filled<f32>(c, 1.0)
+        for i in 0..part.len() / each {
+            let n = t * grain + i
+            for a in 0..d.at(1) { for b in 0..d.at(2) {
+                let (y0, y1, dy) = span(v, s.at(1), d.at(1), a, 0)
+                let (z0, z1, dz) = span(v, s.at(2), d.at(2), b, 1)
+                if y0 >= y1 || z0 >= z1 { continue }
+                let at = n * small + (a * d.at(2) + b) * c
+                let share = share_of(p, v, ((y1 - y0 - 1) / dy + 1) * ((z1 - z0 - 1) / dz + 1))
+                if p == .Max { std.slice.fill<f32>(mut free, 1.0) }
+                let r = y0
+                while r < y1 {
+                    let q = z0
+                    while q < z1 {
+                        let to = (r * s.at(2) + q) * c
+                        if p == .Max {
+                            claim_run(mut part[i * each + to..i * each + to + c], x[n * each + to..n * each + to + c],
+                                y[at..at + c], g[at..at + c], mut free)
+                        } else {
+                            for j in 0..c { part[i * each + to + j] += share * g[at + j] }
+                        }
+                        q += dz
+                    }
+                    r += dy
+                }
+            } }
+        }
+    } })
+    out
+}

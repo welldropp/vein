@@ -1,0 +1,32 @@
+/// The `.vein` container: a safetensors file behind a checksum. A download that broke or a disk that
+/// lost a bit is noticed before anything is read.
+///
+/// Layout: `VEIN`, then little-endian `u32` version, CRC-32 of the rest and zero, then the file.
+namespace vein.io
+
+priv const SEAL: u64 = 16
+priv const SEAL_VERSION: u32 = 1
+
+pub fn seal(file: [u8]) -> Vec<u8> {
+    let out = Vec.with_capacity<u8>(SEAL + file.len())
+    for b in std.bytes.of_str("VEIN") { out.push(b) }
+    out.push_u32_le(SEAL_VERSION)
+    out.push_u32_le(std.hash.crc32(file))
+    out.push_u32_le(0)
+    for b in file { out.push(b) }
+    out
+}
+
+/// True if `bytes` starts like a `.vein` file. No safetensors file does: read as its header length,
+/// these eight bytes are far over the limit.
+pub fn is_sealed(bytes: [u8]) -> bool { bytes.len() >= 4 && bytes[0..4] == std.bytes.of_str("VEIN") }
+
+/// The file inside a `.vein` container. Anything else is returned as it is.
+pub fn unseal(bytes: [u8]) -> [u8] from { bytes } fails { Error } {
+    if !is_sealed(bytes) { return bytes }
+    if bytes.len() < SEAL { fail Error.Truncated }
+    if std.bytes.load_u32_le(bytes, 4) != SEAL_VERSION || std.bytes.load_u32_le(bytes, 12) != 0 { fail Error.BadHeader }
+    let file = bytes[SEAL..bytes.len()]
+    if std.hash.crc32(file) != std.bytes.load_u32_le(bytes, 8) { fail Error.Damaged }
+    file
+}

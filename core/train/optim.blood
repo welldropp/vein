@@ -1,0 +1,156 @@
+/// Optimisers, learning-rate schedules and averaged weights. The update rules are PyTorch's.
+namespace vein
+
+@derive(Copy, Eq, Show)
+pub enum Rule {
+    Sgd { momentum: f32, nesterov: bool, decay: f32 },
+    AdamW { beta1: f32, beta2: f32, eps: f32, decay: f32 },
+    RmsProp { alpha: f32, eps: f32, momentum: f32, decay: f32 },
+}
+
+/// AdamW with PyTorch's defaults and the given weight decay. A decay of 0 is plain Adam.
+pub fn Rule.adamw(decay: f32) -> Rule { Rule.AdamW { beta1: 0.9, beta2: 0.999, eps: 1.0e-8, decay } }
+
+/// `first` holds momentum, `second` the running mean of squared gradients.
+pub struct Optimizer { priv rule: Rule, priv steps: u64, priv first: Vec<Vec<f32>>, priv second: Vec<Vec<f32>> }
+
+pub fn Optimizer.new(rule: Rule) -> Optimizer { Optimizer { rule, steps: 0, first: [], second: [] } }
+/// Updates made so far.
+pub fn Optimizer.steps(o: Optimizer) -> u64 { o.steps }
+
+/// Moves every trained parameter that has a gradient, with learning rate `rate`.
+pub fn Optimizer.update(mut o: Optimizer, mut p: Params, g: Grads, rate: f32) {
+    if o.first.is_empty() { for _ in p.items { o.first.push([]); o.second.push([]) } }
+    o.steps += 1
+    for i in 0..p.items.len() {
+        if p.items[i].role != .Trained || i >= g.sums.len() || g.sums[i].is_empty() { continue }
+        let n = p.items[i].data.len()
+        if o.first[i].is_empty() { o.first[i] = Vec.filled<f32>(n, 0.0) }
+        if o.second[i].is_empty() && !(o.rule is .Sgd { .. }) { o.second[i] = Vec.filled<f32>(n, 0.0) }
+        match o.rule {
+            .Sgd { momentum, nesterov, decay } =>
+                sgd(mut p.items[i].data, g.sums[i], mut o.first[i], rate, momentum, nesterov, decay),
+            .AdamW { beta1, beta2, eps, decay } => {
+                let fix1 = 1.0 - std.f64.pow(beta1.to_f64(), o.steps.to_f64())
+                let fix2 = 1.0 - std.f64.pow(beta2.to_f64(), o.steps.to_f64())
+                scale_run(mut p.items[i].data, 1.0 - rate * decay)
+                adam(mut p.items[i].data, g.sums[i], mut o.first[i], mut o.second[i], beta1, beta2, eps,
+                    (rate.to_f64() / fix1).to_f32(), (1.0 / fix2.sqrt()).to_f32())
+            }
+            .RmsProp { alpha, eps, momentum, decay } =>
+                rmsprop(mut p.items[i].data, g.sums[i], mut o.first[i], mut o.second[i], rate, alpha, eps, momentum, decay),
+        }
+    }
+}
+
+priv fn sgd(mut p: [f32], g: [f32], mut m: [f32], rate: f32, momentum: f32, nesterov: bool, decay: f32) {
+    for j in 0..p.len() {
+        let d = g[j] + decay * p[j]
+        // The buffer starts at 0, so the first step stores the gradient itself.
+        m[j] = momentum * m[j] + d
+        p[j] -= rate * if nesterov { d + momentum * m[j] } else { m[j] }
+    }
+}
+
+priv fn adam(mut p: [f32], g: [f32], mut m: [f32], mut v: [f32], b1: f32, b2: f32, eps: f32, rate: f32, fix: f32) {
+    for j in 0..p.len() {
+        m[j] = b1 * m[j] + (1.0 - b1) * g[j]
+        v[j] = b2 * v[j] + (1.0 - b2) * g[j] * g[j]
+        p[j] -= rate * m[j] / (v[j].sqrt() * fix + eps)
+    }
+}
+
+priv fn rmsprop(mut p: [f32], g: [f32], mut m: [f32], mut v: [f32], rate: f32, alpha: f32, eps: f32, momentum: f32, decay: f32) {
+    for j in 0..p.len() {
+        let d = g[j] + decay * p[j]
+        v[j] = alpha * v[j] + (1.0 - alpha) * d * d
+        m[j] = momentum * m[j] + d / (v[j].sqrt() + eps)
+        p[j] -= rate * m[j]
+    }
+}
+
+/// Multiplies the loss, so that small gradients survive being stored as `f16`. As in PyTorch's
+/// `GradScaler`, the factor halves when a gradient overflows and doubles after 2000 good steps.
+///
+///   t.backward_scaled(loss, s.scale())
+///   grads.add(t, vars, 1.0)
+///   if s.unscale(mut grads) { optimizer.update(mut params, grads, rate) }
+@derive(Copy, Eq, Show)
+pub struct LossScale { priv factor: f32, priv good: u32 }
+
+pub fn LossScale.new(factor: f32) -> LossScale requires factor >= 1.0 && factor <= 16777216.0 { LossScale { factor, good: 0 } }
+pub fn LossScale.scale(s: LossScale) -> f32 { s.factor }
+
+/// Undoes the scaling. If this returns false, skip the update.
+pub fn LossScale.unscale(mut s: LossScale, mut g: Grads) -> bool {
+    if !g.unscale(s.factor) {
+        s.factor = std.f32.max(1.0, s.factor * 0.5)
+        s.good = 0
+        return false
+    }
+    s.good += 1
+    if s.good == 2000 {
+        s.factor = std.f32.min(16777216.0, s.factor * 2.0)
+        s.good = 0
+    }
+    true
+}
+
+/// How the learning rate changes after the warm-up.
+@derive(Copy, Eq, Show)
+pub enum Decay {
+    Constant,
+    /// Multiplies the rate by `factor` every `every` steps.
+    Step { every: u64, factor: f32 },
+    /// Follows half a cosine down to `floor` over `steps` steps, then stays there.
+    Cosine { steps: u64, floor: f32 },
+}
+
+/// The rate rises in a straight line over `warmup` steps, then follows `decay`.
+@derive(Copy, Eq, Show)
+pub struct Schedule { pub rate: f32, pub warmup: u64 = 0, pub decay: Decay = Decay.Constant }
+
+/// The learning rate for step `step`, counting from 0.
+pub fn Schedule.at(s: Schedule, step: u64) -> f32 {
+    if step < s.warmup { return s.rate * ((step + 1).to_f32() / s.warmup.to_f32()) }
+    let n = step - s.warmup
+    match s.decay {
+        .Constant => s.rate,
+        .Step { every, factor } => s.rate * std.f32.pow(factor, (n / std.num.max(every, 1)).to_f32()),
+        .Cosine { steps, floor } => {
+            if n >= steps { return floor }
+            let turn = std.f64.cos(3.141592653589793 * n.to_f64() / steps.to_f64())
+            (floor.to_f64() + (s.rate - floor).to_f64() * 0.5 * (1.0 + turn)).to_f32()
+        }
+    }
+}
+
+/// A running average of the parameters, which often tests better than the last step.
+/// With `decay` it is exponential (EMA); with 0 every update counts the same (SWA).
+pub struct Average { priv decay: f32, priv count: u64, priv data: Vec<Vec<f32>> }
+
+pub fn Average.new(decay: f32) -> Average requires decay >= 0.0 && decay < 1.0 { Average { decay, count: 0, data: [] } }
+
+pub fn Average.update(mut a: Average, p: Params) {
+    a.count += 1
+    if a.data.is_empty() {
+        for x in p.items { a.data.push(x.data.clone()) }
+        return
+    }
+    let share = if a.decay > 0.0 { 1.0 - a.decay } else { 1.0 / a.count.to_f32() }
+    for i in 0..p.items.len() {
+        // Buffers are copied: an average of running statistics means nothing.
+        if p.items[i].role == .Buffer { a.data[i] = p.items[i].data.clone(); continue }
+        for j in 0..a.data[i].len() { a.data[i][j] += share * (p.items[i].data[j] - a.data[i][j]) }
+    }
+}
+
+/// A copy of `p` that holds the averaged values.
+pub fn Average.params(a: Average, p: Params) -> Params {
+    let out = Params.new()
+    for i in 0..p.items.len() {
+        let data = if a.data.is_empty() { p.items[i].data.clone() } else { a.data[i].clone() }
+        out.add(p.items[i].name, p.items[i].shape, move data, p.items[i].role)
+    }
+    out
+}

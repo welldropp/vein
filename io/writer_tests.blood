@@ -1,0 +1,43 @@
+namespace vein.io
+
+test "what the writer writes, the reader reads" {
+    let w = Writer.new()
+    w.add_f32("a \"b\"", [2, 1], [1.5f32, -0.0])?
+    w.add_f16("h", [3], [0.1f32, 65504.0, -2.0])?
+    w.add_raw("n", "I64", [], [7u8, 0, 0, 0, 0, 0, 0, 0])?
+    w.metadata("k", "line\nbreak")
+    let f = w.finish()
+    let s = parse(f)?
+    assert s.metadata("k") == .Some("line\nbreak")
+    let a = s.to_f32(f, s.find("a \"b\"") ?? 9)?
+    assert a[0] == 1.5 && a[1].to_bits() == 0x80000000
+    let h = s.to_f32(f, s.find("h") ?? 9)?
+    assert h[0] != 0.1 && (h[0] - 0.1).abs() < 0.0001 && h[1] == 65504.0 && h[2] == -2.0
+    let n = s.find("n") ?? 9
+    assert s.entries[n].label == "I64" && s.entries[n].shape.is_empty() && s.raw(f, n)[0] == 7
+}
+
+test "the writer refuses what no reader would accept" {
+    let w = Writer.new()
+    w.add_f32("a", [2], [1.0f32, 2.0])?
+    assert (try { w.add_f32("a", [1], [1.0f32])? }) is .Err(.BadTensor)
+    assert (try { w.add_f32("b", [3], [1.0f32])? }) is .Err(.BadTensor)
+    assert (try { w.add_f32("__metadata__", [1], [1.0f32])? }) is .Err(.BadTensor)
+    assert (try { w.add_f16("c", [1], [70000.0f32])? }) is .Err(.BadTensor)
+    assert (try { w.add_raw("d", "Q9", [1], [1u8])? }) is .Err(.UnsupportedDtype)
+    assert (parse(w.finish())?).entries.len() == 1
+}
+
+test "a sealed file notices every changed byte" {
+    let w = Writer.new()
+    w.add_f32("a", [2], [1.0f32, 2.0])?
+    let plain = w.finish()
+    let good = seal(plain)
+    assert unseal(good)? == plain && unseal(plain)? == plain
+    for i in 4..good.len() {
+        let bad = good.clone()
+        bad[i] = bad[i] ^ 16
+        assert (try { let _ = unseal(bad)? }) is .Err(_)
+    }
+    for n in 4..good.len() { assert (try { let _ = unseal(good[0..n])? }) is .Err(_) }
+}

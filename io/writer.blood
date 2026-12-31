@@ -1,0 +1,82 @@
+/// Safetensors writer. The result loads in PyTorch and in `parse`.
+namespace vein.io
+
+/// Builds one file in memory. Add tensors and metadata in any order, then call `finish`.
+pub struct Writer { priv names: Vec<str>, priv keys: Vec<str>, priv tensors: std.bytes.Bytes, priv meta: std.bytes.Bytes, priv data: Vec<u8> }
+
+pub fn Writer.new() -> Writer {
+    Writer { names: [], keys: [], tensors: std.bytes.Bytes.new(), meta: std.bytes.Bytes.new(), data: [] }
+}
+
+/// Adds an `F32` tensor. Fails if the name is taken or reserved, or if `shape` doesn't match `data`.
+pub fn Writer.add_f32(mut w: Writer, name: str, shape: [u64], data: [f32]) fails { Error } {
+    let begin = w.data.len()
+    enter(mut w, name, "F32", shape, data.len() * 4)?
+    for x in data { w.data.push_u32_le(x.to_bits()) }
+    assert w.data.len() == begin + data.len() * 4
+}
+
+/// Adds a tensor rounded to `F16`. Fails as `add_f32` does, and for a value `F16` can't hold.
+pub fn Writer.add_f16(mut w: Writer, name: str, shape: [u64], data: [f32]) fails { Error } {
+    for x in data { if x.abs() > 65504.0 { fail Error.BadTensor } }
+    enter(mut w, name, "F16", shape, data.len() * 2)?
+    for x in data {
+        let b = x.to_f16().to_bits()
+        w.data.push((b & 255).to_u8())
+        w.data.push((b >> 8).to_u8())
+    }
+}
+
+/// Adds a tensor that is already in the file's format; `label` is one of its dtype names.
+pub fn Writer.add_raw(mut w: Writer, name: str, label: str, shape: [u64], data: [u8]) fails { Error } {
+    enter(mut w, name, label, shape, data.len())?
+    for x in data { w.data.push(x) }
+}
+
+/// Writes the header entry of a tensor of `size` bytes, which the caller then adds.
+priv fn enter(mut w: Writer, name: str, label: str, shape: [u64], size: u64) fails { Error } {
+    let each = width(label)
+    if each == 0 { fail Error.UnsupportedDtype }
+    if byte_len(shape, each) != .Some(size) || name == "__metadata__" { fail Error.BadTensor }
+    for n in w.names { if n == name { fail Error.BadTensor } }
+    w.names.push(name.clone())
+    let begin = w.data.len()
+    if w.tensors.len() > 0 { w.tensors.push_str(",") }
+    std.json.push_str(mut w.tensors, name)
+    w.tensors.push_str(":{\"dtype\":\"$label\",\"shape\":[")
+    for i in 0..shape.len() {
+        if i > 0 { w.tensors.push_str(",") }
+        w.tensors.push_str("${shape[i]}")
+    }
+    w.tensors.push_str("],\"data_offsets\":[$begin,${begin + size}]}")
+}
+
+/// Adds one metadata entry. A key that was already added is ignored.
+pub fn Writer.metadata(mut w: Writer, key: str, value: str) {
+    for k in w.keys { if k == key { return } }
+    w.keys.push(key.clone())
+    if w.meta.len() > 0 { w.meta.push_str(",") }
+    std.json.push_str(mut w.meta, key)
+    w.meta.push_str(":")
+    std.json.push_str(mut w.meta, value)
+}
+
+/// The whole file. The header is padded with spaces so that the tensor data starts at a multiple of 8.
+pub fn Writer.finish(w: Writer) -> Vec<u8> {
+    let head = std.bytes.Bytes.new()
+    head.push_str("{")
+    if w.meta.len() > 0 {
+        head.push_str("\"__metadata__\":{")
+        for b in w.meta.view_of() { head.push_byte(b) }
+        head.push_str(if w.tensors.len() > 0 { "}," } else { "}" })
+    }
+    for b in w.tensors.view_of() { head.push_byte(b) }
+    head.push_str("}")
+    while head.len() % 8 != 0 { head.push_str(" ") }
+    let out = Vec.with_capacity<u8>(8 + head.len() + w.data.len())
+    let n = head.len()
+    for i in 0..8u64 { out.push((n >> (8 * i) & 255).to_u8()) }
+    for b in head.view_of() { out.push(b) }
+    for b in w.data { out.push(b) }
+    out
+}

@@ -1,0 +1,112 @@
+/// Losses between boxes. Each is written once, as an ordinary formula over numbers that carry
+/// their four slopes, so the gradient cannot disagree with the value.
+namespace vein
+
+/// `1 - overlap` for four measures of overlap. All give 0 for equal boxes.
+@derive(Copy, Eq, Show)
+pub enum BoxLoss {
+    /// Intersection over union. Its gradient is 0 for boxes that don't touch.
+    Iou,
+    /// Also counts the empty part of the smallest box around both (Rezatofighi et al., 2019).
+    Giou,
+    /// Also counts the distance between the centres (Zheng et al., 2020).
+    Diou,
+    /// DIoU that also compares the aspect ratios.
+    Ciou,
+}
+
+/// A value and its slope for each corner coordinate of the predicted box.
+@derive(Copy)
+priv struct Sloped { v: f64, d: [f64; 4] }
+
+priv fn fixed(v: f64) -> Sloped { Sloped { v, d: [0.0; 4] } }
+priv fn corner(v: f64, i: u64) -> Sloped {
+    let s = fixed(v)
+    s.d[i] = 1.0
+    s
+}
+/// `x + k * y`
+priv fn plus(x: Sloped, k: f64, y: Sloped) -> Sloped {
+    let s = fixed(x.v + k * y.v)
+    for i in 0..4u64 { s.d[i] = x.d[i] + k * y.d[i] }
+    s
+}
+priv fn product(x: Sloped, y: Sloped) -> Sloped {
+    let s = fixed(x.v * y.v)
+    for i in 0..4u64 { s.d[i] = x.d[i] * y.v + x.v * y.d[i] }
+    s
+}
+priv fn ratio(x: Sloped, y: Sloped) -> Sloped {
+    let s = fixed(x.v / y.v)
+    for i in 0..4u64 { s.d[i] = (x.d[i] - s.v * y.d[i]) / y.v }
+    s
+}
+/// On a tie both sides get half of the slope, as in PyTorch.
+priv fn larger(x: Sloped, y: Sloped) -> Sloped {
+    if x.v > y.v { return x }
+    if y.v > x.v { return y }
+    let s = fixed(x.v)
+    for i in 0..4u64 { s.d[i] = 0.5 * (x.d[i] + y.d[i]) }
+    s
+}
+priv fn negated(x: Sloped) -> Sloped { plus(fixed(0.0), -1.0, x) }
+priv fn smaller(x: Sloped, y: Sloped) -> Sloped { negated(larger(negated(x), negated(y))) }
+
+/// Keeps a denominator away from 0; torchvision uses the same number.
+priv const BOX_EPS: f64 = 1.0e-7
+
+priv fn one_box(f: BoxLoss, p: [f32], t: [f32]) -> Sloped {
+    let x1 = corner(p[0].to_f64(), 0)
+    let y1 = corner(p[1].to_f64(), 1)
+    let x2 = corner(p[2].to_f64(), 2)
+    let y2 = corner(p[3].to_f64(), 3)
+    let u1 = fixed(t[0].to_f64())
+    let v1 = fixed(t[1].to_f64())
+    let u2 = fixed(t[2].to_f64())
+    let v2 = fixed(t[3].to_f64())
+    let eps = fixed(BOX_EPS)
+    let w = plus(x2, -1.0, x1)
+    let h = plus(y2, -1.0, y1)
+    let tw = plus(u2, -1.0, u1)
+    let th = plus(v2, -1.0, v1)
+    let iw = plus(smaller(x2, u2), -1.0, larger(x1, u1))
+    let ih = plus(smaller(y2, v2), -1.0, larger(y1, v1))
+    let inter = if iw.v > 0.0 && ih.v > 0.0 { product(iw, ih) } else { fixed(0.0) }
+    let union = plus(plus(product(w, h), 1.0, product(tw, th)), -1.0, inter)
+    let iou = ratio(inter, plus(union, 1.0, eps))
+    let loss = plus(fixed(1.0), -1.0, iou)
+    if f == .Iou { return loss }
+    // The smallest box around both.
+    let cw = plus(larger(x2, u2), -1.0, smaller(x1, u1))
+    let ch = plus(larger(y2, v2), -1.0, smaller(y1, v1))
+    if f == .Giou {
+        let area = product(cw, ch)
+        return plus(loss, 1.0, ratio(plus(area, -1.0, union), plus(area, 1.0, eps)))
+    }
+    let dx = plus(plus(x1, 1.0, x2), -1.0, plus(u1, 1.0, u2))
+    let dy = plus(plus(y1, 1.0, y2), -1.0, plus(v1, 1.0, v2))
+    let apart = plus(product(dx, dx), 1.0, product(dy, dy))
+    let diagonal = plus(plus(product(cw, cw), 1.0, product(ch, ch)), 1.0, eps)
+    let far = plus(loss, 0.25, ratio(apart, diagonal))
+    if f == .Diou { return far }
+    // The slope of atan(q) is 1 / (1 + q^2).
+    let q = ratio(w, h)
+    let turn = plus(fixed(std.f64.atan(tw.v / th.v)), -1.0, Sloped { v: std.f64.atan(q.v), ..plus(fixed(0.0), 1.0 / (1.0 + q.v * q.v), q) })
+    let v = plus(fixed(0.0), 4.0 / (3.141592653589793 * 3.141592653589793), product(turn, turn))
+    // The paper holds this weight fixed when it takes the gradient.
+    let alpha = v.v / (1.0 - iou.v + v.v + BOX_EPS)
+    plus(far, alpha, v)
+}
+
+/// The mean loss, and its gradient for every coordinate.
+priv fn box_loss(f: BoxLoss, x: [f32], target: [f32]) -> (f32, Vec<f32>) {
+    let count = x.len() / 4
+    let total: f64 = 0.0
+    let slopes = Vec.with_capacity<f32>(x.len())
+    for i in 0..count {
+        let one = one_box(f, x[i * 4..i * 4 + 4], target[i * 4..i * 4 + 4])
+        total += one.v
+        for d in one.d { slopes.push((d / count.to_f64()).to_f32()) }
+    }
+    ((total / count.to_f64()).to_f32(), move slopes)
+}

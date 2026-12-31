@@ -1,0 +1,35 @@
+/// Training checkpoints for a network you wrote as code: parameters and `State` in one `.vein`
+/// file. `Net.save` does the same for a network that came from a model file.
+///
+/// Training that resumes from a checkpoint gives exactly the weights an uninterrupted run gives.
+/// For that, derive each step's randomness from its number:
+/// `std.rand.seeded(std.rand.splitmix_word(seed, step))`.
+namespace vein
+
+pub struct Checkpoint { pub params: Params, pub state: State }
+
+/// Fails if two parameters share a name.
+pub fn Checkpoint.to_bytes(c: Checkpoint) -> Vec<u8> fails { Error } {
+    let w = vein.io.Writer.new()
+    let forms: Vec<Form> = []
+    for p in c.params.items { forms.push(.Plain { shape: p.shape.list().to_vec() }) }
+    write_state(mut w, c.state, c.params, forms)?
+    vein.io.seal(w.finish())
+}
+
+pub fn Checkpoint.from_bytes(file: [u8]) -> Checkpoint fails { Error } {
+    let bytes = vein.io.unseal(file) catch { _ => fail Error.BadWeights }
+    let st = vein.io.parse(bytes) catch { _ => fail Error.BadWeights }
+    let p = Params.new()
+    let forms: Vec<Form> = []
+    for i in 0..text_of(st, "vein.roles")?.len() {
+        let name = text_of(st, "vein.param.$i")?
+        let .Some(at) = st.find(name) else { fail Error.MissingTensor }
+        let .Some(shape) = Dims.check(st.entries[at].shape) else { fail Error.BadShape }
+        let data = st.to_f32(bytes, at) catch { _ => fail Error.BadWeights }
+        p.add(name, shape, move data, .Trained)
+        forms.push(.Plain { shape: shape.list().to_vec() })
+    }
+    let state = read_state(st, bytes, mut p, forms)?
+    Checkpoint { params: move p, state: move state }
+}

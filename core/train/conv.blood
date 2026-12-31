@@ -1,0 +1,400 @@
+/// Two-dimensional convolution over NHWC images, in blocks.
+///
+/// Each task copies the neighbourhoods of a few pixels ("patches") into a small buffer, multiplies
+/// them by the weights and moves on, so patches never exist for a whole image. The backward passes
+/// copy them again, which is cheaper than keeping them.
+///
+/// How the work is split depends only on the sizes, never on the thread count, so results are the
+/// same on every machine with the same instruction set.
+namespace vein
+
+/// Stride, padding and dilation, each for height then width. The kernel's size is the weight's.
+@derive(Copy, Eq, Show)
+pub struct Conv {
+    pub sh: u64 = 1, pub sw: u64 = 1
+    pub ph: u64 = 0, pub pw: u64 = 0
+    pub dh: u64 = 1, pub dw: u64 = 1
+    pub groups: u64 = 1
+}
+
+/// Padding that keeps the size of the image, for an odd kernel `k x k` and stride 1.
+pub fn Conv.same(k: u64) -> Conv requires k % 2 == 1 { Conv { ph: k / 2, pw: k / 2 } }
+/// The convolution that a `Window` of a model describes.
+pub fn Conv.of(win: Window, groups: u64) -> Conv {
+    Conv { sh: win.sh, sw: win.sw, ph: win.ph, pw: win.pw, dh: win.dh, dw: win.dw, groups }
+}
+
+/// Largest accepted stride, padding or dilation; far below anything that could overflow.
+priv const MAX_STEP: u64 = 1 << 16
+
+/// Everything the kernels need to know about one convolution from `h x w x c` to `oh x ow x oc`.
+priv struct Geometry {
+    n: u64, h: u64, w: u64, c: u64, kh: u64, kw: u64, oh: u64, ow: u64, oc: u64
+    sh: u64, sw: u64, ph: u64, pw: u64, dh: u64, dw: u64, groups: u64
+}
+
+/// The number of output positions for `size` inputs, or `None` if the kernel doesn't fit.
+priv fn spots(size: u64, k: u64, stride: u64, pad: u64, dilation: u64) -> Option<u64> {
+    if k == 0 || k > MAX_STEP || size > MAX_STEP * MAX_STEP { return .None }
+    let reach = (k - 1) * dilation + 1
+    if size + 2 * pad < reach { return .None }
+    .Some((size + 2 * pad - reach) / stride + 1)
+}
+
+priv fn Conv.sane(o: Conv) -> bool {
+    o.sh > 0 && o.sw > 0 && o.dh > 0 && o.dw > 0 && o.sh <= MAX_STEP && o.sw <= MAX_STEP
+        && o.dh <= MAX_STEP && o.dw <= MAX_STEP && o.ph <= MAX_STEP && o.pw <= MAX_STEP
+}
+
+/// `x` is `[n, h, w, c]`; `w` is `[kh, kw, c / groups, out]`.
+priv fn geometry_of(o: Conv, x: Dims, w: Dims) -> Option<Geometry> {
+    if x.rank() != 4 || w.rank() != 4 { return .None }
+    if o.groups == 0 || !o.sane() { return .None }
+    if x.at(3) % o.groups != 0 || w.at(3) % o.groups != 0 || w.at(2) != x.at(3) / o.groups { return .None }
+    let .Some(oh) = spots(x.at(1), w.at(0), o.sh, o.ph, o.dh) else { return .None }
+    let .Some(ow) = spots(x.at(2), w.at(1), o.sw, o.pw, o.dw) else { return .None }
+    if Dims.check([x.at(0), oh, ow, w.at(3)]) is .None { return .None }
+    .Some(Geometry {
+        n: x.at(0), h: x.at(1), w: x.at(2), c: x.at(3), kh: w.at(0), kw: w.at(1), oh, ow, oc: w.at(3),
+        sh: o.sh, sw: o.sw, ph: o.ph, pw: o.pw, dh: o.dh, dw: o.dw, groups: o.groups,
+    })
+}
+
+/// The output shape, or `None` if these sizes can't be convolved.
+pub fn Conv.shape(o: Conv, x: Dims, w: Dims) -> Option<Dims> {
+    let .Some(q) = geometry_of(o, x, w) else { return .None }
+    .Some(out_shape(q))
+}
+
+priv fn out_shape(q: Geometry) -> Dims { Dims.of([q.n, q.oh, q.ow, q.oc]) }
+priv fn is_depthwise(q: Geometry) -> bool { q.groups > 1 && q.groups == q.c && q.oc == q.c }
+/// Input channels per group.
+priv fn group_in(q: Geometry) -> u64 { q.c / q.groups }
+/// Output channels per group.
+priv fn group_out(q: Geometry) -> u64 { q.oc / q.groups }
+/// Values in one patch of one group.
+priv fn patch_len(q: Geometry) -> u64 { q.kh * q.kw * group_in(q) }
+/// A 1x1 convolution reads the image itself: its patches are the pixels.
+priv fn is_pointwise(q: Geometry) -> bool {
+    q.kh == 1 && q.kw == 1 && q.sh == 1 && q.sw == 1 && q.ph == 0 && q.pw == 0 && q.groups == 1
+}
+/// Output rows whose patches fit a small buffer.
+priv fn Geometry.block(q: Geometry) -> u64 { std.num.min(q.oh, std.num.max(16384 / (q.ow * patch_len(q)), 1)) }
+/// Output rows one task should take so that waking a thread is worth it.
+priv fn Geometry.task_rows(q: Geometry) -> u64 { SPLIT / (q.ow * patch_len(q) * group_out(q) * q.groups) + 1 }
+
+/// The weights of group `g`, as `cols x og`.
+priv fn group_weight(q: Geometry, w: [f32], g: u64) -> Vec<f32> {
+    let og = group_out(q)
+    let out = Vec.with_capacity<f32>(patch_len(q) * og)
+    for r in 0..patch_len(q) { for o in 0..og { out.push(w[r * q.oc + g * og + o]) } }
+    out
+}
+
+/// The row or column that kernel position `k` reads at output position `at`; `None` in the padding.
+@inline(always)
+priv fn source(at: u64, k: u64, size: u64, stride: u64, pad: u64, dilation: u64) -> Option<u64> {
+    let p = at * stride + k * dilation
+    if p < pad || p - pad >= size { .None } else { .Some(p - pad) }
+}
+@inline(always)
+priv fn Geometry.row(q: Geometry, y: u64, ky: u64) -> Option<u64> { source(y, ky, q.h, q.sh, q.ph, q.dh) }
+@inline(always)
+priv fn Geometry.col(q: Geometry, z: u64, kx: u64) -> Option<u64> { source(z, kx, q.w, q.sw, q.pw, q.dw) }
+
+@inline(always)
+priv fn copy_run(mut to: [f32], from: [f32]) { for i in 0..to.len() { to[i] = from[i] } }
+@inline(always)
+priv fn add_run(mut to: [f32], from: [f32]) { for i in 0..to.len() { to[i] += from[i] } }
+
+/// Patches of group `g` for output rows `y0..y1` of one image. `out` must start as zeros.
+priv fn unfold(q: Geometry, x: [f32], g: u64, y0: u64, y1: u64, mut out: [f32]) {
+    let cg = group_in(q)
+    let cols = patch_len(q)
+    for y in y0..y1 { for ky in 0..q.kh {
+        let .Some(row) = q.row(y, ky) else { continue }
+        for z in 0..q.ow {
+            let to = ((y - y0) * q.ow + z) * cols + ky * q.kw * cg
+            let left = z * q.sw
+            if q.dw == 1 && q.groups == 1 && left >= q.pw && left - q.pw + q.kw <= q.w {
+                let from = (row * q.w + left - q.pw) * q.c
+                copy_run(mut out[to..to + q.kw * cg], x[from..from + q.kw * cg])
+            } else {
+                for kx in 0..q.kw {
+                    let .Some(col) = q.col(z, kx) else { continue }
+                    let from = (row * q.w + col) * q.c + g * cg
+                    copy_run(mut out[to + kx * cg..to + (kx + 1) * cg], x[from..from + cg])
+                }
+            }
+        }
+    } }
+}
+
+/// The adjoint of `unfold`: adds every patch entry back onto the pixel it came from.
+priv fn fold_back(q: Geometry, d: [f32], g: u64, y0: u64, y1: u64, mut x: [f32]) {
+    let cg = group_in(q)
+    let cols = patch_len(q)
+    for y in y0..y1 { for ky in 0..q.kh {
+        let .Some(row) = q.row(y, ky) else { continue }
+        for z in 0..q.ow {
+            let from = ((y - y0) * q.ow + z) * cols + ky * q.kw * cg
+            for kx in 0..q.kw {
+                let .Some(col) = q.col(z, kx) else { continue }
+                let to = (row * q.w + col) * q.c + g * cg
+                add_run(mut x[to..to + cg], d[from + kx * cg..from + (kx + 1) * cg])
+            }
+        }
+    } }
+}
+
+/// Channels `g * og ..` of `pixels` rows of `all`, as their own block.
+priv fn take_group(all: [f32], oc: u64, g: u64, og: u64, mut out: [f32]) {
+    for r in 0..out.len() / og { copy_run(mut out[r * og..(r + 1) * og], all[r * oc + g * og..r * oc + (g + 1) * og]) }
+}
+priv fn add_group(part: [f32], oc: u64, g: u64, og: u64, mut all: [f32]) {
+    for r in 0..part.len() / og { add_run(mut all[r * oc + g * og..r * oc + (g + 1) * og], part[r * og..(r + 1) * og]) }
+}
+
+/// The convolution, plus `b` on every pixel. An empty `b` means no bias.
+priv fn conv_forward(q: Geometry, x: [f32], w: [f32], b: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out = Vec.filled<f32>(q.n * q.oh * q.ow * q.oc, 0.0)
+    let line = q.ow * q.oc
+    let each = q.h * q.w * q.c
+    let packed: Vec<Packed> = []
+    if !is_depthwise(q) {
+        for g in 0..q.groups { packed.push(pack(group_weight(q, w, g), patch_len(q), group_out(q))) }
+    }
+    let rows = q.task_rows()
+    std.tasks.par_for_chunks_mut<f32>(mut out, rows * line, { t: u64, mut part: [f32] => {
+        let done: u64 = 0
+        let total = part.len() / line
+        while done < total {
+            let at = t * rows + done
+            let y0 = at % q.oh
+            let y1 = std.num.min(std.num.min(y0 + if in_place(q) { strip_rows(q) } else { q.block() }, q.oh), y0 + total - done)
+            let image = x[at / q.oh * each..(at / q.oh + 1) * each]
+            let to = done * line
+            let size = (y1 - y0) * line
+            if is_depthwise(q) {
+                depthwise_rows(q, image, w, y0, y1, mut part[to..to + size])
+            } else if in_place(q) {
+                strip_forward(q, image, packed, y0, y1, mut part[to..to + size])
+            } else {
+                conv_rows(q, image, packed, y0, y1, mut part[to..to + size])
+            }
+            if b.len() > 0 { add_bias(b, mut part[to..to + size]) }
+            done += y1 - y0
+        }
+    } })
+    out
+}
+
+priv fn conv_rows(q: Geometry, x: [f32], packed: [Packed], y0: u64, y1: u64, mut out: [f32]) {
+    let m = (y1 - y0) * q.ow
+    if is_pointwise(q) {
+        multiply(m, x[y0 * q.w * q.c..y1 * q.w * q.c], packed[0], mut out)
+        return
+    }
+    let og = group_out(q)
+    for g in 0..q.groups {
+        let patches = Vec.filled<f32>(m * patch_len(q), 0.0)
+        unfold(q, x, g, y0, y1, mut patches)
+        if q.groups == 1 {
+            multiply(m, patches, packed[g], mut out)
+        } else {
+            let part = Vec.filled<f32>(m * og, 0.0)
+            multiply(m, patches, packed[g], mut part)
+            add_group(part, q.oc, g, og, mut out)
+        }
+    }
+}
+
+@inline(always)
+priv fn mul_add_run(mut to: [f32], a: [f32], b: [f32]) { for i in 0..to.len() { to[i] += a[i] * b[i] } }
+
+priv fn depthwise_rows(q: Geometry, x: [f32], w: [f32], y0: u64, y1: u64, mut out: [f32]) {
+    let c = q.c
+    for y in y0..y1 { for z in 0..q.ow {
+        let to = ((y - y0) * q.ow + z) * c
+        for ky in 0..q.kh {
+            let .Some(row) = q.row(y, ky) else { continue }
+            for kx in 0..q.kw {
+                let .Some(col) = q.col(z, kx) else { continue }
+                let from = (row * q.w + col) * c
+                let k = (ky * q.kw + kx) * c
+                mul_add_run(mut out[to..to + c], x[from..from + c], w[k..k + c])
+            }
+        }
+    } }
+}
+
+/// The gradient of the weights, for output gradient `g`.
+priv fn conv_weight_grad(q: Geometry, x: [f32], g: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let size = q.kh * q.kw * group_in(q) * q.oc
+    let lines = q.n * q.oh
+    // Every part sums its own share, then the shares are added in order.
+    let parts = std.num.min(lines, std.num.min(16, lines / q.task_rows() + 1))
+    let sums = Vec.filled<f32>(parts * size, 0.0)
+    let each = q.h * q.w * q.c
+    let line = q.ow * q.oc
+    std.tasks.par_for_chunks_mut<f32>(mut sums, size, { p: u64, mut part: [f32] => {
+        let at = lines * p / parts
+        let end = lines * (p + 1) / parts
+        while at < end {
+            let y0 = at % q.oh
+            let y1 = std.num.min(std.num.min(y0 + if in_place(q) { strip_rows(q) } else { q.block() }, q.oh), y0 + end - at)
+            let image = x[at / q.oh * each..(at / q.oh + 1) * each]
+            let d = g[at * line..(at + y1 - y0) * line]
+            if in_place(q) { strip_weight_grad(q, image, d, y0, y1, mut part) } else { weight_grad_rows(q, image, d, y0, y1, mut part) }
+            at += y1 - y0
+        }
+    } })
+    for p in 1..parts { for i in 0..size { sums[i] += sums[p * size + i] } }
+    sums.truncate(size)
+    sums
+}
+
+priv fn weight_grad_rows(q: Geometry, x: [f32], g: [f32], y0: u64, y1: u64, mut out: [f32]) {
+    let m = (y1 - y0) * q.ow
+    let cols = patch_len(q)
+    let og = group_out(q)
+    if is_depthwise(q) {
+        for y in y0..y1 { for z in 0..q.ow { for ky in 0..q.kh {
+            let .Some(row) = q.row(y, ky) else { continue }
+            for kx in 0..q.kw {
+                let .Some(col) = q.col(z, kx) else { continue }
+                let from = (row * q.w + col) * q.c
+                let at = ((y - y0) * q.ow + z) * q.c
+                let k = (ky * q.kw + kx) * q.c
+                mul_add_run(mut out[k..k + q.c], x[from..from + q.c], g[at..at + q.c])
+            }
+        } } }
+        return
+    }
+    if is_pointwise(q) {
+        slabs(true, cols, og, m, 0, m, x[y0 * q.w * q.c..y1 * q.w * q.c], g, mut out)
+        return
+    }
+    for grp in 0..q.groups {
+        let patches = Vec.filled<f32>(m * cols, 0.0)
+        unfold(q, x, grp, y0, y1, mut patches)
+        if q.groups == 1 {
+            slabs(true, cols, og, m, 0, m, patches, g, mut out)
+        } else {
+            let mine = Vec.filled<f32>(m * og, 0.0)
+            take_group(g, q.oc, grp, og, mut mine)
+            let part = Vec.filled<f32>(cols * og, 0.0)
+            slabs(true, cols, og, m, 0, m, patches, mine, mut part)
+            add_group(part, q.oc, grp, og, mut out)
+        }
+    }
+}
+
+/// The gradient of the input, for output gradient `g`. This is also a transposed convolution.
+priv fn conv_input_grad(q: Geometry, w: [f32], g: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    if turned(q) is .Some(back) { return conv_forward(back, g, turned_weight(q, w), []) }
+    let each = q.h * q.w * q.c
+    let line = q.ow * q.oc
+    let out = Vec.filled<f32>(q.n * each, 0.0)
+    let packed: Vec<Packed> = []
+    if !is_depthwise(q) {
+        for i in 0..q.groups {
+            packed.push(pack(transpose(group_weight(q, w, i), patch_len(q), group_out(q)), group_out(q), patch_len(q)))
+        }
+    }
+    // Neighbouring output rows write the same pixels, so an image is never shared between tasks.
+    let images = q.task_rows() / q.oh + 1
+    std.tasks.par_for_chunks_mut<f32>(mut out, images * each, { t: u64, mut part: [f32] => {
+        for i in 0..part.len() / each {
+            let mine = g[(t * images + i) * q.oh * line..(t * images + i + 1) * q.oh * line]
+            let y0: u64 = 0
+            while y0 < q.oh {
+                let y1 = std.num.min(y0 + q.block(), q.oh)
+                input_grad_rows(q, w, packed, mine[y0 * line..y1 * line], y0, y1, mut part[i * each..(i + 1) * each])
+                y0 = y1
+            }
+        }
+    } })
+    out
+}
+
+priv fn input_grad_rows(q: Geometry, w: [f32], packed: [Packed], g: [f32], y0: u64, y1: u64, mut x: [f32]) {
+    let m = (y1 - y0) * q.ow
+    let og = group_out(q)
+    if is_depthwise(q) {
+        for y in y0..y1 { for z in 0..q.ow { for ky in 0..q.kh {
+            let .Some(row) = q.row(y, ky) else { continue }
+            for kx in 0..q.kw {
+                let .Some(col) = q.col(z, kx) else { continue }
+                let to = (row * q.w + col) * q.c
+                let at = ((y - y0) * q.ow + z) * q.c
+                let k = (ky * q.kw + kx) * q.c
+                mul_add_run(mut x[to..to + q.c], g[at..at + q.c], w[k..k + q.c])
+            }
+        } } }
+        return
+    }
+    if is_pointwise(q) {
+        multiply(m, g, packed[0], mut x[y0 * q.w * q.c..y1 * q.w * q.c])
+        return
+    }
+    for grp in 0..q.groups {
+        let d = Vec.filled<f32>(m * patch_len(q), 0.0)
+        if q.groups == 1 {
+            multiply(m, g, packed[grp], mut d)
+        } else {
+            let mine = Vec.filled<f32>(m * og, 0.0)
+            take_group(g, q.oc, grp, og, mut mine)
+            multiply(m, mine, packed[grp], mut d)
+        }
+        fold_back(q, d, grp, y0, y1, mut x)
+    }
+}
+
+/// The number of outputs of a transposed convolution along one axis.
+priv fn enlarged(size: u64, k: u64, stride: u64, pad: u64, dilation: u64, extra: u64) -> Option<u64> {
+    if size > MAX_STEP * MAX_STEP { return .None }
+    let full = (size - 1) * stride + dilation * (k - 1) + extra + 1
+    if full <= 2 * pad { return .None }
+    .Some(full - 2 * pad)
+}
+
+/// A transposed convolution from `x` (`[n, h, w, c]`) is the input gradient of the convolution
+/// that maps its output back to `x`. `w` is `[kh, kw, out / groups, c]` and `extra` is PyTorch's
+/// `output_padding`. Returns the geometry of that convolution.
+priv fn transposed_of(o: Conv, x: Dims, w: Dims, extra: u64) -> Option<Geometry> {
+    if x.rank() != 4 || w.rank() != 4 || !o.sane() || (extra >= o.sh && extra >= o.dh) || (extra >= o.sw && extra >= o.dw) { return .None }
+    if w.at(0) > MAX_STEP || w.at(1) > MAX_STEP { return .None }
+    if o.groups == 0 || w.at(2) > MAX_ELEMENTS / o.groups { return .None }
+    let .Some(h) = enlarged(x.at(1), w.at(0), o.sh, o.ph, o.dh, extra) else { return .None }
+    let .Some(z) = enlarged(x.at(2), w.at(1), o.sw, o.pw, o.dw, extra) else { return .None }
+    let .Some(big) = Dims.check([x.at(0), h, z, w.at(2) * o.groups]) else { return .None }
+    let .Some(q) = geometry_of(o, big, w) else { return .None }
+    if q.oh != x.at(1) || q.ow != x.at(2) || q.oc != x.at(3) { return .None }
+    .Some(q)
+}
+/// The output shape of `Tape.conv_transpose`, or `None` if these sizes don't fit.
+pub fn Conv.transposed_shape(o: Conv, x: Dims, w: Dims, extra: u64) -> Option<Dims> {
+    let .Some(q) = transposed_of(o, x, w, extra) else { return .None }
+    .Some(in_shape(q))
+}
+priv fn in_shape(q: Geometry) -> Dims { Dims.of([q.n, q.h, q.w, q.c]) }
+
+priv fn transpose(a: [f32], rows: u64, cols: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(rows * cols, 0.0)
+    for i in 0..rows { for j in 0..cols { out[j * rows + i] = a[i * cols + j] } }
+    out
+}
+
+/// Adds `b` to every row of `b.len()` values.
+priv fn add_bias(b: [f32], mut out: [f32]) {
+    let c = b.len()
+    for r in 0..out.len() / c { add_run(mut out[r * c..(r + 1) * c], b) }
+}
+
+/// The adjoint of `add_bias`: the sum of all rows of `c` values.
+priv fn sum_rows(g: [f32], c: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(c, 0.0)
+    for r in 0..g.len() / c { add_run(mut out, g[r * c..(r + 1) * c]) }
+    out
+}

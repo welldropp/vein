@@ -158,7 +158,7 @@ pub fn Engine.new(net: vein.Model, batch: u64) -> Option<Engine> fails { heme.Er
                 g.reshape(z, [n, 1, a.w, a.c])?
             }
             .Softmax => g.softmax(at, 3)?,
-            .Custom { .. } => { return .None }
+            .Custom { .. } | .BatchNorm { .. } => { return .None }
         }
         values.push(y)
     }

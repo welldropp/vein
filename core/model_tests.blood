@@ -8,7 +8,10 @@ layer ConvRelu: CustomBlock needs { std.tasks.Tasks } {
             .Some(Shape { c: params[1].c, ..input })
         } else { .None }
     }
-    fn forward(_id: u32, mut t: Tape, x: Var, params: [Var]) -> Var { t.relu(t.conv(x, params[0], params[1], 3)) }
+    fn forward(_id: u32, mut t: Tape, x: Var, params: [Var]) -> Var { 
+        let kernel = t.reshape(params[0], Dims.of([3, 3, t.shape(x).at(3), t.shape(params[0]).at(1)]))
+        t.relu(t.conv(x, Weight.of(kernel), Weight.of(params[1]), Conv.same(3)))
+     }
 }
 
 /// Block 7, 2x2 max pooling, then a linear layer.
@@ -29,11 +32,11 @@ priv fn small() -> Model needs { CustomBlock } fails { Error } {
     m
 }
 
-priv fn loss_of(net: Model, x: [f32]) -> (f32, Vec<Vec<f32>>) needs { std.tasks.Tasks, CustomBlock } fails { Error } {
+priv fn loss_of(net: Model, x: [f32]) -> (f32, Vec<Vec<f32>>) needs { std.tasks.Tasks, CustomBlock } {
     let t = Tape.new()
-    let input = t.leaf(net.input(), x.to_vec())
-    let (out, vars) = net.forward(mut t, input)?
-    let loss = t.cross_entropy(out, [1])
+    let input = t.leaf(net.input().dims(), x.to_vec())
+    let (out, vars) = net.forward(mut t, input)
+    let loss = t.cross_entropy(out, [1], 0.0)
     t.backward(loss)
     let grads: Vec<Vec<f32>> = []
     for v in vars { grads.push(t.grad(v).to_vec()) }
@@ -46,16 +49,16 @@ test "a custom block gets correct gradients from the tape" {
         let rng = std.rand.seeded(2)
         let x: Vec<f32> = []
         for _ in 0..32 { x.push(rng.normal_f32()) }
-        let (_, grads) = loss_of(net, x)?
+        let (_, grads) = loss_of(net, x)
         let nonzero: u64 = 0
         for p in 0..net.params.len() {
             for j in 0..net.params[p].len() {
                 let old = net.params[p][j]
                 let h: f32 = 0.002
                 net.params[p][j] = old + h
-                let (up, _) = loss_of(net, x)?
+                let (up, _) = loss_of(net, x)
                 net.params[p][j] = old - h
-                let (down, _) = loss_of(net, x)?
+                let (down, _) = loss_of(net, x)
                 net.params[p][j] = old
                 let slope = (up - down) / (2.0 * h)
                 assert (slope - grads[p][j]).abs() < 0.005
@@ -77,8 +80,8 @@ test "inference and the tape agree, and a second run reuses buffers correctly" {
         let x: Vec<f32> = []
         for _ in 0..96 { x.push(rng.normal_f32()) }
         let t = Tape.new()
-        let input = t.leaf(Shape { n: 3, ..net.input() }, x.clone())
-        let (out, _) = net.forward(mut t, input)?
+        let input = t.leaf(Shape { n: 3, ..net.input() }.dims(), x.clone())
+        let (out, _) = net.forward(mut t, input)
         let e = Infer.new(small()?)
         for n in [3u64, 1, 3] {
             let got = e.run(n, x[0..n * 32]).to_vec()

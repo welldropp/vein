@@ -1,0 +1,79 @@
+/// The shape of a tensor: up to six dimensions, stored inline.
+namespace vein
+
+pub const MAX_RANK: u64 = 6
+
+/// Largest accepted element count. It keeps every offset computed from a `Dims` far from overflow.
+pub const MAX_ELEMENTS: u64 = 1 << 40
+
+/// Row-major, so the last dimension is contiguous. No dimension is 0. Rank 0 is a single value.
+@derive(Copy, Eq, Show)
+pub struct Dims { priv dims: [u64; 6], priv rank: u64 }
+
+/// The shape of a batch of images.
+pub fn Shape.dims(s: Shape) -> Dims { Dims.of([s.n, s.h, s.w, s.c]) }
+
+/// `None` for more than six dimensions, a dimension of 0, or more than `MAX_ELEMENTS` elements.
+/// Use this for sizes that come from a file or a caller.
+pub fn Dims.check(dims: [u64]) -> Option<Dims> {
+    if dims.len() > MAX_RANK { return .None }
+    let s = Dims { dims: [1; 6], rank: dims.len() }
+    let total: u64 = 1
+    for i in 0..dims.len() {
+        if dims[i] == 0 || dims[i] > MAX_ELEMENTS / total { return .None }
+        total = total * dims[i]
+        s.dims[i] = dims[i]
+    }
+    .Some(s)
+}
+
+/// For sizes the program chose itself: a bad one traps.
+pub fn Dims.of(dims: [u64]) -> Dims requires Dims.check(dims) is .Some(_) {
+    Dims.check(dims) ?? Dims { dims: [1; 6], rank: 0 }
+}
+
+pub fn Dims.rank(s: Dims) -> u64 { s.rank }
+pub fn Dims.at(s: Dims, axis: u64) -> u64 requires axis < s.rank { s.dims[axis] }
+pub fn Dims.list(s: Dims) -> [u64] { s.dims[0..s.rank] }
+
+/// The number of elements.
+pub fn Dims.len(s: Dims) -> u64 {
+    let total: u64 = 1
+    for i in 0..s.rank { total = total * s.dims[i] }
+    total
+}
+
+/// The size of the last dimension: the channels of an NHWC image. 1 for a single value.
+pub fn Dims.last(s: Dims) -> u64 { if s.rank == 0 { 1 } else { s.dims[s.rank - 1] } }
+
+/// This shape with dimension `axis` replaced.
+pub fn Dims.with(s: Dims, axis: u64, n: u64) -> Dims requires axis < s.rank {
+    let d = s.dims
+    d[axis] = n
+    Dims.of(d[0..s.rank])
+}
+
+/// Elements to step over to move by one along each dimension.
+pub fn Dims.strides(s: Dims) -> [u64; 6] {
+    let out: [u64; 6] = [0; 6]
+    let step: u64 = 1
+    for back in 0..s.rank {
+        let i = s.rank - 1 - back
+        out[i] = step
+        step = step * s.dims[i]
+    }
+    out
+}
+
+/// NumPy and PyTorch broadcasting: align the last dimensions; a 1 stretches.
+pub fn Dims.broadcast(a: Dims, b: Dims) -> Option<Dims> {
+    let rank = std.num.max(a.rank, b.rank)
+    let d: [u64; 6] = [1; 6]
+    for back in 0..rank {
+        let x = if back < a.rank { a.dims[a.rank - 1 - back] } else { 1 }
+        let y = if back < b.rank { b.dims[b.rank - 1 - back] } else { 1 }
+        if x != y && x != 1 && y != 1 { return .None }
+        d[rank - 1 - back] = std.num.max(x, y)
+    }
+    Dims.check(d[0..rank])
+}

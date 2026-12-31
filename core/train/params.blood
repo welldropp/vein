@@ -1,0 +1,124 @@
+/// The named parameters of a network, and their gradients.
+namespace vein
+
+@derive(Copy, Eq, Show)
+pub enum Role {
+    Trained,
+    /// Used, but never changed and never given a gradient.
+    Frozen,
+    /// State that is not trained, such as the running statistics of batch norm.
+    Buffer,
+}
+
+pub struct Param { pub name: str, pub shape: Dims, pub data: Vec<f32>, pub role: Role }
+
+/// In a fixed order: optimiser state and gradients use the same indices.
+pub struct Params { pub items: Vec<Param> }
+
+pub fn Params.new() -> Params { Params { items: [] } }
+
+/// Adds a parameter and returns its index.
+pub fn Params.add(mut p: Params, name: str, shape: Dims, move data: Vec<f32>, role: Role) -> u64 requires data.len() == shape.len() {
+    p.items.push(Param { name: name.clone(), shape, data: move data, role })
+    p.items.len() - 1
+}
+
+/// Normally distributed values with the given deviation.
+pub fn normal(shape: Dims, deviation: f32, mut rng: std.rand.Rng) -> Vec<f32> {
+    let out = Vec.with_capacity<f32>(shape.len())
+    for _ in 0..shape.len() { out.push(rng.normal_f32() * deviation) }
+    out
+}
+
+/// He initialisation for a layer whose outputs each read `inputs` values and go through a ReLU.
+pub fn he(shape: Dims, inputs: u64, mut rng: std.rand.Rng) -> Vec<f32> requires inputs > 0 {
+    normal(shape, (2.0 / inputs.to_f32()).sqrt(), mut rng)
+}
+
+pub fn Params.find(p: Params, name: str) -> Option<u64> {
+    for i in 0..p.items.len() { if p.items[i].name == name { return .Some(i) } }
+    .None
+}
+
+/// Copies every parameter onto a training tape. On an inference tape it copies nothing.
+/// Pass the result to `weights`, and later to `Grads.add`.
+pub fn Params.record(p: Params, mut t: Tape) -> Vec<Var> {
+    let out: Vec<Var> = []
+    for x in p.items {
+        out.push(if !t.training { Var { at: NOWHERE } }
+            else if x.role == .Trained { t.leaf(x.shape, x.data.clone()) }
+            else { t.input(x.shape, x.data.clone()) })
+    }
+    out
+}
+
+/// Every parameter as the operations of a tape take it. On an inference tape a weight borrows its
+/// data from `p`.
+pub fn Params.weights(p: Params, vars: [Var]) -> Vec<Weight> from { p } requires vars.len() == p.items.len() {
+    let out: Vec<Weight> = []
+    for i in 0..p.items.len() {
+        let data: Option<[f32]> = if vars[i].at == NOWHERE { .Some(p.items[i].data.view_of()) } else { .None }
+        out.push(Weight { var: vars[i], data, shape: p.items[i].shape })
+    }
+    out
+}
+
+/// Stores the running statistics that the batch norm layers on `t` worked out. `vars` comes from
+/// `record`. Call it once after each training pass.
+pub fn Params.keep_stats(mut p: Params, t: Tape, vars: [Var]) {
+    for r in t.running {
+        for i in 0..vars.len() {
+            if vars[i].at == r.mean.at { p.items[i].data = r.new_mean.clone() }
+            if vars[i].at == r.var.at { p.items[i].data = r.new_var.clone() }
+        }
+    }
+}
+
+/// Gradients added up over one or more passes. Parameters that aren't trained have none.
+pub struct Grads { priv sums: Vec<Vec<f32>> }
+
+pub fn Grads.new() -> Grads { Grads { sums: [] } }
+/// The gradient of parameter `i`; empty if it has none.
+pub fn Grads.of(g: Grads, i: u64) -> [f32] { if i < g.sums.len() { g.sums[i].view_of() } else { g.sums[0][0..0] } }
+
+/// Adds the gradients on `t` times `share`. To accumulate over `k` batches, add each with `1 / k`.
+pub fn Grads.add(mut g: Grads, t: Tape, vars: [Var], share: f32) {
+    if g.sums.is_empty() { for _ in vars { g.sums.push([]) } }
+    for i in 0..vars.len() {
+        let d = t.grad(vars[i])
+        if d.len() == 0 { continue }
+        if g.sums[i].is_empty() { g.sums[i] = Vec.filled<f32>(d.len(), 0.0) }
+        scaled_add(mut g.sums[i], d, share)
+    }
+}
+
+@inline(always)
+priv fn scaled_add(mut to: [f32], from: [f32], by: f32) { for i in 0..to.len() { to[i] += by * from[i] } }
+
+/// The Euclidean length of all gradients together.
+pub fn Grads.norm(g: Grads) -> f32 {
+    let total: f64 = 0.0
+    for s in g.sums { for x in s { total += x.to_f64() * x.to_f64() } }
+    total.sqrt().to_f32()
+}
+
+/// Scales the gradients down if their norm is above `limit`. Returns the norm from before.
+pub fn Grads.clip(mut g: Grads, limit: f32) -> f32 requires limit > 0.0 {
+    let norm = g.norm()
+    // The small term is PyTorch's.
+    let by = limit / (norm + 1.0e-6)
+    if by < 1.0 { for s in mut g.sums { scale_run(mut s, by) } }
+    norm
+}
+
+/// Divides every gradient by `scale`. False if one of them is infinite or not a number.
+pub fn Grads.unscale(mut g: Grads, scale: f32) -> bool requires scale > 0.0 {
+    let fine = true
+    for s in mut g.sums {
+        scale_run(mut s, 1.0 / scale)
+        for x in s { if !x.is_finite() { fine = false } }
+    }
+    fine
+}
+
+pub fn Grads.clear(mut g: Grads) { for s in mut g.sums { s = [] } }

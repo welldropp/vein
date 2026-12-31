@@ -1,0 +1,129 @@
+/// Functions applied to every element, and their slopes.
+namespace vein
+
+@derive(Copy, Eq, Show)
+pub enum Curve {
+    Relu,
+    Relu6,
+    LeakyRelu { slope: f32 },
+    /// The exact form, `x * Phi(x)`: PyTorch's default.
+    Gelu,
+    /// PyTorch's `approximate="tanh"`.
+    GeluTanh,
+    Silu,
+    Sigmoid,
+    Tanh,
+    Hardswish,
+    Hardsigmoid,
+    Sqrt,
+    Square,
+    Affine { scale: f32, shift: f32 },
+}
+
+pub fn Curve.of(f: Act) -> Curve {
+    match f {
+        .Relu => .Relu, .Relu6 => .Relu6, .Silu => .Silu, .Gelu => .Gelu, .GeluTanh => .GeluTanh,
+        .Sigmoid => .Sigmoid, .Tanh => .Tanh, .Hardswish => .Hardswish, .Hardsigmoid => .Hardsigmoid,
+    }
+}
+
+/// The activation of a model that computes the same function, which has an eight-lane version.
+priv fn act_of(f: Curve) -> Option<Act> {
+    match f {
+        .Relu => .Some(.Relu), .Relu6 => .Some(.Relu6), .Silu => .Some(.Silu), .Gelu => .Some(.Gelu),
+        .GeluTanh => .Some(.GeluTanh), .Sigmoid => .Some(.Sigmoid), .Tanh => .Some(.Tanh),
+        .Hardswish => .Some(.Hardswish), .Hardsigmoid => .Some(.Hardsigmoid),
+        .LeakyRelu { .. } | .Sqrt | .Square | .Affine { .. } => .None,
+    }
+}
+
+/// 1 / sqrt(2 pi)
+priv const NORMAL_PEAK: f32 = 0.3989422804014327
+/// sqrt(2 / pi)
+priv const ROOT_2_PI: f32 = 0.7978845608028654
+priv const SQRT_HALF: f32 = 0.7071067811865476
+
+@inline(always)
+priv fn sigmoid(x: f32) -> f32 {
+    // Each branch keeps the exponential at most 1.
+    if x >= 0.0 { 1.0 / (1.0 + std.f32.exp(-x)) } else { let e = std.f32.exp(x); e / (1.0 + e) }
+}
+@inline(always)
+priv fn normal_cdf(x: f32) -> f32 { 0.5 * std.f32.erfc(-x * SQRT_HALF) }
+
+@inline(always)
+priv fn Curve.apply(f: Curve, x: f32) -> f32 {
+    match f {
+        .LeakyRelu { slope } => if x > 0.0 { x } else { slope * x },
+        .Sqrt => x.sqrt(),
+        .Square => x * x,
+        .Affine { scale, shift } => scale * x + shift,
+        _ => x,
+    }
+}
+
+/// The slope at `x`, where the value is `y`.
+@inline(always)
+priv fn Curve.slope(f: Curve, x: f32, y: f32) -> f32 {
+    match f {
+        .Relu => if x > 0.0 { 1.0 } else { 0.0 },
+        .Relu6 => if x > 0.0 && x < 6.0 { 1.0 } else { 0.0 },
+        .LeakyRelu { slope } => if x > 0.0 { 1.0 } else { slope },
+        .Gelu => normal_cdf(x) + x * NORMAL_PEAK * std.f32.exp(-0.5 * x * x),
+        .GeluTanh => {
+            let bend = std.f32.tanh(ROOT_2_PI * (x + 0.044715 * x * x * x))
+            0.5 * (1.0 + bend) + 0.5 * x * (1.0 - bend * bend) * ROOT_2_PI * (1.0 + 0.134145 * x * x)
+        }
+        .Silu => { let s = sigmoid(x); s + y * (1.0 - s) }
+        .Sigmoid => y * (1.0 - y),
+        .Tanh => 1.0 - y * y,
+        .Hardswish => if x <= -3.0 { 0.0 } else if x < 3.0 { x / 3.0 + 0.5 } else { 1.0 },
+        .Hardsigmoid => if x > -3.0 && x < 3.0 { 1.0 / 6.0 } else { 0.0 },
+        .Sqrt => 0.5 / y,
+        .Square => 2.0 * x,
+        .Affine { scale, .. } => scale,
+    }
+}
+
+/// Elements per task. The cheap curves need far more of them to be worth a thread.
+priv fn Curve.grain(f: Curve) -> u64 {
+    match f { .Gelu | .GeluTanh | .Silu | .Sigmoid | .Tanh => 1 << 12, _ => 1 << 16 }
+}
+
+@inline(always)
+priv fn map_run(f: Curve, x: [f32], mut out: [f32]) { for i in 0..out.len() { out[i] = f.apply(x[i]) } }
+@inline(always)
+priv fn chain_run(f: Curve, x: [f32], y: [f32], g: [f32], mut out: [f32]) {
+    for i in 0..out.len() { out[i] = g[i] * f.slope(x[i], y[i]) }
+}
+
+priv fn curve_forward(f: Curve, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out = Vec.filled<f32>(x.len(), 0.0)
+    let grain = f.grain()
+    std.tasks.par_for_chunks_mut<f32>(mut out, grain, { t: u64, mut part: [f32] => {
+        let src = x[t * grain..t * grain + part.len()]
+        if act_of(f) is .Some(a) {
+            copy_run(mut part, src)
+            activate(a, mut part)
+        } else {
+            map_run(f, src, mut part)
+        }
+    } })
+    out
+}
+
+/// The gradient of `x`: `g` times the slope.
+priv fn curve_backward(f: Curve, x: [f32], y: [f32], g: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let out = Vec.filled<f32>(x.len(), 0.0)
+    let grain = f.grain()
+    std.tasks.par_for_chunks_mut<f32>(mut out, grain, { t: u64, mut part: [f32] => {
+        let from = t * grain
+        let to = from + part.len()
+        // The hot case gets its own loop, which compiles to vector code.
+        match f {
+            .Relu => chain_run(.Relu, x[from..to], y[from..to], g[from..to], mut part),
+            _ => chain_run(f, x[from..to], y[from..to], g[from..to], mut part),
+        }
+    } })
+    out
+}

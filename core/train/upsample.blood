@@ -1,0 +1,24 @@
+/// The backward pass of enlarging an image. `infer.blood` has the forward pass.
+namespace vein
+
+/// One image of an `[n, h, w, c]` batch.
+priv fn image_of(s: Dims) -> Shape { Shape { n: 1, h: s.at(1), w: s.at(2), c: s.at(3) } }
+
+/// Adds every output pixel's gradient to the pixels it was blended from.
+priv fn upsample_back(g: [f32], s: Shape, n: u64, by: u64, smooth: bool) -> Vec<f32> {
+    let out = Vec.filled<f32>(n * s.len(), 0.0)
+    let w = s.w * by
+    for i in 0..n { for y in 0..s.h * by {
+        let (y0, y1, v) = if smooth { blend(y, by, s.h) } else { (y / by, y / by, 0.0f32) }
+        for z in 0..w {
+            let (z0, z1, u) = if smooth { blend(z, by, s.w) } else { (z / by, z / by, 0.0f32) }
+            let from = ((i * s.h * by + y) * w + z) * s.c
+            for (row, col, share) in [(y0, z0, (1.0 - v) * (1.0 - u)), (y0, z1, (1.0 - v) * u), (y1, z0, v * (1.0 - u)), (y1, z1, v * u)] {
+                if share == 0.0 { continue }
+                let to = ((i * s.h + row) * s.w + col) * s.c
+                for k in 0..s.c { out[to + k] += share * g[from + k] }
+            }
+        }
+    } }
+    out
+}

@@ -1,0 +1,26 @@
+namespace vein.parity
+
+priv fn grid() -> vein.Tensor { vein.Tensor.full(vein.Dims.of([2, 3]), 1.0) }
+
+test "an index or a shape that doesn't fit traps" {
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("assert", || -> () { let _ = grid().at([0, 3]) })
+        std.test.expect_trap_msg("requires_violation", || -> () { let _ = grid().at([0]) })
+        std.test.expect_trap_msg("requires_violation", || -> () { let _ = grid().view().add(vein.Tensor.full(vein.Dims.of([2]), 1.0).view()) })
+        std.test.expect_trap_msg("assert", || -> () { let _ = grid().view().broadcast_to(vein.Dims.of([1, 3])) })
+        std.test.expect_trap_msg("requires_violation", || -> () { let _ = vein.Dims.of([2, 0]) })
+    }
+}
+
+test "backward on an inference tape is an error" {
+    provide { std.test.TrapChild } {
+        std.test.expect_trap_msg("requires_violation", || -> () {
+            provide { std.tasks.Tasks.Deterministic } {
+                let t = vein.Tape.inference()
+                let x = t.leaf(vein.Dims.of([1]), [2.0f32])
+                let y = t.curve(x, .Square)
+                t.backward(y)
+            }
+        })
+    }
+}

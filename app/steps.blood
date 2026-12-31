@@ -4,10 +4,10 @@ namespace vis.steps
 pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
     provide { std.tasks.PoolTasks } {
         let net = vis.Net.new(7)
-        let opt = vis.Adam {}
+        let opt = vein.Optimizer.new(vein.Rule.adamw(0.0))
         let reps: u64 = 60
         let x = Vec.filled<f32>(64 * 784, 0.5)
-        let labels = Vec.filled<u8>(64, 3)
+        let labels = Vec.filled<u32>(64, 3)
         let f: u64 = 0
         let b: u64 = 0
         let o: u64 = 0
@@ -16,13 +16,15 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
         for _ in 0..reps {
             let t = vein.Tape.new()
             let t0 = std.perf.now_ns()
-            let i = t.leaf(vein.Shape { n: 64, h: 28, w: 28, c: 1 }, x.clone())
+            let i = vis.digits(mut t, x.clone())
             let (logits, vars) = net.forward(mut t, i)
-            let loss = t.cross_entropy(logits, labels)
+            let loss = t.cross_entropy(logits, labels, 0.0)
             let t1 = std.perf.now_ns()
             t.backward(loss)
             let t2 = std.perf.now_ns()
-            opt.update(mut net, t, vars)
+            let g = vein.Grads.new()
+            g.add(t, vars, 1.0)
+            opt.update(mut net.params, g, 0.002)
             f += t1 - t0
             b += t2 - t1
             o += std.perf.now_ns() - t2

@@ -1,0 +1,106 @@
+namespace vein
+
+/// 0, 1, 2, .. in the given shape.
+priv fn counting(dims: [u64]) -> Tensor {
+    let shape = Dims.of(dims)
+    let v: Vec<f32> = []
+    for i in 0..shape.len() { v.push(i.to_f32()) }
+    Tensor.new(shape, move v)
+}
+
+test "shapes refuse sizes that could overflow an offset" {
+    assert Dims.check([2, 3, 4]) is .Some(_)
+    assert Dims.check([]) is .Some(_)
+    assert Dims.check([1, 1, 1, 1, 1, 1, 1]) is .None
+    assert Dims.check([3, 0]) is .None
+    assert Dims.check([1 << 20, 1 << 20]) is .Some(_)
+    assert Dims.check([1 << 20, 1 << 21]) is .None
+    assert Dims.check([std.u64.MAX, std.u64.MAX]) is .None
+    assert Dims.check([1 << 32, 1 << 32]) is .None
+}
+
+test "at and set use row-major order" {
+    let t = counting([2, 3, 4])
+    assert t.at([1, 2, 3]) == 23.0
+    assert t.at([1, 0, 2]) == 14.0
+    t.set([1, 0, 2], -1.0)
+    assert t.data()[14] == -1.0
+    assert Tensor.full(Dims.of([]), 5.0).at([]) == 5.0
+}
+
+test "views change shape and strides, not data" {
+    let t = counting([2, 3, 4])
+    let v = t.view().permute([2, 0, 1])
+    assert v.shape() == Dims.of([4, 2, 3])
+    assert v.at([3, 1, 2]) == t.at([1, 2, 3])
+    assert !v.is_contiguous()
+    assert v.permute([1, 2, 0]).is_contiguous()
+    let s = t.view().slice(2, 1, 4, 2)
+    assert s.shape() == Dims.of([2, 3, 2])
+    assert s.at([1, 2, 1]) == t.at([1, 2, 3])
+    assert s.to_tensor().data() == [1.0f32, 3.0, 5.0, 7.0, 9.0, 11.0, 13.0, 15.0, 17.0, 19.0, 21.0, 23.0]
+    let one = t.view().slice(1, 2, 3, std.u64.MAX)
+    assert one.shape() == Dims.of([2, 1, 4]) && one.at([1, 0, 0]) == 20.0
+    assert t.view().reshape(Dims.of([6, 4])).at([5, 3]) == 23.0
+}
+
+test "a view over raw strides must stay inside its data" {
+    let d = Vec.filled<f32>(12, 1.0)
+    let ok: Result<TensorView, Error> = try { TensorView.over(d, Dims.of([3, 4]), [4, 1], 0)? }
+    assert ok is .Ok(_)
+    for (strides, offset) in [([4u64, 1], 1u64), ([5, 1], 0), ([std.u64.MAX, 1], 0), ([std.u64.MAX / 2, 1], 0), ([4, 1], std.u64.MAX)] {
+        let bad: Result<TensorView, Error> = try { TensorView.over(d, Dims.of([3, 4]), strides, offset)? }
+        assert bad is .Err(_)
+    }
+    let short: Result<TensorView, Error> = try { TensorView.over(d, Dims.of([3, 4]), [1], 0)? }
+    assert short is .Err(_)
+}
+
+test "arithmetic broadcasts like NumPy" {
+    let t = counting([2, 3])
+    let row = counting([3])
+    let col = counting([2, 1])
+    assert t.view().add(row.view()).data() == [0.0f32, 2.0, 4.0, 3.0, 5.0, 7.0]
+    assert t.view().mul(col.view()).data() == [0.0f32, 0.0, 0.0, 3.0, 4.0, 5.0]
+    assert col.view().sub(row.view()).data() == [0.0f32, -1.0, -2.0, 1.0, 0.0, -1.0]
+    let two = Tensor.full(Dims.of([]), 2.0)
+    assert t.view().div(two.view()).data() == [0.0f32, 0.5, 1.0, 1.5, 2.0, 2.5]
+    // Neither side is contiguous here.
+    assert t.view().permute([1, 0]).add(t.view().permute([1, 0])).data() == [0.0f32, 6.0, 2.0, 8.0, 4.0, 10.0]
+}
+
+test "reductions" {
+    let t = counting([2, 3, 4])
+    assert t.view().sum([0, 2]).data() == [60.0f32, 92.0, 124.0]
+    assert t.view().sum([0, 2]).shape() == Dims.of([3])
+    assert t.view().mean([1]).data() == [4.0f32, 5.0, 6.0, 7.0, 16.0, 17.0, 18.0, 19.0]
+    assert t.view().max([0, 1, 2]).at([]) == 23.0
+    assert t.view().permute([2, 1, 0]).max([0]).data() == [3.0f32, 15.0, 7.0, 19.0, 11.0, 23.0]
+    let bad = Tensor.new(Dims.of([3]), [1.0f32, std.f32.NAN, 2.0])
+    assert std.f32.is_nan(bad.view().max([0]).at([]))
+}
+
+test "softmax survives large values and works on any axis" {
+    let t = Tensor.new(Dims.of([2, 2]), [1000.0f32, 1000.0, -1000.0, 1000.0])
+    let rows = t.view().softmax(1)
+    assert rows.data() == [0.5f32, 0.5, 0.0, 1.0]
+    let cols = t.view().softmax(0)
+    assert cols.data() == [1.0f32, 0.5, 0.0, 0.5]
+}
+
+test "matmul multiplies batches and broadcasts them" {
+    provide { std.tasks.PoolTasks } {
+        let a = counting([2, 3, 4])
+        let b = counting([4, 5])
+        let c = a.view().matmul(b.view())
+        assert c.shape() == Dims.of([2, 3, 5])
+        for i in 0..2u64 { for r in 0..3u64 { for j in 0..5u64 {
+            let want: f32 = 0.0
+            for k in 0..4u64 { want += a.at([i, r, k]) * b.at([k, j]) }
+            assert c.at([i, r, j]) == want
+        } } }
+        // A transposed view needs no explicit copy.
+        let d = b.view().permute([1, 0]).matmul(b.view())
+        assert d.at([1, 2]) == 1.0 * 2.0 + 6.0 * 7.0 + 11.0 * 12.0 + 16.0 * 17.0
+    }
+}

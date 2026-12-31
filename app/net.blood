@@ -1,52 +1,31 @@
-/// A small LeNet-style classifier, its Adam optimizer and its weight file.
+/// A small LeNet-style classifier and its weight file.
 namespace vis
 
-pub struct Net { pub shapes: Vec<vein.Shape>, pub params: Vec<Vec<f32>> }
+pub struct Net { pub params: vein.Params }
 
 pub fn Net.new(seed: u64) -> Net {
     let rng = std.rand.seeded(seed)
-    let net = Net { shapes: [], params: [] }
-    for (rows, cols) in [(9u64, 8u64), (72, 16), (784, 10)] {
-        let std_dev = (2.0 / rows.to_f32()).sqrt()
-        let w = Vec.with_capacity<f32>(rows * cols)
-        for _ in 0..rows * cols { w.push(rng.normal_f32() * std_dev) }
-        net.shapes.push(vein.Shape { n: 1, h: 1, w: rows, c: cols })
-        net.params.push(move w)
-        net.shapes.push(vein.Shape { n: 1, h: 1, w: 1, c: cols })
-        net.params.push(Vec.filled<f32>(cols, 0.0))
+    let net = Net { params: vein.Params.new() }
+    for (name, kernel) in [("conv1", [3u64, 3, 1, 8].to_vec()), ("conv2", [3u64, 3, 8, 16].to_vec()), ("fc", [784u64, 10].to_vec())] {
+        let shape = vein.Dims.of(kernel)
+        net.params.add("$name.weight", shape, vein.he(shape, shape.len() / shape.last(), mut rng), .Trained)
+        net.params.add("$name.bias", vein.Dims.of([shape.last()]), Vec.filled<f32>(shape.last(), 0.0), .Trained)
     }
     net
 }
 
-/// Records the forward pass; returns the logits and the parameter variables.
-pub fn Net.forward(net: Net, mut t: vein.Tape, x: vein.Var) -> (vein.Var, Vec<vein.Var>) needs { std.tasks.Tasks } {
-    let p: Vec<vein.Var> = []
-    for i in 0..net.params.len() { p.push(t.leaf(net.shapes[i], net.params[i].clone())) }
-    let a = t.pool(t.relu(t.conv(x, p[0], p[1], 3)))
-    let b = t.pool(t.relu(t.conv(a, p[2], p[3], 3)))
-    (t.dense(b, p[4], p[5]), move p)
+/// `n` digits as a tensor on `t`.
+pub fn digits(mut t: vein.Tape, move pixels: Vec<f32>) -> vein.Var {
+    t.leaf(vein.Dims.of([pixels.len() / 784, 28, 28, 1]), move pixels)
 }
 
-pub struct Adam { rate: f32 = 0.002, step: u64 = 0, m: Vec<Vec<f32>> = [], v: Vec<Vec<f32>> = [] }
-
-pub fn Adam.update(mut o: Adam, mut net: Net, t: vein.Tape, vars: [vein.Var]) {
-    if o.m.is_empty() {
-        for p in net.params { o.m.push(Vec.filled<f32>(p.len(), 0.0)); o.v.push(Vec.filled<f32>(p.len(), 0.0)) }
-    }
-    o.step += 1
-    let s = o.step.to_f32()
-    let fix1 = 1.0 - std.f32.pow(0.9, s)
-    let fix2 = 1.0 - std.f32.pow(0.999, s)
-    for i in 0..vars.len() {
-        let g = t.grad(vars[i])
-        for j in 0..g.len() {
-            let m = 0.9 * o.m[i][j] + 0.1 * g[j]
-            let v = 0.999 * o.v[i][j] + 0.001 * g[j] * g[j]
-            o.m[i][j] = m
-            o.v[i][j] = v
-            net.params[i][j] -= o.rate * (m / fix1) / ((v / fix2).sqrt() + 1.0e-8)
-        }
-    }
+/// Records the forward pass; returns the logits and the parameter variables.
+pub fn Net.forward(net: Net, mut t: vein.Tape, x: vein.Var) -> (vein.Var, Vec<vein.Var>) needs { std.tasks.Tasks } {
+    let vars = net.params.record(mut t)
+    let p = net.params.weights(vars)
+    let a = t.max_pool2(t.relu(t.conv(x, p[0], p[1], vein.Conv.same(3))))
+    let b = t.max_pool2(t.relu(t.conv(a, p[2], p[3], vein.Conv.same(3))))
+    (t.linear(t.flatten(b), p[4], p[5]), move vars)
 }
 
 pub fn argmax(xs: [f32]) -> u64 {
@@ -57,14 +36,14 @@ pub fn argmax(xs: [f32]) -> u64 {
 
 pub fn Net.to_bytes(net: Net) -> Vec<u8> {
     let out: Vec<u8> = []
-    for p in net.params { for x in p { out.push_u32_le(x.to_bits()) } }
+    for p in net.params.items { for x in p.data { out.push_u32_le(x.to_bits()) } }
     out
 }
 
 pub fn Net.from_bytes(data: [u8]) -> Net requires data.len() == Net.BYTES {
     let net = Net.new(0)
     let r = std.bytes.Reader.new(data)
-    for p in mut net.params { for x in mut p { x = std.f32.from_bits(r.u32_le() ?? 0) } }
+    for p in mut net.params.items { for x in mut p.data { x = std.f32.from_bits(r.u32_le() ?? 0) } }
     net
 }
 

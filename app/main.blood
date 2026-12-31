@@ -22,8 +22,8 @@ priv fn accuracy(net: Net, d: Digits) -> f64 needs { std.tasks.Tasks } {
         let n = std.num.min(500, total - at)
         let picks: Vec<u64> = []
         for i in 0..n { picks.push(at + i) }
-        let t = vein.Tape.new()
-        let x = t.leaf(vein.Shape { n, h: 28, w: 28, c: 1 }, batch(d.pixels, picks))
+        let t = vein.Tape.inference()
+        let x = digits(mut t, batch(d.pixels, picks))
         let (logits, _) = net.forward(mut t, x)
         for i in 0..n { if argmax(t.value(logits)[i * 10..i * 10 + 10]) == d.labels[at + i].to_u64() { hits += 1 } }
         at += n
@@ -37,7 +37,7 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
         let train = load_digits(args[0], "train")?
         let test_set = load_digits(args[0], "t10k")?
         let net = Net.new(7)
-        let opt = Adam {}
+        let opt = vein.Optimizer.new(vein.Rule.adamw(0.0))
         let order: Vec<u64> = []
         for i in 0..train.labels.len() { order.push(i) }
         let rng = std.rand.seeded(3)
@@ -48,14 +48,16 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
             let shown: f64 = 0.0
             for s in 0..steps {
                 let picks = order[s * 64..s * 64 + 64]
-                let labels: Vec<u8> = []
-                for p in picks { labels.push(train.labels[p]) }
+                let labels: Vec<u32> = []
+                for p in picks { labels.push(train.labels[p].to_u32()) }
                 let t = vein.Tape.new()
-                let x = t.leaf(vein.Shape { n: 64, h: 28, w: 28, c: 1 }, batch(train.pixels, picks))
+                let x = digits(mut t, batch(train.pixels, picks))
                 let (logits, vars) = net.forward(mut t, x)
-                let loss = t.cross_entropy(logits, labels)
+                let loss = t.cross_entropy(logits, labels, 0.0)
                 t.backward(loss)
-                opt.update(mut net, t, vars)
+                let g = vein.Grads.new()
+                g.add(t, vars, 1.0)
+                opt.update(mut net.params, g, 0.002)
                 shown += t.value(loss)[0].to_f64()
             }
             let secs = (std.perf.now_ns() - t0).to_f64() / 1.0e9

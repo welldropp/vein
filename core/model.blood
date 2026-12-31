@@ -8,6 +8,11 @@ namespace vein
 @derive(Copy, Eq, Show)
 pub enum Error { BadGraph, BadShape, MissingTensor, BadWeights, Unsupported }
 
+/// The size of a batch of images, stored as `[n, h, w, c]`. Tensors in general use `Dims`.
+@derive(Copy, Eq, Show)
+pub struct Shape { pub n: u64, pub h: u64, pub w: u64, pub c: u64 }
+pub fn Shape.len(s: Shape) -> u64 { s.n * s.h * s.w * s.c }
+
 /// A sliding window: kernel, stride, padding and dilation, each as height then width.
 @derive(Copy, Eq, Show)
 pub struct Window {
@@ -31,6 +36,8 @@ pub enum Layer {
     AdaptiveAvg { h: u64, w: u64 },
     /// `x * w + b` for each channel. Batch normalisation at inference time.
     Affine { w: u64, b: u64 },
+    /// Batch normalisation with its running statistics. `settle` turns it into `Affine`.
+    BatchNorm { w: u64, b: u64, mean: u64, spread: u64, eps: f32, momentum: f32 },
     LayerNorm { w: u64, b: u64, eps: f32 },
     RmsNorm { w: u64, eps: f32 },
     /// Flattens each image first. `w` is `[in, out]`.
@@ -127,7 +134,7 @@ pub fn Model.push(mut m: Model, move layer: Layer, reads: [u64]) needs { CustomB
         .Conv2d { win, groups, w, b } => {
             let out = m.shapes[w].c
             if groups == 0 || s.c % groups != 0 || out % groups != 0 { fail Error.BadShape }
-            if m.shapes[w].w != win.kh * win.kw * (s.c / groups) || m.params[b].len() != out { fail Error.BadShape }
+            if m.shapes[w].w != win.kh * win.kw * (s.c / groups) || m.shapes[b].len() != out { fail Error.BadShape }
             Shape { c: out, ..win.output(s) }
         }
         .Act { .. } | .Softmax => s,
@@ -141,19 +148,23 @@ pub fn Model.push(mut m: Model, move layer: Layer, reads: [u64]) needs { CustomB
         }
         .AdaptiveAvg { h, w } => Shape { h, w, ..s },
         .Affine { w, b } | .LayerNorm { w, b, .. } => {
-            if m.params[w].len() != s.c || m.params[b].len() != s.c { fail Error.BadShape }
+            if m.shapes[w].len() != s.c || m.shapes[b].len() != s.c { fail Error.BadShape }
+            s
+        }
+        .BatchNorm { w, b, mean, spread, .. } => {
+            for p in [w, b, mean, spread] { if m.shapes[p].len() != s.c { fail Error.BadShape } }
             s
         }
         .RmsNorm { w, .. } => {
-            if m.params[w].len() != s.c { fail Error.BadShape }
+            if m.shapes[w].len() != s.c { fail Error.BadShape }
             s
         }
         .Linear { w, b } => {
-            if m.shapes[w].w != s.h * s.w * s.c || m.params[b].len() != m.shapes[w].c { fail Error.BadShape }
+            if m.shapes[w].w != s.h * s.w * s.c || m.shapes[b].len() != m.shapes[w].c { fail Error.BadShape }
             Shape { n: 1, h: 1, w: 1, c: m.shapes[w].c }
         }
         .Dense { w, b } => {
-            if m.shapes[w].w != s.c || m.params[b].len() != m.shapes[w].c { fail Error.BadShape }
+            if m.shapes[w].w != s.c || m.shapes[b].len() != m.shapes[w].c { fail Error.BadShape }
             Shape { c: m.shapes[w].c, ..s }
         }
         .Add => {
@@ -178,13 +189,13 @@ pub fn Model.push(mut m: Model, move layer: Layer, reads: [u64]) needs { CustomB
             Shape { c, ..s }
         }
         .AddParam { p } => {
-            if m.params[p].len() != s.h * s.w * s.c { fail Error.BadShape }
+            if m.shapes[p].len() != s.h * s.w * s.c { fail Error.BadShape }
             s
         }
         .Tokens => Shape { h: 1, w: s.h * s.w, ..s },
         .Prepend { p } => {
-            if s.h != 1 || m.params[p].len() % s.c != 0 { fail Error.BadShape }
-            Shape { w: s.w + m.params[p].len() / s.c, ..s }
+            if s.h != 1 || m.shapes[p].len() % s.c != 0 { fail Error.BadShape }
+            Shape { w: s.w + m.shapes[p].len() / s.c, ..s }
         }
         .Take { at } => {
             if s.h != 1 || at >= s.w { fail Error.BadShape }
@@ -196,8 +207,8 @@ pub fn Model.push(mut m: Model, move layer: Layer, reads: [u64]) needs { CustomB
         }
         .Attention { heads, qkv, qkv_b, out, out_b } => {
             if s.h != 1 || heads == 0 || s.c % heads != 0 || s.w * s.w > MAX_VALUES { fail Error.BadShape }
-            if m.shapes[qkv].w != s.c || m.shapes[qkv].c != 3 * s.c || m.params[qkv_b].len() != 3 * s.c { fail Error.BadShape }
-            if m.shapes[out].w != s.c || m.shapes[out].c != s.c || m.params[out_b].len() != s.c { fail Error.BadShape }
+            if m.shapes[qkv].w != s.c || m.shapes[qkv].c != 3 * s.c || m.shapes[qkv_b].len() != 3 * s.c { fail Error.BadShape }
+            if m.shapes[out].w != s.c || m.shapes[out].c != s.c || m.shapes[out_b].len() != s.c { fail Error.BadShape }
             s
         }
         .Custom { id, params } => {
@@ -213,9 +224,46 @@ pub fn Model.push(mut m: Model, move layer: Layer, reads: [u64]) needs { CustomB
     m.layers.push(move layer)
 }
 
-/// Merges each `Affine` layer (batch normalisation) into the convolution before it when nothing
-/// else reads that convolution. The results are the same up to rounding.
+/// Replaces every batch normalisation by the scale and shift it amounts to at inference time.
+pub fn Model.settle(mut m: Model) {
+    for i in 0..m.layers.len() {
+        let .BatchNorm { w, b, mean, spread, eps, .. } = m.layers[i] else { continue }
+        let c = m.shapes[w].len()
+        let scale = Vec.with_capacity<f32>(c)
+        let shift = Vec.with_capacity<f32>(c)
+        for k in 0..c {
+            let by = m.params[w][k].to_f64() / (m.params[spread][k].to_f64() + eps.to_f64()).sqrt()
+            scale.push(by.to_f32())
+            shift.push((m.params[b][k].to_f64() - m.params[mean][k].to_f64() * by).to_f32())
+        }
+        let sw = m.param(1, c, move scale)
+        let sb = m.param(1, c, move shift)
+        m.layers[i] = .Affine { w: sw, b: sb }
+    }
+}
+
+/// How many layers use each parameter.
+priv fn Model.uses(m: Model) -> Vec<u64> {
+    let n = Vec.filled<u64>(m.params.len(), 0)
+    for layer in m.layers {
+        match layer {
+            .Conv2d { w, b, .. } | .Affine { w, b } | .LayerNorm { w, b, .. } | .Linear { w, b } | .Dense { w, b } => { n[w] += 1; n[b] += 1 }
+            .BatchNorm { w, b, mean, spread, .. } => { for p in [w, b, mean, spread] { n[p] += 1 } }
+            .RmsNorm { w, .. } => { n[w] += 1 }
+            .AddParam { p } | .Prepend { p } => { n[p] += 1 }
+            .Attention { qkv, qkv_b, out, out_b, .. } => { for p in [qkv, qkv_b, out, out_b] { n[p] += 1 } }
+            .Custom { params, .. } => { for p in params { n[p] += 1 } }
+            _ => {}
+        }
+    }
+    n
+}
+
+/// Calls `settle`, then merges each scale and shift into the convolution before it when nothing
+/// else reads that convolution or shares its weights. The results are the same up to rounding.
 pub fn Model.fold(mut m: Model) {
+    m.settle()
+    let uses = m.uses()
     let readers = Vec.filled<u64>(m.sizes.len(), 0)
     for rs in m.reads { for r in rs { readers[r] += 1 } }
     // Where each old value lives after the merge.
@@ -229,7 +277,7 @@ pub fn Model.fold(mut m: Model) {
         i += 1
         let from = reads[me][0]
         let target: Option<(u64, u64)> = if layer is .Affine { .. } && from > 0 && from == me && readers[from] == 1 {
-            if m.layers[m.layers.len() - 1] is .Conv2d { w, b, .. } { .Some((w, b)) } else { .None }
+            if m.layers[m.layers.len() - 1] is .Conv2d { w, b, .. } && uses[w] == 1 && uses[b] == 1 { .Some((w, b)) } else { .None }
         } else { .None }
         if target is .Some(conv) {
             if layer is .Affine { w, b } {
@@ -248,39 +296,4 @@ pub fn Model.fold(mut m: Model) {
         m.layers.push(move layer)
         moved.push(m.layers.len())
     }
-}
-
-/// Records the network on a tape for training; returns the output and one variable per parameter.
-/// The tape supports a chain of same-size convolutions, ReLU, 2x2 max pooling, `Linear` and custom
-/// blocks. Anything else fails with `Unsupported`; run it with `Infer`.
-pub fn Model.forward(m: Model, mut t: Tape, x: Var) -> (Var, Vec<Var>) needs { std.tasks.Tasks, CustomBlock } fails { Error } {
-    let p: Vec<Var> = []
-    for i in 0..m.params.len() { p.push(t.leaf(m.shapes[i], m.params[i].clone())) }
-    let at = x
-    for i in 0..m.layers.len() {
-        if m.reads[i][0] != i { fail Error.Unsupported }
-        at = match m.layers[i] {
-            .Conv2d { win, groups, w, b } => {
-                let same = Window { kh: win.kh, kw: win.kh, ph: win.kh / 2, pw: win.kh / 2 }
-                if groups != 1 || win != same || win.kh % 2 == 0 { fail Error.Unsupported }
-                t.conv(at, p[w], p[b], win.kh)
-            }
-            .Act { f } => {
-                if f != .Relu { fail Error.Unsupported }
-                t.relu(at)
-            }
-            .MaxPool { win } => {
-                if win != (Window { kh: 2, kw: 2, sh: 2, sw: 2 }) { fail Error.Unsupported }
-                t.pool(at)
-            }
-            .Linear { w, b } => t.dense(at, p[w], p[b]),
-            .Custom { id, params } => {
-                let mine: Vec<Var> = []
-                for j in params { mine.push(p[j]) }
-                CustomBlock.forward(id, mut t, at, mine)
-            }
-            _ => { fail Error.Unsupported }
-        }
-    }
-    (at, move p)
 }
