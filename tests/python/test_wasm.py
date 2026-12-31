@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import torch
 from conftest import ROOT, blood
-from vein import export_sequential
+from vein import export_model
 from test_bridge import cnn
 
 LIMIT = 500_000
@@ -32,7 +32,7 @@ def test_wasm(tmp_path):
     assert wasm.stat().st_size < LIMIT
     torch.manual_seed(3)
     model, x = cnn(), torch.randn(3, 1, 28, 28)
-    export_sequential(model, (1, 28, 28), tmp_path / "m")
+    export_model(model, (1, 28, 28), tmp_path / "m")
     x.permute(0, 2, 3, 1).numpy().tofile(tmp_path / "x")
     (tmp_path / "t.mjs").write_text(SCRIPT % (ROOT / "sdk/wasm/vein.mjs"))
     run = subprocess.run(["node", tmp_path / "t.mjs", wasm, tmp_path / "m", tmp_path / "x"],

@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import torch
 from conftest import blood
-from vein import export_sequential
+from vein import export_model
 from torch import nn
 
 U8, F32 = (np.ctypeslib.ndpointer(t, flags="C") for t in (np.uint8, np.float32))
@@ -31,7 +31,7 @@ def test_engine_matches_pytorch(engine, tmp_path, capsys, c, side, a, b, n):
     model = nn.Sequential(
         nn.Conv2d(c, a, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2), nn.Conv2d(a, b, 3, padding=1), nn.ReLU(),
         nn.MaxPool2d(2), nn.Flatten(), nn.Linear(b * s * s, 10)).eval()
-    export_sequential(model, (c, side, side), tmp_path / "m")
+    export_model(model, (c, side, side), tmp_path / "m")
     file = np.fromfile(tmp_path / "m", np.uint8)
     x = torch.randn(n, c, side, side)
     nhwc = x.permute(0, 2, 3, 1).contiguous().numpy()

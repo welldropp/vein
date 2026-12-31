@@ -1,14 +1,12 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""PyTorch to Vein: export a trained model to safetensors, then run it in libvein.
+"""Runs models in libvein. Needs NumPy only.
 
-    from vein.bridge import Library, export_sequential
+    from vein import Library, export_model
 
-    export_sequential(model, (1, 28, 28), "digits.safetensors")
+    export_model(model, (1, 28, 28), "digits.safetensors")    # see export_fx.py
     with Library().load("digits.safetensors") as net:
         logits = net.run(images)          # float32, NHWC
 
-The file keeps PyTorch's tensor names and layout, so ``model.load_state_dict(load_file(path))``
-still works. Only exporting needs PyTorch and safetensors; running needs NumPy alone.
 """
 
 from __future__ import annotations
@@ -18,14 +16,11 @@ import os
 import sys
 import threading
 from pathlib import Path
-from typing import TYPE_CHECKING, Union
+from typing import Union
 
 import numpy as np
 
-if TYPE_CHECKING:
-    import torch
-
-ABI_VERSION = 0x0000_0001  # VEIN_ABI_VERSION in vein.h
+ABI_VERSION = 0x0000_0002  # VEIN_ABI_VERSION in vein.h
 OK = 1  # 0 means the call trapped, so it is never success
 
 _ERRORS = {
@@ -41,6 +36,8 @@ _ERRORS = {
     -10: "over the pixel limit, or too many models loaded",
 }
 
+_ENGINES = ("auto", "core", "heme")  # vein_engine in vein.h
+
 _BytesLike = Union[bytes, bytearray, memoryview]
 
 
@@ -50,117 +47,6 @@ class VeinError(RuntimeError):
     def __init__(self, call: str, status: int, detail: str) -> None:
         super().__init__(f"{call}: {detail} (status {status})")
         self.status = status
-
-
-class ExportError(ValueError):
-    """The PyTorch model uses something Vein cannot run yet."""
-
-
-# --------------------------------------------------------------------------------- exporting
-
-
-def _pair(v) -> tuple:
-    return tuple(v) if isinstance(v, (tuple, list)) else (v, v)
-
-
-def _conv(name: str, m) -> str:
-    k = _pair(m.kernel_size)
-    pad = tuple(n // 2 for n in k) if m.padding == "same" else m.padding
-    ok = (
-        k[0] == k[1]
-        and k[0] % 2 == 1
-        and pad != "valid"
-        and _pair(pad) == (k[0] // 2, k[0] // 2)
-        and _pair(m.stride) == (1, 1)
-        and _pair(m.dilation) == (1, 1)
-        and m.groups == 1
-        and m.padding_mode == "zeros"
-    )
-    if not ok:
-        raise ExportError(
-            f"{name}: Conv2d must have an odd square kernel, stride 1, same-size zero padding, "
-            f"no dilation and one group; got {m}"
-        )
-    return f"conv2d {name}.weight " + (f"{name}.bias" if m.bias is not None else "-")
-
-
-def _graph(model: "torch.nn.Module") -> str:
-    from torch import nn
-
-    steps: list[str] = []
-    flat = False
-
-    def walk(prefix: str, seq: "nn.Sequential") -> None:
-        nonlocal flat
-        for key, m in seq.named_children():
-            name = prefix + key
-            # Exact types: a subclass may override forward(), and exporting it would be a guess.
-            kind = type(m)
-            if kind is nn.Sequential:
-                walk(name + ".", m)
-            elif kind is nn.Conv2d:
-                if flat:
-                    raise ExportError(f"{name}: Conv2d after Flatten")
-                steps.append(_conv(name, m))
-            elif kind is nn.ReLU:
-                steps.append("relu")
-            elif kind is nn.MaxPool2d:
-                shape = (_pair(m.kernel_size), _pair(m.stride), _pair(m.padding), _pair(m.dilation))
-                if flat or shape != ((2, 2), (2, 2), (0, 0), (1, 1)) or m.ceil_mode or m.return_indices:
-                    raise ExportError(f"{name}: only MaxPool2d(2) before Flatten is supported; got {m}")
-                steps.append("maxpool2")
-            elif kind is nn.Flatten:
-                if m.start_dim != 1 or m.end_dim != -1:
-                    raise ExportError(f"{name}: only Flatten(1) is supported; got {m}")
-                flat = True
-            elif kind is nn.Linear:
-                if not flat:
-                    raise ExportError(f"{name}: put nn.Flatten() before the first Linear layer")
-                steps.append(f"linear {name}.weight " + (f"{name}.bias" if m.bias is not None else "-"))
-            elif kind in (nn.Dropout, nn.Dropout2d, nn.Identity):
-                pass  # no effect at inference time
-            else:
-                raise ExportError(f"{name}: {kind.__name__} is not supported yet")
-
-    if type(model) is not nn.Sequential:
-        raise ExportError(f"expected a plain nn.Sequential, got {type(model).__name__}")
-    walk("", model)
-    if not steps:
-        raise ExportError("the model has no layers")
-    if not flat:
-        raise ExportError("the model must end with Flatten and Linear layers")
-    return ";".join(steps)
-
-
-def export_sequential(
-    model: "torch.nn.Sequential",
-    input_shape: tuple[int, int, int],
-    path: Union[str, os.PathLike],
-    *,
-    dtype: "torch.dtype | None" = None,
-) -> None:
-    """Writes ``model`` to a safetensors file that libvein can run.
-
-    ``input_shape`` is PyTorch's ``(channels, height, width)``. ``dtype`` may be ``torch.float16``
-    or ``torch.bfloat16`` for a file half the size; libvein widens it to float32 when loading.
-    Raises ``ExportError`` rather than write a file that would give different answers.
-    """
-    import torch
-    from safetensors.torch import save_file
-
-    dtype = dtype or torch.float32
-    if dtype not in (torch.float32, torch.float16, torch.bfloat16):
-        raise ExportError(f"dtype must be float32, float16 or bfloat16, not {dtype}")
-    graph = _graph(model)
-    c, h, w = input_shape
-    # clone(): safetensors refuses tensors that share memory, such as tied weights.
-    tensors = {
-        k: v.detach().to("cpu", dtype).clone().contiguous() for k, v in model.state_dict().items()
-    }
-    save_file(tensors, os.fspath(path), metadata={"vein.input": f"{h} {w} {c}", "vein.graph": graph})
-
-
-# ----------------------------------------------------------------------------------- running
 
 
 def _find_library() -> str:
@@ -184,6 +70,8 @@ class Library:
         for name, result, args in (
             ("vein_abi_version", u32, []),
             ("vein_model_load", i32, [u8p, size, ct.POINTER(u64)]),
+            ("vein_model_load_engine", i32, [u8p, size, u32, ct.POINTER(u64)]),
+            ("vein_model_engine", i32, [u64]),
             ("vein_model_shape", i32, [u64, u32p, size]),
             ("vein_model_run", i32, [u64, f32p, size, u32, f32p, size]),
             ("vein_model_free", i32, [u64]),
@@ -206,12 +94,17 @@ class Library:
             raise VeinError(name, 0, "trapped: " + (msg.decode(errors="replace") if msg else "unknown"))
         raise VeinError(name, status, _ERRORS.get(status, "unknown error"))
 
-    def load(self, source: Union[str, os.PathLike, _BytesLike]) -> "Model":
-        """Loads a model from a path or from the bytes of a safetensors file."""
+    def load(self, source: Union[str, os.PathLike, _BytesLike], engine: str = "auto") -> "Model":
+        """Loads a model from a path or from the bytes of a safetensors file.
+
+        ``engine`` is "auto", "core" or "heme". ``Model.engine`` tells which one is used.
+        """
+        if engine not in _ENGINES:
+            raise ValueError(f"engine must be one of {', '.join(_ENGINES)}")
         data = source if isinstance(source, (bytes, bytearray, memoryview)) else Path(source).read_bytes()
         buf = np.frombuffer(data, np.uint8)
         handle = ct.c_uint64()
-        self._call("vein_model_load", _u8(buf), buf.size, ct.byref(handle))
+        self._call("vein_model_load_engine", _u8(buf), buf.size, _ENGINES.index(engine), ct.byref(handle))
         return Model(self, handle.value)
 
     def image_size(self, data: _BytesLike) -> tuple[int, int]:
@@ -248,6 +141,7 @@ class Model:
         lib._call("vein_model_shape", handle, dims, 6)
         self.input_shape: tuple[int, int, int] = tuple(dims[:3])
         self.output_shape: tuple[int, int, int] = tuple(dims[3:])
+        self.engine = _ENGINES[lib._c.vein_model_engine(handle)]
 
     def run(self, images: np.ndarray) -> np.ndarray:
         """``images`` is NHWC. Returns one flat row per image.

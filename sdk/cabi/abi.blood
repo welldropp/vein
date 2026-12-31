@@ -18,56 +18,71 @@ pub const E_IMAGE: i32 = -8
 pub const E_UNSUPPORTED: i32 = -9
 pub const E_LIMIT: i32 = -10
 
-/// 0.1. Bump the low half for additions and the high half for anything that breaks a caller.
-pub const ABI_VERSION: u32 = 0x0000_0001
+/// 0.2. Bump the low half for additions and the high half for anything that breaks a caller.
+pub const ABI_VERSION: u32 = 0x0000_0002
 
 /// One call may process at most this many input values (1 GiB of `f32`).
 priv const MAX_VALUES: u64 = 1 << 28
 
-priv fn load_status(e: vein.Error) -> i32 {
+pub fn status(e: vein.Error) -> i32 {
     match e {
         .BadGraph => E_GRAPH,
         .BadShape => E_SHAPE,
         .MissingTensor => E_TENSOR,
         .BadWeights => E_WEIGHTS,
+        .Unsupported => E_GRAPH,
+    }
+}
+
+/// Hands a ready network to the caller as a handle.
+pub fn keep(move net: vein.Infer, mut model: u64) -> i32 {
+    match std.hot.try_box_new_shared<vein.Infer>(move net) {
+        .Ok(h) => { model = h; OK }
+        .Err(_) => E_LIMIT,
     }
 }
 
 pub fn model_load(file: [u8], mut model: u64) -> i32 needs { vein.CustomBlock } {
     model = 0
-    let loaded: Result<vein.Sequential, vein.Error> = try { vein.Sequential.load(file)? }
+    let loaded: Result<vein.Model, vein.Error> = try { vein.Model.load(file)? }
     match move loaded {
-        .Ok(net) => match std.hot.try_box_new_shared<vein.Sequential>(move net) {
-            .Ok(h) => { model = h; OK }
-            .Err(_) => E_LIMIT,
-        },
-        .Err(e) => load_status(e),
+        .Ok(net) => keep(vein.Infer.new(move net), mut model),
+        .Err(e) => status(e),
     }
 }
 
-/// Writes input height, width, channels, then output height, width, channels.
-pub fn model_shape(model: u64, mut dims: [u32]) -> i32 {
+pub fn shape6(i: vein.Shape, o: vein.Shape) -> [u64; 6] { [i.h, i.w, i.c, o.h, o.w, o.c] }
+
+pub fn write_shape(d: [u64; 6], mut dims: [u32]) -> i32 {
     if dims.len() < 6 { return E_BUFFER }
-    let got = std.hot.try_with_box<vein.Sequential, [u64; 6]>(model, |m: vein.Sequential| -> [u64; 6] {
-        [m.input.h, m.input.w, m.input.c, m.output.h, m.output.w, m.output.c]
-    })
-    let .Some(d) = got else { return E_HANDLE }
     for i in 0..6 { dims[i] = d[i].to_u32() }
     OK
 }
 
-/// `room` is the caller's output capacity in values.
-priv fn run(m: vein.Sequential, input: [f32], n: u64, room: u64) -> Result<Vec<f32>, i32> needs { std.tasks.Tasks, vein.CustomBlock } {
-    let each = m.input.len()
-    if n == 0 || n > MAX_VALUES / each || input.len() != n * each { return .Err(E_ARGUMENT) }
-    if room / m.output.len() < n { return .Err(E_BUFFER) }
-    .Ok(m.predict(n, input.to_vec()))
+/// Writes input height, width, channels, then output height, width, channels.
+pub fn model_shape(model: u64, mut dims: [u32]) -> i32 {
+    let got = std.hot.try_with_box<vein.Infer, [u64; 6]>(model, |m: vein.Infer| -> [u64; 6] { shape6(m.input, m.output) })
+    let .Some(d) = got else { return E_HANDLE }
+    write_shape(d, mut dims)
+}
+
+/// Checks one call. `given` and `room` are the caller's input and output lengths in values.
+pub fn check(input: vein.Shape, output: vein.Shape, given: u64, n: u64, room: u64) -> i32 {
+    let each = input.len()
+    if n == 0 || n > MAX_VALUES / each || given != n * each { return E_ARGUMENT }
+    if room / output.len() < n { E_BUFFER } else { OK }
+}
+
+priv fn run(mut m: vein.Infer, input: [f32], n: u64, room: u64) -> Result<Vec<f32>, i32> needs { std.tasks.Tasks, vein.CustomBlock } {
+    let bad = check(m.input, m.output, input.len(), n, room)
+    if bad != OK { return .Err(bad) }
+    .Ok(m.run(n, input).to_vec())
 }
 
 pub fn model_run(model: u64, input: [f32], batch: u32, mut output: [f32]) -> i32 needs { std.tasks.Tasks, vein.CustomBlock } {
     let room = output.len()
-    let got = std.hot.try_with_box<vein.Sequential, Result<Vec<f32>, i32>>(model, |m: vein.Sequential| -> Result<Vec<f32>, i32> {
-        run(m, input, batch.to_u64(), room)
+    let got = std.hot.try_with_box_mut<vein.Infer, Result<Vec<f32>, i32>>(model, |mut m: vein.Infer| -> Result<Vec<f32>, i32> {
+        run(mut m, input, batch.to_u64(), room)
     })
     let .Some(result) = got else { return E_HANDLE }
     match result {
@@ -80,5 +95,5 @@ pub fn model_run(model: u64, input: [f32], batch: u32, mut output: [f32]) -> i32
 }
 
 pub fn model_free(model: u64) -> i32 {
-    if std.hot.try_box_drop<vein.Sequential>(model) { OK } else { E_HANDLE }
+    if std.hot.try_box_drop<vein.Infer>(model) { OK } else { E_HANDLE }
 }

@@ -30,14 +30,14 @@ python -m vein        # exports a network and compares Vein with PyTorch
 ```python
 import torch
 from torch import nn
-from vein import Library, export_sequential
+from vein import Library, export_model
 
 model = nn.Sequential(
     nn.Conv2d(1, 8, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
     nn.Flatten(), nn.Linear(8 * 14 * 14, 10),
 )
 # ... train it on a GPU as usual ...
-export_sequential(model, (1, 28, 28), "digits.safetensors")
+export_model(model, (1, 28, 28), "digits.safetensors")
 
 images = torch.rand(4, 1, 28, 28)
 with Library().load("digits.safetensors") as net:

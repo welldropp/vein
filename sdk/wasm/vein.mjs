@@ -49,7 +49,7 @@ class Vein {
 
   #read(Type, at, length) { return new Type(this.#e.memory.buffer.slice(at, at + length * Type.BYTES_PER_ELEMENT)); }
 
-  /** Loads a safetensors file (Uint8Array) written by vein.bridge.export_sequential. */
+  /** Loads a safetensors file (Uint8Array) written by vein.bridge.export_model. */
   load(file) {
     const handle = this.#with([file, new BigUint64Array(1)], (f, out) => {
       this.#check("vein_model_load", this.#e.vein_model_load(f, file.length, out));

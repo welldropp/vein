@@ -1,50 +1,132 @@
-/// Builds a `Sequential` from a safetensors file whose tensors keep their PyTorch names and layout.
+/// Builds a `Model` from a safetensors file whose tensors keep their PyTorch names and layout.
 ///
 /// Two metadata entries describe the network, so the same file still loads in PyTorch:
-///   vein.input = "28 28 1"                          height width channels
-///   vein.graph = "conv2d W B;relu;maxpool2;linear W B;custom ID P.."   tensor names
+///   vein.input = "224 224 3"      height width channels
+///   vein.graph = "conv2d a.weight a.bias s=2 p=3;relu;add @2 @5;..."
+///
+/// Steps are separated by `;`. A step is an operation, then tensor names, `key=value` settings and
+/// `@N` for the values it reads: `@0` is the input and `@N` the output of step N, counting from 1.
+/// Without `@`, a step reads the one before it. `-` stands for no bias. docs/FORMAT.md lists the
+/// operations.
 namespace vein
 
-/// Largest accepted height, width or channel count.
-priv const MAX_DIM: u64 = 1 << 16
+priv const MAX_STEPS: u64 = 100_000
 
 priv fn number(s: str) -> u64 fails { Error } {
-    match try { std.num.parse_u64(s)? } catch { _ => fail Error.BadGraph } { n => n }
+    let n = std.num.parse_u64(s) catch { _ => fail Error.BadGraph }
+    n
 }
+
+/// One step, split into its parts.
+priv struct Phrase { op: str, names: Vec<str>, keys: Vec<str>, values: Vec<str>, reads: Vec<u64> }
+
+priv fn split_phrase(text: str, last: u64) -> Phrase fails { Error } {
+    let part = std.text.split_whitespace(text)
+    if part.len() == 0 { fail Error.BadGraph }
+    let s = Phrase { op: part[0].clone(), names: [], keys: [], values: [], reads: [] }
+    for i in 1..part.len() {
+        let bytes: [u8] = part[i]
+        if bytes[0] == '@' {
+            s.reads.push(number(part[i][1..part[i].len()])?)
+        } else if part[i].contains("=") {
+            let kv = std.text.split(part[i], "=")
+            if kv.len() != 2 { fail Error.BadGraph }
+            s.keys.push(kv[0].clone())
+            s.values.push(kv[1].clone())
+        } else {
+            s.names.push(part[i].clone())
+        }
+    }
+    if s.reads.len() == 0 { s.reads.push(last) }
+    s
+}
+
+priv fn Phrase.text(s: Phrase, key: str) -> Option<str> {
+    for i in 0..s.keys.len() { if s.keys[i] == key { return .Some(s.values[i].clone()) } }
+    .None
+}
+
+priv fn Phrase.int(s: Phrase, key: str, default: u64) -> u64 fails { Error } {
+    match s.text(key) { .Some(v) => number(v)?, .None => default }
+}
+
+priv fn Phrase.float(s: Phrase, key: str, default: f32) -> f32 fails { Error } {
+    let .Some(v) = s.text(key) else { return default }
+    let x = std.num.parse_f32(v) catch { _ => fail Error.BadGraph }
+    if !(x >= 0.0) || !x.is_finite() { fail Error.BadGraph }
+    x
+}
+
+/// `key=3` or `key=3,5` as height then width.
+priv fn Phrase.pair(s: Phrase, key: str, default: (u64, u64)) -> (u64, u64) fails { Error } {
+    let .Some(v) = s.text(key) else { return default }
+    let p = std.text.split(v, ",")
+    if p.len() == 1 { return (number(p[0])?, number(p[0])?) }
+    if p.len() != 2 { fail Error.BadGraph }
+    (number(p[0])?, number(p[1])?)
+}
+
+priv fn Phrase.window(s: Phrase, k: (u64, u64), stride: (u64, u64), pad: (u64, u64)) -> Window fails { Error } {
+    let (sh, sw) = s.pair("s", stride)?
+    let (ph, pw) = s.pair("p", pad)?
+    let (dh, dw) = s.pair("d", (1, 1))?
+    Window { kh: k.0, kw: k.1, sh, sw, ph, pw, dh, dw }
+}
+
+/// Requires exactly `n` tensor names and only the listed settings, so a typo is an error.
+priv fn Phrase.expect(s: Phrase, n: u64, keys: [str]) fails { Error } {
+    if s.names.len() != n { fail Error.BadGraph }
+    for k in s.keys {
+        let known = for want in keys { if k == want { break true } } else { false }
+        if !known { fail Error.BadGraph }
+    }
+}
+
+/// An open file and the model being built from it.
+priv struct Loader { m: Model, st: vein.io.Safetensors }
 
 /// Reads tensor `name`, checking its rank.
-priv fn tensor(st: vein.io.Safetensors, bytes: [u8], name: str, rank: u64) -> (Vec<u64>, Vec<f32>) fails { Error } {
-    let .Some(i) = st.find(name) else { fail Error.MissingTensor }
-    if st.entries[i].shape.len() != rank { fail Error.BadShape }
-    for d in st.entries[i].shape { if d == 0 { fail Error.BadShape } }
-    let data = st.to_f32(bytes, i) catch { _ => fail Error.BadWeights }
-    (st.entries[i].shape.clone(), move data)
+priv fn Loader.tensor(l: Loader, bytes: [u8], name: str, rank: u64) -> (Vec<u64>, Vec<f32>) fails { Error } {
+    let .Some(i) = l.st.find(name) else { fail Error.MissingTensor }
+    if l.st.entries[i].shape.len() != rank { fail Error.BadShape }
+    for d in l.st.entries[i].shape { if d == 0 { fail Error.BadShape } }
+    let data = l.st.to_f32(bytes, i) catch { _ => fail Error.BadWeights }
+    (l.st.entries[i].shape.clone(), move data)
 }
 
-priv fn Sequential.add(mut net: Sequential, rows: u64, cols: u64, move data: Vec<f32>) -> u64 {
-    net.shapes.push(Shape { n: 1, h: 1, w: rows, c: cols })
-    net.params.push(move data)
-    net.params.len() - 1
-}
-
-priv fn Sequential.add_bias(mut net: Sequential, st: vein.io.Safetensors, bytes: [u8], name: str, len: u64) -> u64 fails { Error } {
-    if name == "-" { return net.add(1, len, Vec.filled<f32>(len, 0.0)) }
-    let (shape, data) = tensor(st, bytes, name, 1)?
+/// A one-dimensional tensor; `-` gives `len` zeros.
+priv fn Loader.vector(mut l: Loader, bytes: [u8], name: str, len: u64) -> u64 fails { Error } {
+    if name == "-" { return l.m.param(1, len, Vec.filled<f32>(len, 0.0)) }
+    let (shape, data) = l.tensor(bytes, name, 1)?
     if shape[0] != len { fail Error.BadShape }
-    net.add(1, len, move data)
+    l.m.param(1, len, move data)
 }
 
-/// PyTorch `[out, in, k, k]` to the tape's `[k*k*in, out]`.
-priv fn conv_weight(src: [f32], out_c: u64, in_c: u64, k: u64) -> Vec<f32> {
-    let rows = k * k * in_c
-    let out = Vec.filled<f32>(rows * out_c, 0.0)
-    for o in 0..out_c { for i in 0..in_c { for y in 0..k { for x in 0..k {
-        out[((y * k + x) * in_c + i) * out_c + o] = src[((o * in_c + i) * k + y) * k + x]
+/// Like `vector`, but `-` gives ones: a missing scale.
+priv fn Loader.scale(mut l: Loader, bytes: [u8], name: str, len: u64) -> u64 fails { Error } {
+    if name == "-" { l.m.param(1, len, Vec.filled<f32>(len, 1.0)) } else { l.vector(bytes, name, len)? }
+}
+
+/// A stored tensor of any rank whose last dimension is `c`.
+priv fn Loader.any(mut l: Loader, bytes: [u8], name: str) -> u64 fails { Error } {
+    let .Some(i) = l.st.find(name) else { fail Error.MissingTensor }
+    let data = l.st.to_f32(bytes, i) catch { _ => fail Error.BadWeights }
+    let rank = l.st.entries[i].shape.len()
+    let c = if rank == 0 { 1 } else { l.st.entries[i].shape[rank - 1] }
+    if c == 0 || data.len() == 0 { fail Error.BadShape }
+    l.m.param(data.len() / c, c, move data)
+}
+
+/// PyTorch `[out, in, kh, kw]` to `[kh*kw*in, out]`.
+priv fn conv_weight(src: [f32], out_c: u64, in_c: u64, kh: u64, kw: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(src.len(), 0.0)
+    for o in 0..out_c { for i in 0..in_c { for y in 0..kh { for x in 0..kw {
+        out[((y * kw + x) * in_c + i) * out_c + o] = src[((o * in_c + i) * kh + y) * kw + x]
     } } } }
     out
 }
 
-/// PyTorch `[out, c*h*w]` (flattened channels first) to the tape's `[h*w*c, out]`.
+/// PyTorch `[out, c*h*w]` (flattened channels first) to `[h*w*c, out]`.
 priv fn linear_weight(src: [f32], out_c: u64, s: Shape) -> Vec<f32> {
     let cols = s.h * s.w * s.c
     let out = Vec.filled<f32>(cols * out_c, 0.0)
@@ -54,71 +136,146 @@ priv fn linear_weight(src: [f32], out_c: u64, s: Shape) -> Vec<f32> {
     out
 }
 
-/// Every shape is checked here, so `forward` cannot trap on a network that loaded.
-pub fn Sequential.load(bytes: [u8]) -> Sequential needs { CustomBlock } fails { Error } {
+/// A `[out, in]` matrix applied to `s`, stored as `[in, out]`.
+priv fn Loader.matrix(mut l: Loader, bytes: [u8], name: str, s: Shape) -> (u64, u64) fails { Error } {
+    let (shape, data) = l.tensor(bytes, name, 2)?
+    if shape[1] != s.h * s.w * s.c { fail Error.BadShape }
+    (l.m.param(shape[1], shape[0], linear_weight(data, shape[0], s)), shape[0])
+}
+
+priv fn act_named(op: str) -> Option<Act> {
+    match op {
+        "relu" => .Some(.Relu),
+        "relu6" => .Some(.Relu6),
+        "silu" => .Some(.Silu),
+        "gelu" => .Some(.Gelu),
+        "gelutanh" => .Some(.GeluTanh),
+        "sigmoid" => .Some(.Sigmoid),
+        "tanh" => .Some(.Tanh),
+        "hardswish" => .Some(.Hardswish),
+        "hardsigmoid" => .Some(.Hardsigmoid),
+        _ => .None,
+    }
+}
+
+priv fn Loader.layer(mut l: Loader, bytes: [u8], s: Phrase) -> Layer fails { Error } {
+    if s.reads[0] >= l.m.sizes.len() { fail Error.BadGraph }
+    let at = l.m.sizes[s.reads[0]]
+    if act_named(s.op) is .Some(f) { s.expect(0, [])?; return .Act { f } }
+    match s.op {
+        "conv2d" => {
+            s.expect(2, ["s", "p", "d", "g"])?
+            let (shape, data) = l.tensor(bytes, s.names[0], 4)?
+            let (kh, kw) = (shape[2], shape[3])
+            // Without p= the size is kept, which needs an odd kernel.
+            if s.text("p") is .None && (kh % 2 == 0 || kw % 2 == 0) { fail Error.BadGraph }
+            let win = s.window((kh, kw), (1, 1), (kh / 2, kw / 2))?
+            let w = l.m.param(kh * kw * shape[1], shape[0], conv_weight(data, shape[0], shape[1], kh, kw))
+            let b = l.vector(bytes, s.names[1], shape[0])?
+            .Conv2d { win, groups: s.int("g", 1)?, w, b }
+        }
+        "maxpool2" => { s.expect(0, [])?; .MaxPool { win: Window { kh: 2, kw: 2, sh: 2, sw: 2 } } }
+        "maxpool" => {
+            s.expect(0, ["k", "s", "p", "d"])?
+            let k = s.pair("k", (0, 0))?
+            .MaxPool { win: s.window(k, k, (0, 0))? }
+        }
+        "avgpool" => {
+            s.expect(0, ["k", "s", "p", "pad"])?
+            let k = s.pair("k", (0, 0))?
+            .AvgPool { win: s.window(k, k, (0, 0))?, count_pad: s.int("pad", 1)? != 0 }
+        }
+        "adaptiveavg" => {
+            s.expect(0, ["o"])?
+            let (h, w) = s.pair("o", (1, 1))?
+            .AdaptiveAvg { h, w }
+        }
+        "affine" => {
+            s.expect(2, [])?
+            .Affine { w: l.scale(bytes, s.names[0], at.c)?, b: l.vector(bytes, s.names[1], at.c)? }
+        }
+        "batchnorm" => {
+            s.expect(4, ["eps"])?
+            let w = l.scale(bytes, s.names[0], at.c)?
+            let b = l.vector(bytes, s.names[1], at.c)?
+            let mean = l.vector(bytes, s.names[2], at.c)?
+            let spread = l.vector(bytes, s.names[3], at.c)?
+            let eps = s.float("eps", 1.0e-5)?
+            for k in 0..at.c {
+                let by = l.m.params[w][k].to_f64() / (l.m.params[spread][k].to_f64() + eps.to_f64()).sqrt()
+                l.m.params[b][k] = (l.m.params[b][k].to_f64() - l.m.params[mean][k].to_f64() * by).to_f32()
+                l.m.params[w][k] = by.to_f32()
+            }
+            .Affine { w, b }
+        }
+        "layernorm" => {
+            s.expect(2, ["eps"])?
+            .LayerNorm { w: l.scale(bytes, s.names[0], at.c)?, b: l.vector(bytes, s.names[1], at.c)?, eps: s.float("eps", 1.0e-5)? }
+        }
+        "rmsnorm" => {
+            s.expect(1, ["eps"])?
+            .RmsNorm { w: l.scale(bytes, s.names[0], at.c)?, eps: s.float("eps", 1.0e-6)? }
+        }
+        "linear" => {
+            s.expect(2, [])?
+            let (w, out) = l.matrix(bytes, s.names[0], at)?
+            .Linear { w, b: l.vector(bytes, s.names[1], out)? }
+        }
+        "dense" => {
+            s.expect(2, [])?
+            let (w, out) = l.matrix(bytes, s.names[0], Shape { n: 1, h: 1, w: 1, c: at.c })?
+            .Dense { w, b: l.vector(bytes, s.names[1], out)? }
+        }
+        "add" => { s.expect(0, [])?; .Add }
+        "mul" => { s.expect(0, [])?; .Mul }
+        "concat" => { s.expect(0, [])?; .Concat }
+        "softmax" => { s.expect(0, [])?; .Softmax }
+        "tokens" => { s.expect(0, [])?; .Tokens }
+        "addparam" => { s.expect(1, [])?; .AddParam { p: l.any(bytes, s.names[0])? } }
+        "prepend" => { s.expect(1, [])?; .Prepend { p: l.any(bytes, s.names[0])? } }
+        "take" => { s.expect(0, ["i"])?; .Take { at: s.int("i", 0)? } }
+        "upsample" => {
+            s.expect(0, ["by", "smooth"])?
+            .Upsample { by: s.int("by", 2)?, smooth: s.int("smooth", 0)? != 0 }
+        }
+        "attention" => {
+            s.expect(4, ["heads"])?
+            let token = Shape { n: 1, h: 1, w: 1, c: at.c }
+            let (qkv, wide) = l.matrix(bytes, s.names[0], token)?
+            let qkv_b = l.vector(bytes, s.names[1], wide)?
+            let (out, width) = l.matrix(bytes, s.names[2], token)?
+            let out_b = l.vector(bytes, s.names[3], width)?
+            .Attention { heads: s.int("heads", 1)?, qkv, qkv_b, out, out_b }
+        }
+        "custom" => {
+            if s.names.len() == 0 || s.keys.len() > 0 { fail Error.BadGraph }
+            let id = number(s.names[0])?
+            if id > std.u32.MAX.to_u64() { fail Error.BadGraph }
+            let params: Vec<u64> = []
+            for j in 1..s.names.len() { params.push(l.any(bytes, s.names[j])?) }
+            .Custom { id: id.to_u32(), params: move params }
+        }
+        _ => { fail Error.BadGraph }
+    }
+}
+
+pub fn Model.load(bytes: [u8]) -> Model needs { CustomBlock } fails { Error } {
     let st = vein.io.parse(bytes) catch { _ => fail Error.BadWeights }
     let .Some(input) = st.metadata("vein.input") else { fail Error.BadGraph }
     let .Some(graph) = st.metadata("vein.graph") else { fail Error.BadGraph }
     let dims = std.text.split_whitespace(input)
     if dims.len() != 3 { fail Error.BadGraph }
     let at = Shape { n: 1, h: number(dims[0])?, w: number(dims[1])?, c: number(dims[2])? }
-    for d in [at.h, at.w, at.c] { if d == 0 || d > MAX_DIM { fail Error.BadShape } }
-    let net = Sequential { input: at, output: at, layers: [], shapes: [], params: [] }
-    for step in std.text.split(graph, ";") {
-        let part = std.text.split_whitespace(step)
-        if part.len() == 0 { fail Error.BadGraph }
-        let op = part[0].clone()
-        if op == "conv2d" && part.len() == 3 {
-            let (shape, data) = tensor(st, bytes, part[1], 4)?
-            let k = shape[2]
-            if shape[1] != at.c || shape[3] != k || k % 2 == 0 { fail Error.BadShape }
-            let w = net.add(k * k * at.c, shape[0], conv_weight(data, shape[0], at.c, k))
-            let b = net.add_bias(st, bytes, part[2], shape[0])?
-            net.layers.push(.Conv2d { k, w, b })
-            at = Shape { c: shape[0], ..at }
-        } else if op == "relu" && part.len() == 1 {
-            net.layers.push(.Relu)
-        } else if op == "maxpool2" && part.len() == 1 {
-            if at.h < 2 || at.w < 2 { fail Error.BadShape }
-            net.layers.push(.MaxPool2)
-            at = Shape { h: at.h / 2, w: at.w / 2, ..at }
-        } else if op == "linear" && part.len() == 3 {
-            let (shape, data) = tensor(st, bytes, part[1], 2)?
-            if shape[1] != at.h * at.w * at.c { fail Error.BadShape }
-            let w = net.add(shape[1], shape[0], linear_weight(data, shape[0], at))
-            let b = net.add_bias(st, bytes, part[2], shape[0])?
-            net.layers.push(.Linear { w, b })
-            at = Shape { n: 1, h: 1, w: 1, c: shape[0] }
-        } else if op == "custom" && part.len() >= 2 {
-            let id = number(part[1])?
-            if id > std.u32.MAX.to_u64() { fail Error.BadGraph }
-            let params: Vec<u64> = []
-            let shapes: Vec<Shape> = []
-            for j in 2..part.len() {
-                let .Some(i) = st.find(part[j]) else { fail Error.MissingTensor }
-                let data = st.to_f32(bytes, i) catch { _ => fail Error.BadWeights }
-                // Passed in file order: the last dimension is `c`, everything before it is `w`.
-                let dims2 = st.entries[i].shape.clone()
-                let c = if dims2.len() == 0 { 1 } else { dims2[dims2.len() - 1] }
-                if c == 0 || data.len() == 0 { fail Error.BadShape }
-                params.push(net.add(data.len() / c, c, move data))
-                shapes.push(net.shapes[net.shapes.len() - 1])
-            }
-            let .Some(next) = CustomBlock.shape(id.to_u32(), at, shapes) else { fail Error.BadGraph }
-            net.layers.push(.Custom { id: id.to_u32(), params: move params })
-            at = next
-        } else {
-            fail Error.BadGraph
-        }
+    if !at.sane() { fail Error.BadShape }
+    let l = Loader { m: Model.new(at), st: move st }
+    let steps = std.text.split(graph, ";")
+    if steps.len() > MAX_STEPS { fail Error.BadGraph }
+    for i in 0..steps.len() {
+        let s = split_phrase(steps[i], i)?
+        let layer = l.layer(bytes, s)?
+        l.m.push(move layer, s.reads)?
     }
-    net.output = at
-    net
-}
-
-/// Runs `n` images (`f32`, NHWC) and returns `n` flattened outputs.
-pub fn Sequential.predict(net: Sequential, n: u64, move x: Vec<f32>) -> Vec<f32> needs { std.tasks.Tasks, CustomBlock } {
-    let t = Tape.new()
-    let input = t.leaf(Shape { n, ..net.input }, move x)
-    let (out, _) = net.forward(mut t, input)
-    t.value(out).to_vec()
+    let Loader { m, .. } = move l
+    m.fold()
+    m
 }

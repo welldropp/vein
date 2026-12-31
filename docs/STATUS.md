@@ -27,4 +27,4 @@ Checked on 31 December 2026: Linux x86-64, 2 cores of an Intel Xeon at 2.1 GHz, 
 - `libvein` doesn't use the Heme engine yet, and `vein.cv` isn't in the C interface yet.
 - `Sequential.predict` runs on the full training tape and copies all weights on every call. M1 fixes both.
 - `VEIN_E_HANDLE` doesn't distinguish a freed model from a busy one.
-- `export_sequential` handles plain `nn.Sequential` models with Conv2d, ReLU, MaxPool2d, Flatten, Linear and Dropout.
+- `export_model` handles plain `nn.Sequential` models with Conv2d, ReLU, MaxPool2d, Flatten, Linear and Dropout.

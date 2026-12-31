@@ -1,0 +1,284 @@
+/// A network as a list of layers, each naming the values it reads. Values are numbered: 0 is the
+/// input image and `i + 1` is the output of layer `i`, so branches need no extra structure.
+///
+/// Blood has no trait objects, so `Layer` is a closed enum. Your own architecture plugs in through
+/// the `CustomBlock` service.
+namespace vein
+
+@derive(Copy, Eq, Show)
+pub enum Error { BadGraph, BadShape, MissingTensor, BadWeights, Unsupported }
+
+/// A sliding window: kernel, stride, padding and dilation, each as height then width.
+@derive(Copy, Eq, Show)
+pub struct Window {
+    pub kh: u64, pub kw: u64
+    pub sh: u64 = 1, pub sw: u64 = 1
+    pub ph: u64 = 0, pub pw: u64 = 0
+    pub dh: u64 = 1, pub dw: u64 = 1
+}
+
+@derive(Copy, Eq, Show)
+pub enum Act { Relu, Relu6, Silu, Gelu, GeluTanh, Sigmoid, Tanh, Hardswish, Hardsigmoid }
+
+/// Numbers named `w`, `b`, `p` and so on are indexes into `Model.params`.
+pub enum Layer {
+    /// `w` is `[kh*kw*in/groups, out]`.
+    Conv2d { win: Window, groups: u64, w: u64, b: u64 },
+    Act { f: Act },
+    MaxPool { win: Window },
+    /// `count_pad`: padded zeros count towards the divisor, PyTorch's default.
+    AvgPool { win: Window, count_pad: bool },
+    AdaptiveAvg { h: u64, w: u64 },
+    /// `x * w + b` for each channel. Batch normalisation at inference time.
+    Affine { w: u64, b: u64 },
+    LayerNorm { w: u64, b: u64, eps: f32 },
+    RmsNorm { w: u64, eps: f32 },
+    /// Flattens each image first. `w` is `[in, out]`.
+    Linear { w: u64, b: u64 },
+    /// Applied at every position, over channels only.
+    Dense { w: u64, b: u64 },
+    /// These read two or more values.
+    Add,
+    Mul,
+    Concat,
+    /// Adds a stored image-shaped tensor, such as a position embedding.
+    AddParam { p: u64 },
+    /// `h x w` pixels become a row of `h * w` tokens.
+    Tokens,
+    /// Puts stored tokens, such as a class token, in front.
+    Prepend { p: u64 },
+    /// Keeps one token.
+    Take { at: u64 },
+    Upsample { by: u64, smooth: bool },
+    /// Multi-head self-attention over tokens. `qkv` is `[c, 3c]`, `out` is `[c, c]`.
+    Attention { heads: u64, qkv: u64, qkv_b: u64, out: u64, out_b: u64 },
+    Softmax,
+    /// Handled by the `CustomBlock` layer in scope.
+    Custom { id: u32, params: Vec<u64> },
+}
+
+/// The hook for your own blocks. Write a `layer` for it and `provide` that layer at the root. A
+/// block builds its output from tape operations, so its gradients come from the tape and need no
+/// hand-written backward pass.
+pub service CustomBlock {
+    /// The output shape for one input shape, or `None` if this block refuses it.
+    fn shape(id: u32, input: Shape, params: [Shape]) -> Option<Shape>
+    /// Records the block on `t`.
+    fn forward(id: u32, mut t: Tape, x: Var, params: [Var]) -> Var
+}
+
+/// The default: refuses every custom block, so `Model.load` fails cleanly.
+pub layer NoCustom: CustomBlock {
+    fn shape(_id: u32, _input: Shape, _params: [Shape]) -> Option<Shape> { .None }
+    fn forward(_id: u32, mut _t: Tape, x: Var, _params: [Var]) -> Var { x }
+}
+
+pub struct Model {
+    /// `sizes[0]` is the input and `sizes[i + 1]` the output of layer `i`, for one image.
+    pub sizes: Vec<Shape>
+    pub layers: Vec<Layer>
+    /// The values each layer reads.
+    pub reads: Vec<Vec<u64>>
+    pub shapes: Vec<Shape>
+    pub params: Vec<Vec<f32>>
+}
+
+pub fn Model.new(input: Shape) -> Model { Model { sizes: [input], layers: [], reads: [], shapes: [], params: [] } }
+
+pub fn Model.input(m: Model) -> Shape { m.sizes[0] }
+pub fn Model.output(m: Model) -> Shape { m.sizes[m.sizes.len() - 1] }
+
+/// Stores a parameter and returns its index.
+pub fn Model.param(mut m: Model, rows: u64, cols: u64, move data: Vec<f32>) -> u64 requires data.len() == rows * cols {
+    m.shapes.push(Shape { n: 1, h: 1, w: rows, c: cols })
+    m.params.push(move data)
+    m.params.len() - 1
+}
+
+/// Largest side or channel count, and most values one image may hold at any layer.
+priv const MAX_DIM: u64 = 1 << 16
+priv const MAX_VALUES: u64 = 1 << 28
+
+pub fn Shape.sane(s: Shape) -> bool {
+    s.h > 0 && s.w > 0 && s.c > 0 && s.h <= MAX_DIM && s.w <= MAX_DIM && s.c <= MAX_DIM && s.h * s.w * s.c <= MAX_VALUES
+}
+
+/// Output length of one window axis, or 0 if the window doesn't fit.
+priv fn slide(n: u64, k: u64, stride: u64, pad: u64, dilation: u64) -> u64 {
+    if k == 0 || stride == 0 || dilation == 0 || k > MAX_DIM || pad > MAX_DIM || dilation > MAX_DIM { return 0 }
+    let reach = dilation * (k - 1) + 1
+    if n + 2 * pad < reach { 0 } else { (n + 2 * pad - reach) / stride + 1 }
+}
+
+pub fn Window.output(win: Window, s: Shape) -> Shape {
+    Shape { h: slide(s.h, win.kh, win.sh, win.ph, win.dh), w: slide(s.w, win.kw, win.sw, win.pw, win.dw), ..s }
+}
+
+/// Appends a layer after checking every shape it depends on. Once a model is built, running it
+/// cannot go out of bounds.
+pub fn Model.push(mut m: Model, move layer: Layer, reads: [u64]) needs { CustomBlock } fails { Error } {
+    let many = layer is .Add | .Mul | .Concat
+    if reads.len() == 0 || (reads.len() > 1) != many { fail Error.BadGraph }
+    for r in reads { if r >= m.sizes.len() { fail Error.BadGraph } }
+    let s = m.sizes[reads[0]]
+    let next = match layer {
+        .Conv2d { win, groups, w, b } => {
+            let out = m.shapes[w].c
+            if groups == 0 || s.c % groups != 0 || out % groups != 0 { fail Error.BadShape }
+            if m.shapes[w].w != win.kh * win.kw * (s.c / groups) || m.params[b].len() != out { fail Error.BadShape }
+            Shape { c: out, ..win.output(s) }
+        }
+        .Act { .. } | .Softmax => s,
+        .MaxPool { win } => {
+            if 2 * win.ph > win.kh || 2 * win.pw > win.kw { fail Error.BadShape }
+            win.output(s)
+        }
+        .AvgPool { win, .. } => {
+            if 2 * win.ph > win.kh || 2 * win.pw > win.kw || win.dh != 1 || win.dw != 1 { fail Error.BadShape }
+            win.output(s)
+        }
+        .AdaptiveAvg { h, w } => Shape { h, w, ..s },
+        .Affine { w, b } | .LayerNorm { w, b, .. } => {
+            if m.params[w].len() != s.c || m.params[b].len() != s.c { fail Error.BadShape }
+            s
+        }
+        .RmsNorm { w, .. } => {
+            if m.params[w].len() != s.c { fail Error.BadShape }
+            s
+        }
+        .Linear { w, b } => {
+            if m.shapes[w].w != s.h * s.w * s.c || m.params[b].len() != m.shapes[w].c { fail Error.BadShape }
+            Shape { n: 1, h: 1, w: 1, c: m.shapes[w].c }
+        }
+        .Dense { w, b } => {
+            if m.shapes[w].w != s.c || m.params[b].len() != m.shapes[w].c { fail Error.BadShape }
+            Shape { c: m.shapes[w].c, ..s }
+        }
+        .Add => {
+            for r in reads { if m.sizes[r] != s { fail Error.BadShape } }
+            s
+        }
+        .Mul => {
+            // Each later value may be one value per channel, as in squeeze-and-excitation.
+            for r in reads[1..] {
+                let o = m.sizes[r]
+                if o != s && !(o.h == 1 && o.w == 1 && o.c == s.c) { fail Error.BadShape }
+            }
+            s
+        }
+        .Concat => {
+            let c: u64 = 0
+            for r in reads {
+                let o = m.sizes[r]
+                if o.h != s.h || o.w != s.w { fail Error.BadShape }
+                c += o.c
+            }
+            Shape { c, ..s }
+        }
+        .AddParam { p } => {
+            if m.params[p].len() != s.h * s.w * s.c { fail Error.BadShape }
+            s
+        }
+        .Tokens => Shape { h: 1, w: s.h * s.w, ..s },
+        .Prepend { p } => {
+            if s.h != 1 || m.params[p].len() % s.c != 0 { fail Error.BadShape }
+            Shape { w: s.w + m.params[p].len() / s.c, ..s }
+        }
+        .Take { at } => {
+            if s.h != 1 || at >= s.w { fail Error.BadShape }
+            Shape { w: 1, ..s }
+        }
+        .Upsample { by, .. } => {
+            if by == 0 || by > 64 { fail Error.BadShape }
+            Shape { h: s.h * by, w: s.w * by, ..s }
+        }
+        .Attention { heads, qkv, qkv_b, out, out_b } => {
+            if s.h != 1 || heads == 0 || s.c % heads != 0 || s.w * s.w > MAX_VALUES { fail Error.BadShape }
+            if m.shapes[qkv].w != s.c || m.shapes[qkv].c != 3 * s.c || m.params[qkv_b].len() != 3 * s.c { fail Error.BadShape }
+            if m.shapes[out].w != s.c || m.shapes[out].c != s.c || m.params[out_b].len() != s.c { fail Error.BadShape }
+            s
+        }
+        .Custom { id, params } => {
+            let shapes: Vec<Shape> = []
+            for p in params { shapes.push(m.shapes[p]) }
+            let .Some(o) = CustomBlock.shape(id, s, shapes) else { fail Error.BadGraph }
+            o
+        }
+    }
+    if !next.sane() { fail Error.BadShape }
+    m.sizes.push(Shape { n: 1, ..next })
+    m.reads.push(reads.to_vec())
+    m.layers.push(move layer)
+}
+
+/// Merges each `Affine` layer (batch normalisation) into the convolution before it when nothing
+/// else reads that convolution. The results are the same up to rounding.
+pub fn Model.fold(mut m: Model) {
+    let readers = Vec.filled<u64>(m.sizes.len(), 0)
+    for rs in m.reads { for r in rs { readers[r] += 1 } }
+    // Where each old value lives after the merge.
+    let moved: Vec<u64> = [0]
+    let old = std.mem.replace(mut m.layers, [])
+    let reads = std.mem.replace(mut m.reads, [])
+    let sizes = std.mem.replace(mut m.sizes, [m.sizes[0]])
+    let i: u64 = 0
+    for layer in move old {
+        let me = i
+        i += 1
+        let from = reads[me][0]
+        let target: Option<(u64, u64)> = if layer is .Affine { .. } && from > 0 && from == me && readers[from] == 1 {
+            if m.layers[m.layers.len() - 1] is .Conv2d { w, b, .. } { .Some((w, b)) } else { .None }
+        } else { .None }
+        if target is .Some(conv) {
+            if layer is .Affine { w, b } {
+                let (cw, cb) = conv
+                let c = m.params[w].len()
+                for k in 0..m.params[cw].len() { m.params[cw][k] = m.params[cw][k] * m.params[w][k % c] }
+                for k in 0..c { m.params[cb][k] = m.params[cb][k] * m.params[w][k] + m.params[b][k] }
+            }
+            moved.push(moved[from])
+            continue
+        }
+        let now: Vec<u64> = []
+        for r in reads[me] { now.push(moved[r]) }
+        m.reads.push(move now)
+        m.sizes.push(sizes[me + 1])
+        m.layers.push(move layer)
+        moved.push(m.layers.len())
+    }
+}
+
+/// Records the network on a tape for training; returns the output and one variable per parameter.
+/// The tape supports a chain of same-size convolutions, ReLU, 2x2 max pooling, `Linear` and custom
+/// blocks. Anything else fails with `Unsupported`; run it with `Infer`.
+pub fn Model.forward(m: Model, mut t: Tape, x: Var) -> (Var, Vec<Var>) needs { std.tasks.Tasks, CustomBlock } fails { Error } {
+    let p: Vec<Var> = []
+    for i in 0..m.params.len() { p.push(t.leaf(m.shapes[i], m.params[i].clone())) }
+    let at = x
+    for i in 0..m.layers.len() {
+        if m.reads[i][0] != i { fail Error.Unsupported }
+        at = match m.layers[i] {
+            .Conv2d { win, groups, w, b } => {
+                let same = Window { kh: win.kh, kw: win.kh, ph: win.kh / 2, pw: win.kh / 2 }
+                if groups != 1 || win != same || win.kh % 2 == 0 { fail Error.Unsupported }
+                t.conv(at, p[w], p[b], win.kh)
+            }
+            .Act { f } => {
+                if f != .Relu { fail Error.Unsupported }
+                t.relu(at)
+            }
+            .MaxPool { win } => {
+                if win != (Window { kh: 2, kw: 2, sh: 2, sw: 2 }) { fail Error.Unsupported }
+                t.pool(at)
+            }
+            .Linear { w, b } => t.dense(at, p[w], p[b]),
+            .Custom { id, params } => {
+                let mine: Vec<Var> = []
+                for j in params { mine.push(p[j]) }
+                CustomBlock.forward(id, mut t, at, mine)
+            }
+            _ => { fail Error.Unsupported }
+        }
+    }
+    (at, move p)
+}

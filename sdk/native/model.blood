@@ -1,8 +1,12 @@
-/// Model exports of `libvein`. Keep this list equal to `sdk/wasm/exports.blood`.
+/// Model exports of `libvein`. `sdk/wasm/exports.blood` has the same functions with the core
+/// engine alone.
 ///
-/// To ship your own architecture, replace both uses of `vein.NoCustom` with the `CustomBlock`
-/// layer you wrote.
+/// To ship your own architecture, replace each `vein.NoCustom` with the `CustomBlock` layer you
+/// wrote.
 namespace vein.native
+
+/// A model for the Heme engine. Heme fixes the batch size, so the graph is rebuilt when it changes.
+priv struct HemeModel { net: vein.Model, engine: Option<vein.heme.Engine>, batch: u64 }
 
 @export("vein_abi_version")
 pub fn c_abi_version() -> u32 { vein.cabi.ABI_VERSION }
@@ -12,14 +16,78 @@ pub fn c_model_load(file: [u8], mut model: u64) -> i32 {
     provide { vein.NoCustom } { vein.cabi.model_load(file, mut model) }
 }
 
+/// Networks Heme cannot run, such as those with custom blocks, load on the core engine instead.
+@export("vein_model_load_engine")
+pub fn c_model_load_engine(file: [u8], engine: u32, mut model: u64) -> i32 {
+    model = 0
+    if engine > 2 { return vein.cabi.E_ARGUMENT }
+    provide { vein.NoCustom } {
+        if engine != 2 { return vein.cabi.model_load(file, mut model) }
+        let loaded: Result<vein.Model, vein.Error> = try { vein.Model.load(file)? }
+        let net = match move loaded { .Ok(m) => move m, .Err(e) => { return vein.cabi.status(e) } }
+        let made: Result<Option<vein.heme.Engine>, heme.Error> = try { vein.heme.Engine.new(net, 1)? }
+        let maybe: Option<vein.heme.Engine> = match move made { .Ok(e) => move e, .Err(_) => .None }
+        if maybe is .None { return vein.cabi.keep(vein.Infer.new(move net), mut model) }
+        match std.hot.try_box_new_shared<HemeModel>(HemeModel { net: move net, engine: move maybe, batch: 1 }) {
+            .Ok(h) => { model = h; vein.cabi.OK }
+            .Err(_) => vein.cabi.E_LIMIT,
+        }
+    }
+}
+
+/// Which engine a model runs on: 1 for core, 2 for Heme, or an error.
+@export("vein_model_engine")
+pub fn c_model_engine(model: u64) -> i32 {
+    if std.hot.try_with_box<HemeModel, u64>(model, |m: HemeModel| -> u64 { m.batch }) is .Some(_) { return 2 }
+    let dims: [u32; 6] = [0; 6]
+    let status = vein.cabi.model_shape(model, mut dims)
+    if status == vein.cabi.OK { 1 } else { status }
+}
+
 /// Writes input height, width, channels, then output height, width, channels.
 @export("vein_model_shape")
-pub fn c_model_shape(model: u64, mut dims: [u32]) -> i32 { vein.cabi.model_shape(model, mut dims) }
+pub fn c_model_shape(model: u64, mut dims: [u32]) -> i32 {
+    let got = std.hot.try_with_box<HemeModel, [u64; 6]>(model, |m: HemeModel| -> [u64; 6] {
+        vein.cabi.shape6(m.net.input(), m.net.output())
+    })
+    let .Some(d) = got else { return vein.cabi.model_shape(model, mut dims) }
+    vein.cabi.write_shape(d, mut dims)
+}
+
+priv fn run(mut m: HemeModel, input: [f32], n: u64, room: u64) -> Result<Vec<f32>, i32> needs { std.tasks.Tasks } {
+    let bad = vein.cabi.check(m.net.input(), m.net.output(), input.len(), n, room)
+    if bad != vein.cabi.OK { return .Err(bad) }
+    if m.batch != n || m.engine is .None {
+        let made: Result<Option<vein.heme.Engine>, heme.Error> = try { vein.heme.Engine.new(m.net, n)? }
+        m.engine = match move made { .Ok(e) => move e, .Err(_) => .None }
+        m.batch = n
+    }
+    let taken = std.mem.replace(mut m.engine, .None)
+    let .Some(e) = move taken else { return .Err(vein.cabi.E_LIMIT) }
+    let out: Result<Vec<f32>, heme.Error> = try { e.run(input)?.to_vec() }
+    m.engine = .Some(move e)
+    match move out { .Ok(v) => .Ok(move v), .Err(_) => .Err(vein.cabi.E_LIMIT) }
+}
 
 @export("vein_model_run")
 pub fn c_model_run(model: u64, input: [f32], batch: u32, mut output: [f32]) -> i32 {
-    provide { std.tasks.PoolTasks, vein.NoCustom } { vein.cabi.model_run(model, input, batch, mut output) }
+    provide { std.tasks.PoolTasks, vein.NoCustom } {
+        let room = output.len()
+        let got = std.hot.try_with_box_mut<HemeModel, Result<Vec<f32>, i32>>(model, |mut m: HemeModel| -> Result<Vec<f32>, i32> {
+            run(mut m, input, batch.to_u64(), room)
+        })
+        let .Some(result) = move got else { return vein.cabi.model_run(model, input, batch, mut output) }
+        match result {
+            .Ok(values) => {
+                for i in 0..values.len() { output[i] = values[i] }
+                vein.cabi.OK
+            }
+            .Err(status) => status,
+        }
+    }
 }
 
 @export("vein_model_free")
-pub fn c_model_free(model: u64) -> i32 { vein.cabi.model_free(model) }
+pub fn c_model_free(model: u64) -> i32 {
+    if std.hot.try_box_drop<HemeModel>(model) { vein.cabi.OK } else { vein.cabi.model_free(model) }
+}

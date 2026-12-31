@@ -1,0 +1,145 @@
+/// Eight-lane versions of the functions activations need. Absolute error is below 3e-7 where the
+/// result is at most 1, which `vmath_tests.blood` checks against `std.f32`.
+namespace vein
+
+@inline(always)
+priv fn wide(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+
+/// `e^x`, with `x` clamped to the range whose result is an ordinary number.
+@inline(always)
+@overflow(wrap)
+priv fn exp8(v: simd<f32, 8>) -> simd<f32, 8> {
+    let x = std.simd.f32x8.clamp(v, -87.3, 88.0)
+    // Adding and removing 1.5 * 2^23 rounds to the nearest integer.
+    let n = x * wide(1.4426950) + wide(12582912.0) - wide(12582912.0)
+    let r = std.simd.f32x8.fma(n, wide(2.1219444e-4), std.simd.f32x8.fma(n, wide(-0.693359375), x))
+    let p = wide(1.9875691e-4)
+    p = std.simd.f32x8.fma(p, r, wide(1.3981999e-3))
+    p = std.simd.f32x8.fma(p, r, wide(8.3334519e-3))
+    p = std.simd.f32x8.fma(p, r, wide(4.1665796e-2))
+    p = std.simd.f32x8.fma(p, r, wide(0.16666665))
+    p = std.simd.f32x8.fma(p, r, wide(0.5))
+    let y = std.simd.f32x8.fma(p, r * r, r) + wide(1.0)
+    // 2^n, built from its exponent bits.
+    let bits = (std.simd.f32x8.to_i32(n) + std.simd.i32x8.splat(127)) << std.simd.i32x8.splat(23)
+    let raw = [0u8; 32]
+    std.simd.i32x8.store(bits, mut raw, 0)
+    y * std.simd.f32x8.load(raw, 0)
+}
+
+/// `0.5 * (1 + erf(x / sqrt(2)))`: Abramowitz and Stegun, formula 7.1.26.
+@inline(always)
+priv fn normal8(x: simd<f32, 8>) -> simd<f32, 8> {
+    let a = std.simd.f32x8.abs(x) * wide(0.70710678)
+    let t = wide(1.0) / (wide(1.0) + a * wide(0.3275911))
+    let p = wide(1.061405429)
+    p = std.simd.f32x8.fma(p, t, wide(-1.453152027))
+    p = std.simd.f32x8.fma(p, t, wide(1.421413741))
+    p = std.simd.f32x8.fma(p, t, wide(-0.284496736))
+    p = std.simd.f32x8.fma(p, t, wide(0.254829592))
+    let tail = wide(0.5) * p * t * exp8(std.simd.f32x8.neg(a * a))
+    std.simd.f32x8.select(x < wide(0.0), tail, wide(1.0) - tail)
+}
+
+@inline(always)
+priv fn sigmoid8(x: simd<f32, 8>) -> simd<f32, 8> { wide(1.0) / (wide(1.0) + exp8(std.simd.f32x8.neg(x))) }
+
+@inline(always)
+priv fn tanh8(x: simd<f32, 8>) -> simd<f32, 8> { wide(2.0) * sigmoid8(x + x) - wide(1.0) }
+
+@inline(always)
+priv fn act8(f: Act, x: simd<f32, 8>) -> simd<f32, 8> {
+    match f {
+        .Relu => std.simd.f32x8.max(x, wide(0.0)),
+        .Relu6 => std.simd.f32x8.clamp(x, 0.0, 6.0),
+        .Silu => x * sigmoid8(x),
+        .Gelu => x * normal8(x),
+        .GeluTanh => {
+            let cube = x * x * x
+            wide(0.5) * x * (wide(1.0) + tanh8(wide(0.7978846) * std.simd.f32x8.fma(cube, wide(0.044715), x)))
+        }
+        .Sigmoid => sigmoid8(x),
+        .Tanh => tanh8(x),
+        .Hardswish => x * std.simd.f32x8.clamp(x + wide(3.0), 0.0, 6.0) * wide(0.16666667),
+        .Hardsigmoid => std.simd.f32x8.clamp(x + wide(3.0), 0.0, 6.0) * wide(0.16666667),
+    }
+}
+
+/// The last few values, padded with zeros to a full vector.
+priv fn tail8(x: [f32], from: u64) -> simd<f32, 8> {
+    let t: [f32; 8] = [0.0; 8]
+    for k in from..x.len() { t[k - from] = x[k] }
+    std.simd.f32x8.from_array(t)
+}
+
+priv fn activate(f: Act, mut x: [f32]) {
+    let i: u64 = 0
+    while i + 8 <= x.len() {
+        std.simd.f32x8.store_slice(act8(f, load(x, i)), mut x, i)
+        i += 8
+    }
+    if i < x.len() {
+        let y = act8(f, tail8(x, i)).to_array()
+        for k in i..x.len() { x[k] = y[k - i] }
+    }
+}
+
+priv fn softmax(mut x: [f32]) {
+    let top = std.f32.NEG_INFINITY
+    for v in x { top = std.f32.max(top, v) }
+    let sums = wide(0.0)
+    let i: u64 = 0
+    while i + 8 <= x.len() {
+        let e = exp8(load(x, i) - wide(top))
+        std.simd.f32x8.store_slice(e, mut x, i)
+        sums = sums + e
+        i += 8
+    }
+    let total = std.simd.f32x8.reduce_add(sums)
+    while i < x.len() {
+        x[i] = std.f32.exp(x[i] - top)
+        total += x[i]
+        i += 1
+    }
+    times(1.0 / total, mut x)
+}
+
+priv fn times(by: f32, mut row: [f32]) { for v in mut row { v = v * by } }
+
+/// `(sum of x, sum of (x - at)^2)`.
+priv fn moments(x: [f32], at: f32) -> (f32, f32) {
+    let s = wide(0.0)
+    let q = wide(0.0)
+    let i: u64 = 0
+    while i + 8 <= x.len() {
+        let v = load(x, i)
+        let d = v - wide(at)
+        s = s + v
+        q = std.simd.f32x8.fma(d, d, q)
+        i += 8
+    }
+    let (a, b) = (std.simd.f32x8.reduce_add(s), std.simd.f32x8.reduce_add(q))
+    while i < x.len() {
+        a += x[i]
+        b += (x[i] - at) * (x[i] - at)
+        i += 1
+    }
+    (a, b)
+}
+
+priv fn layer_norm(w: [f32], b: [f32], eps: f32, mut x: [f32]) {
+    let c = w.len()
+    for r in 0..x.len() / c {
+        let mean = moments(x[r * c..(r + 1) * c], 0.0).0 / c.to_f32()
+        let by = 1.0 / (moments(x[r * c..(r + 1) * c], mean).1 / c.to_f32() + eps).sqrt()
+        for k in 0..c { x[r * c + k] = (x[r * c + k] - mean) * by * w[k] + b[k] }
+    }
+}
+
+priv fn rms_norm(w: [f32], eps: f32, mut x: [f32]) {
+    let c = w.len()
+    for r in 0..x.len() / c {
+        let by = 1.0 / (moments(x[r * c..(r + 1) * c], 0.0).1 / c.to_f32() + eps).sqrt()
+        for k in 0..c { x[r * c + k] = x[r * c + k] * by * w[k] }
+    }
+}

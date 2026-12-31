@@ -1,5 +1,6 @@
 import ctypes as ct
 import io
+import re
 import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
@@ -8,7 +9,7 @@ import numpy as np
 import pytest
 import torch
 from conftest import ROOT
-from vein import ExportError, VeinError, export_sequential
+from vein import VeinError, export_model
 from PIL import Image
 from safetensors.torch import load_file
 from torch import nn
@@ -24,7 +25,7 @@ def cnn(c=1, side=28, bias=True, k=3):
 
 
 def compare(lib, model, shape, path, n=9, **kw):
-    export_sequential(model, shape, path, **kw)
+    export_model(model, shape, path, **kw)
     x = torch.randn(n, *shape)
     with lib.load(path) as net, torch.no_grad():
         return np.abs(net.run(x.permute(0, 2, 3, 1).numpy()) - model(x).numpy()).max()
@@ -50,35 +51,13 @@ def test_non_square_input(lib, tmp_path):
 
 def test_file_still_loads_in_pytorch(tmp_path):
     a, b = cnn(), cnn()
-    export_sequential(a, (1, 28, 28), tmp_path / "m")
+    export_model(a, (1, 28, 28), tmp_path / "m")
     b.load_state_dict(load_file(tmp_path / "m"))
     assert all(torch.equal(x, y) for x, y in zip(a.state_dict().values(), b.state_dict().values()))
 
 
-class Doubled(nn.ReLU):
-    def forward(self, x):
-        return super().forward(x) * 2
-
-
-@pytest.mark.parametrize("layers", [
-    [nn.Conv2d(1, 1, 3), nn.Flatten(), nn.Linear(1, 1)],
-    [nn.Conv2d(1, 1, 3, padding=1, stride=2), nn.Flatten(), nn.Linear(1, 1)],
-    [nn.Conv2d(2, 2, 3, padding=1, groups=2), nn.Flatten(), nn.Linear(1, 1)],
-    [nn.MaxPool2d(3), nn.Flatten(), nn.Linear(1, 1)],
-    [nn.MaxPool2d(2, ceil_mode=True), nn.Flatten(), nn.Linear(1, 1)],
-    [nn.Linear(4, 4)],
-    [nn.BatchNorm2d(1), nn.Flatten(), nn.Linear(1, 1)],
-    [Doubled(), nn.Flatten(), nn.Linear(1, 1)],
-    [],
-])
-def test_export_refuses_what_vein_cannot_run(tmp_path, layers):
-    with pytest.raises(ExportError):
-        export_sequential(nn.Sequential(*layers), (1, 8, 8), tmp_path / "m")
-    assert not (tmp_path / "m").exists()
-
-
 def test_damaged_files_fail_cleanly(lib, tmp_path):
-    export_sequential(cnn(), (1, 28, 28), tmp_path / "m")
+    export_model(cnn(), (1, 28, 28), tmp_path / "m")
     good = (tmp_path / "m").read_bytes()
     for cut in [0, 7, 8, 100, len(good) // 2, len(good) - 1]:
         with pytest.raises(VeinError) as e:
@@ -96,11 +75,11 @@ def test_damaged_files_fail_cleanly(lib, tmp_path):
 
 
 @pytest.mark.parametrize("old,new,status", [
-    (b"conv2d 0.weight", b"conv2d 1.weight", -6), (b"relu;maxpool2", b"relu;maxpool9", -4),
+    (b"conv2d 0.weight", b"conv2d 1.weight", -6), (b"relu;maxpool k=2", b"relu;maxpool k=x", -4),
     (b'"28 28 1"', b'"28 27 1"', -5), (b'"28 28 1"', b'"28 28 0"', -5), (b'"28 28 1"', b'"28 28 x"', -4),
 ])
 def test_wrong_graphs(lib, tmp_path, old, new, status):
-    export_sequential(cnn(), (1, 28, 28), tmp_path / "m")
+    export_model(cnn(), (1, 28, 28), tmp_path / "m")
     data = (tmp_path / "m").read_bytes()
     assert old in data
     with pytest.raises(VeinError) as e:
@@ -108,9 +87,10 @@ def test_wrong_graphs(lib, tmp_path, old, new, status):
     assert e.value.status == status
 
 
-def test_handles_and_buffers(lib, tmp_path):
-    export_sequential(cnn(), (1, 28, 28), tmp_path / "m")
-    net = lib.load(tmp_path / "m")
+@pytest.mark.parametrize("engine", ["core", "heme"])
+def test_handles_and_buffers(lib, tmp_path, engine):
+    export_model(cnn(), (1, 28, 28), tmp_path / "m")
+    net = lib.load(tmp_path / "m", engine)
     f32p = ct.POINTER(ct.c_float)
     x, out = np.zeros(784, np.float32), np.zeros(10, np.float32)
     run = lambda h, n_in, batch, n_out: lib._c.vein_model_run(  # noqa: E731
@@ -138,7 +118,7 @@ def test_a_trap_is_never_reported_as_success(lib):
 
 def test_threads_share_one_model(lib, tmp_path):
     model = cnn()
-    export_sequential(model, (1, 28, 28), tmp_path / "m")
+    export_model(model, (1, 28, 28), tmp_path / "m")
     x = np.random.default_rng(0).normal(size=(40, 4, 28, 28, 1)).astype(np.float32)
     with lib.load(tmp_path / "m") as net:
         want = [net.run(b) for b in x]
@@ -171,7 +151,7 @@ def test_header_matches_the_library(built, tmp_path):
     names = [l.split("(")[0].split()[-1] for l in (out / "generated.h").read_text().splitlines()
              if l.startswith("extern") and " vein_" in l]
     ours = (ROOT / "sdk/include/vein.h").read_text()
-    assert len(names) == 7 and all(f" {n}(" in ours for n in names)
+    assert len(names) == 9 and all(f" {n}(" in ours for n in names)
     (tmp_path / "t.c").write_text(
         f'#include "{ROOT}/sdk/include/vein.h"\n#include "{out}/generated.h"\n'
         "int main(void) { vein_model m = 9; uint32_t d[6];\n"
@@ -182,7 +162,21 @@ def test_header_matches_the_library(built, tmp_path):
     subprocess.run([tmp_path / "t"], check=True)
 
 
-def test_export_lists_are_equal():
-    """sdk/native and sdk/wasm must export the same model functions, with the same bodies."""
-    body = lambda p: p.read_text().split("\n\n", 1)[1]  # noqa: E731
-    assert body(ROOT / "sdk/native/model.blood") == body(ROOT / "sdk/wasm/exports.blood")
+def test_wasm_exports_are_a_subset():
+    """Every function of the WebAssembly module exists in libvein too."""
+    names = lambda p: set(re.findall(r'@export\("(\w+)"\)', p.read_text()))  # noqa: E731
+    wasm, native = names(ROOT / "sdk/wasm/exports.blood"), names(ROOT / "sdk/native/model.blood")
+    assert wasm < native and native - wasm == {"vein_model_load_engine", "vein_model_engine"}
+
+
+def test_engines_agree(lib, tmp_path):
+    export_model(cnn(), (1, 28, 28), tmp_path / "m")
+    x = np.random.default_rng(1).normal(size=(5, 28, 28, 1)).astype(np.float32)
+    with lib.load(tmp_path / "m") as a, lib.load(tmp_path / "m", engine="heme") as b:
+        assert (a.engine, b.engine) == ("core", "heme") and a.input_shape == b.input_shape
+        for n in (5, 1, 5):  # Heme rebuilds its graph when the batch changes
+            assert np.abs(a.run(x[:n]) - b.run(x[:n])).max() < 1e-5
+    padded = nn.Sequential(nn.AvgPool2d(3, 1, 1), nn.Flatten(), nn.Linear(64, 2)).eval()
+    export_model(padded, (1, 8, 8), tmp_path / "p")
+    with lib.load(tmp_path / "p", engine="heme") as c:
+        assert c.engine == "core"  # left to the core engine

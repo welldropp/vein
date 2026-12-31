@@ -1,45 +1,174 @@
-/// The two libraries share a memory layout (NHWC images, `[k, k, in, out]` kernels), so weights
-/// loaded by `vein.Sequential.load` are used as they are.
+/// Runs a `vein.Model` as a Heme graph. The two libraries share a memory layout (NHWC images,
+/// `[kh, kw, in, out]` kernels), so weights loaded by `vein.Model.load` are used as they are.
 namespace vein.heme
 
 /// A network compiled for one batch size. Heme graphs have fixed shapes and reuse their buffers.
 pub struct Engine { priv g: heme.Graph, priv x: heme.Node, priv out: heme.Node, priv shape: [u64; 4] }
 
-/// Builds the graph. Returns `None` for a network with custom blocks: those record tape operations,
-/// so run them with `vein.Sequential.predict`.
-pub fn Engine.new(net: vein.Sequential, n: u64) -> Option<Engine> fails { heme.Error } {
-    let g = heme.Graph.new()
-    let shape: [u64; 4] = [n, net.input.h, net.input.w, net.input.c]
-    let x = g.data(heme.Tensor.zeros(shape)?)
-    let at = x
-    for layer in net.layers {
-        match layer {
-            .Conv2d { k, w, b } => {
-                let s = net.shapes[w]
-                let kernel = g.parameter(heme.Tensor.new([k, k, s.w / (k * k), s.c], net.params[w])?)
-                let bias = g.parameter(heme.Tensor.new([s.c], net.params[b])?)
-                let y = g.conv2d(at, kernel, 1, k / 2)?
-                at = g.add(y, bias)?
-            }
-            .Relu => { at = g.relu(at)? }
-            .MaxPool2 => { at = g.max_pool2d(at, heme.Window { height: 2, width: 2, stride: 2 })? }
-            .Linear { w, b } => {
-                let s = net.shapes[w]
-                let weight = g.parameter(heme.Tensor.new([s.w, s.c], net.params[w])?)
-                let bias = g.parameter(heme.Tensor.new([s.c], net.params[b])?)
-                let flat = g.reshape(at, [n, s.w])?
-                let y = g.matmul(flat, weight)?
-                at = g.add(y, bias)?
-            }
-            .Custom { .. } => { return .None }
-        }
+priv fn act(mut g: heme.Graph, f: vein.Act, x: heme.Node) -> heme.Node fails { heme.Error } {
+    match f {
+        .Relu => g.relu(x)?,
+        .Relu6 => g.relu6(x)?,
+        .Silu => g.silu(x)?,
+        .Gelu => g.gelu(x)?,
+        .GeluTanh => g.gelu_tanh(x)?,
+        .Sigmoid => g.sigmoid(x)?,
+        .Tanh => g.tanh(x)?,
+        .Hardswish => g.hardswish(x)?,
+        .Hardsigmoid => g.hardsigmoid(x)?,
     }
-    .Some(Engine { g: move g, x, out: at, shape })
 }
 
-/// Runs one batch of exactly the size given to `new`.
-pub fn Engine.run(mut e: Engine, move x: Vec<f32>) -> Vec<f32> needs { std.tasks.Tasks } fails { heme.Error } {
-    e.g.assign(e.x, heme.Tensor.from_vec(e.shape, move x)?)?
+priv fn window(w: vein.Window) -> heme.Window {
+    heme.Window {
+        height: w.kh, width: w.kw, stride: w.sh, padding: w.ph, stride_w: .Some(w.sw.to_u32()),
+        padding_w: .Some(w.pw.to_u32()), dilation_h: w.dh.to_u32(), dilation_w: w.dw.to_u32(),
+    }
+}
+
+/// Builds the graph, or returns `None` for a network this engine leaves to `vein.Infer`: one with
+/// custom blocks, which record tape operations, or with padded average pooling, where the two
+/// libraries count the border differently.
+pub fn Engine.new(net: vein.Model, n: u64) -> Option<Engine> fails { heme.Error } {
+    let g = heme.Graph.new()
+    let s0 = net.input()
+    let shape: [u64; 4] = [n, s0.h, s0.w, s0.c]
+    let x = g.data(heme.Tensor.zeros(shape)?)
+    let values: Vec<heme.Node> = [x]
+    for i in 0..net.layers.len() {
+        let reads: [u64] = net.reads[i]
+        let at = values[reads[0]]
+        let a = net.sizes[reads[0]]
+        let o = net.sizes[i + 1]
+        let y = match net.layers[i] {
+            .Conv2d { win, groups, w, b } => {
+                let s = net.shapes[w]
+                let kernel = g.constant(heme.Tensor.new([win.kh, win.kw, a.c / groups, s.c], net.params[w])?)
+                let bias = g.constant(heme.Tensor.new([s.c], net.params[b])?)
+                let z = g.conv2d_with(at, kernel, window(win), groups)?
+                g.add(z, bias)?
+            }
+            .Act { f } => act(mut g, f, at)?,
+            .MaxPool { win } => g.max_pool2d(at, window(win))?,
+            .AvgPool { win, .. } => {
+                if win.ph > 0 || win.pw > 0 { return .None }
+                g.avg_pool2d(at, window(win))?
+            }
+            .AdaptiveAvg { h, w } => g.adaptive_avg_pool2d(at, h, w)?,
+            .Affine { w, b } => {
+                let scale = g.constant(heme.Tensor.new([a.c], net.params[w])?)
+                let bias = g.constant(heme.Tensor.new([a.c], net.params[b])?)
+                let z = g.mul(at, scale)?
+                g.add(z, bias)?
+            }
+            .LayerNorm { w, b, eps } => {
+                let mean = g.mean_axis(at, 3)?
+                let mean4 = g.reshape(mean, [n, a.h, a.w, 1])?
+                let d = g.sub(at, mean4)?
+                let square = g.square(d)?
+                norm(mut g, net, d, square, n, a, w, .Some(b), eps)?
+            }
+            .RmsNorm { w, eps } => {
+                let square = g.square(at)?
+                norm(mut g, net, at, square, n, a, w, .None, eps)?
+            }
+            .Linear { w, b } => {
+                let flat = g.reshape(at, [n, a.h * a.w * a.c])?
+                let z = dense(mut g, net, flat, w, b)?
+                g.reshape(z, [n, 1, 1, o.c])?
+            }
+            .Dense { w, b } => {
+                let flat = g.reshape(at, [n * a.h * a.w, a.c])?
+                let z = dense(mut g, net, flat, w, b)?
+                g.reshape(z, [n, a.h, a.w, o.c])?
+            }
+            .Add => {
+                let z = at
+                for r in reads[1..] { z = g.add(z, values[r])? }
+                z
+            }
+            .Mul => {
+                let z = at
+                for r in reads[1..] { z = g.mul(z, values[r])? }
+                z
+            }
+            .Concat => {
+                let all: Vec<heme.Node> = []
+                for r in reads { all.push(values[r]) }
+                g.concat(all, 3)?
+            }
+            .AddParam { p } => {
+                let more = g.constant(heme.Tensor.new([1, a.h, a.w, a.c], net.params[p])?)
+                g.add(at, more)?
+            }
+            .Tokens => g.reshape(at, [n, 1, o.w, o.c])?,
+            .Prepend { p } => {
+                let one = g.constant(heme.Tensor.new([1, 1, o.w - a.w, a.c], net.params[p])?)
+                let each = g.broadcast_to(one, [n, 1, o.w - a.w, a.c])?
+                g.concat([each, at], 2)?
+            }
+            .Take { at: k } => g.narrow(at, 2, k, 1)?,
+            .Upsample { smooth, .. } => {
+                g.upsample2d(at, o.h, o.w, if smooth { heme.UpsampleMode.Bilinear } else { heme.UpsampleMode.Nearest })?
+            }
+            .Attention { heads, qkv, qkv_b, out, out_b } => {
+                let d = a.c / heads
+                let flat = g.reshape(at, [n * a.w, a.c])?
+                let all = dense(mut g, net, flat, qkv, qkv_b)?
+                let split = g.reshape(all, [n, a.w, 3, heads, d])?
+                let order = g.permute(split, [2, 0, 3, 1, 4])?
+                let parts: Vec<heme.Node> = []
+                for k in 0u64..3 {
+                    let one = g.narrow(order, 0, k, 1)?
+                    parts.push(g.reshape(one, [n * heads, a.w, d])?)
+                }
+                let kt = g.permute(parts[1], [0, 2, 1])?
+                let raw = g.matmul(parts[0], kt)?
+                let scaled = g.mul(raw, g.scalar(1.0 / d.to_f32().sqrt()))?
+                let weight = g.softmax(scaled, 2)?
+                let mixed = g.matmul(weight, parts[2])?
+                let back = g.reshape(mixed, [n, heads, a.w, d])?
+                let joined = g.permute(back, [0, 2, 1, 3])?
+                let rows = g.reshape(joined, [n * a.w, a.c])?
+                let z = dense(mut g, net, rows, out, out_b)?
+                g.reshape(z, [n, 1, a.w, a.c])?
+            }
+            .Softmax => g.softmax(at, 3)?,
+            .Custom { .. } => { return .None }
+        }
+        values.push(y)
+    }
+    .Some(Engine { g: move g, x, out: values[values.len() - 1], shape })
+}
+
+/// `x * w + b` for a `[rows, in]` matrix.
+priv fn dense(mut g: heme.Graph, net: vein.Model, x: heme.Node, w: u64, b: u64) -> heme.Node fails { heme.Error } {
+    let s = net.shapes[w]
+    let weight = g.constant(heme.Tensor.new([s.w, s.c], net.params[w])?)
+    let bias = g.constant(heme.Tensor.new([s.c], net.params[b])?)
+    let y = g.matmul(x, weight)?
+    g.add(y, bias)?
+}
+
+/// `x / sqrt(mean(square) + eps) * w + b` over channels.
+priv fn norm(mut g: heme.Graph, net: vein.Model, x: heme.Node, square: heme.Node, n: u64, a: vein.Shape, w: u64, b: Option<u64>, eps: f32) -> heme.Node fails { heme.Error } {
+    let mean = g.mean_axis(square, 3)?
+    let safe = g.add(mean, g.scalar(eps))?
+    let root = g.sqrt(safe)?
+    let by = g.reshape(root, [n, a.h, a.w, 1])?
+    let unit = g.div(x, by)?
+    let scale = g.constant(heme.Tensor.new([a.c], net.params[w])?)
+    let y = g.mul(unit, scale)?
+    if b is .Some(i) {
+        let bias = g.constant(heme.Tensor.new([a.c], net.params[i])?)
+        return g.add(y, bias)?
+    }
+    y
+}
+
+/// Runs one batch of exactly the size given to `new`; the result is borrowed until the next run.
+pub fn Engine.run(mut e: Engine, x: [f32]) -> [f32] from { e } needs { std.tasks.Tasks } fails { heme.Error } {
+    e.g.assign(e.x, heme.Tensor.new(e.shape, x)?)?
     e.g.forward_parallel()?
-    e.g.read(e.out)?.data().to_vec()
+    e.g.read(e.out)?.data()
 }

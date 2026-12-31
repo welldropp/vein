@@ -1,31 +1,49 @@
 namespace vein.heme
 
-priv fn noise(n: u64, seed: u64, scale: f32) -> Vec<f32> {
+/// Pseudo-random weights, large enough that the outputs differ clearly from zero.
+priv fn noise(n: u64, seed: u64) -> Vec<f32> {
     let rng = std.rand.seeded(seed)
     let out = Vec.with_capacity<f32>(n)
-    for _ in 0..n { out.push(rng.normal_f32() * scale) }
+    for _ in 0..n { out.push(rng.normal_f32() * 0.2) }
     out
 }
 
-priv fn shape(w: u64, c: u64) -> vein.Shape { vein.Shape { n: 1, h: 1, w, c } }
+/// A branched network that touches convolution, grouping, normalisation, attention and tokens.
+priv fn net() -> vein.Model needs { vein.CustomBlock } fails { vein.Error } {
+    let m = vein.Model.new(vein.Shape { n: 1, h: 13, w: 18, c: 3 })
+    let w1 = m.param(75, 8, noise(600, 1))
+    let b1 = m.param(1, 8, noise(8, 2))
+    let w2 = m.param(18, 8, noise(144, 3))
+    let w3 = m.param(9, 8, noise(72, 4))
+    let q = m.param(8, 24, noise(192, 5))
+    let qb = m.param(1, 24, noise(24, 6))
+    let o = m.param(8, 8, noise(64, 7))
+    let same = vein.Window { kh: 3, kw: 3, ph: 1, pw: 1 }
+    m.push(.Conv2d { win: vein.Window { kh: 5, kw: 5, sh: 2, sw: 1, ph: 2, pw: 1 }, groups: 1, w: w1, b: b1 }, [0])?
+    m.push(.Act { f: .Silu }, [1])?
+    m.push(.Conv2d { win: same, groups: 4, w: w2, b: b1 }, [2])?
+    m.push(.Conv2d { win: same, groups: 8, w: w3, b: b1 }, [2])?
+    m.push(.Add, [3, 4, 2])?
+    m.push(.MaxPool { win: vein.Window { kh: 3, kw: 3, sh: 2, sw: 2, ph: 1, pw: 1 } }, [5])?
+    m.push(.Tokens, [6])?
+    m.push(.LayerNorm { w: b1, b: b1, eps: 1.0e-5 }, [7])?
+    m.push(.Attention { heads: 2, qkv: q, qkv_b: qb, out: o, out_b: b1 }, [8])?
+    m.push(.Add, [9, 7])?
+    m.push(.Take { at: 3 }, [10])?
+    m
+}
 
-test "Heme and the tape give the same answers" {
+test "Heme and the core engine give the same answers" {
     provide { std.tasks.PoolTasks, vein.NoCustom } {
-        let net = vein.Sequential {
-            input: vein.Shape { n: 1, h: 13, w: 18, c: 3 }, output: shape(1, 10),
-            layers: [vein.Layer.Conv2d { k: 5, w: 0, b: 1 }, vein.Layer.Relu, vein.Layer.MaxPool2,
-                vein.Layer.Conv2d { k: 3, w: 2, b: 3 }, vein.Layer.Relu, vein.Layer.Linear { w: 4, b: 5 }],
-            shapes: [shape(75, 8), shape(1, 8), shape(72, 6), shape(1, 6), shape(6 * 9 * 6, 10), shape(1, 10)],
-            params: [noise(600, 1, 0.1), noise(8, 2, 0.1), noise(432, 3, 0.1), noise(6, 4, 0.1), noise(3240, 5, 0.1), noise(10, 6, 0.1)],
-        }
-        let x = noise(4 * 13 * 18 * 3, 7, 1.0)
-        let want = net.predict(4, x.clone())
-        let .Some(e) = Engine.new(net, 4)? else { assert false; return }
+        let x = noise(4 * 13 * 18 * 3, 9)
+        let core = vein.Infer.new(net()?)
+        let .Some(e) = Engine.new(net()?, 4)? else { assert false; return }
         for _ in 0..2 {
-            let got = e.run(x.clone())?
-            assert got.len() == 40
+            let want = core.run(4, x).to_vec()
+            let got = e.run(x)?.to_vec()
+            assert got.len() == 32 && want.len() == 32
             let largest: f32 = 0.0
-            for i in 0..40 {
+            for i in 0..32 {
                 assert (got[i] - want[i]).abs() < 1.0e-5
                 largest = std.f32.max(largest, want[i].abs())
             }
@@ -34,8 +52,10 @@ test "Heme and the tape give the same answers" {
     }
 }
 
-test "custom blocks are left to the tape" {
-    let at = vein.Shape { n: 1, h: 4, w: 4, c: 1 }
-    let net = vein.Sequential { input: at, output: at, layers: [vein.Layer.Custom { id: 1, params: [] }], shapes: [], params: [] }
-    assert Engine.new(net, 1)? is .None
+test "padded average pooling is left to the core engine" {
+    provide { vein.NoCustom } {
+        let m = vein.Model.new(vein.Shape { n: 1, h: 4, w: 4, c: 1 })
+        m.push(.AvgPool { win: vein.Window { kh: 3, kw: 3, ph: 1, pw: 1 }, count_pad: true }, [0])?
+        assert Engine.new(m, 1)? is .None
+    }
 }

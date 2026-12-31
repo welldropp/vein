@@ -7,14 +7,14 @@ priv fn copy_f32(values: [f32], mut out: [f32]) { for i in 0..values.len() { out
 @export("probe_engine_ns")
 pub fn p_engine(file: [u8], input: [f32], n: u32, engine: u32, reps: u32, mut out: [f32]) -> u64 {
     provide { std.tasks.PoolTasks, vein.NoCustom } {
-        let loaded: Result<vein.Sequential, vein.Error> = try { vein.Sequential.load(file)? }
+        let loaded: Result<vein.Model, vein.Error> = try { vein.Model.load(file)? }
         let net = match move loaded { .Ok(m) => move m, .Err(_) => { return 0 } }
         let best: u64 = std.u64.MAX
         if engine == 0 {
+            let e = vein.Infer.new(move net)
             for _ in 0..reps {
-                let x = input.to_vec()
                 let t = std.perf.now_ns()
-                let y = net.predict(n.to_u64(), move x)
+                let y = e.run(n.to_u64(), input)
                 best = std.num.min(best, std.perf.now_ns() - t)
                 copy_f32(y, mut out)
             }
@@ -24,9 +24,8 @@ pub fn p_engine(file: [u8], input: [f32], n: u32, engine: u32, reps: u32, mut ou
         let maybe = match move made { .Ok(e) => move e, .Err(_) => { return 0 } }
         let .Some(e) = move maybe else { return 0 }
         for _ in 0..reps {
-            let x = input.to_vec()
             let t = std.perf.now_ns()
-            let y: Result<Vec<f32>, heme.Error> = try { e.run(move x)? }
+            let y: Result<Vec<f32>, heme.Error> = try { e.run(input)?.to_vec() }
             best = std.num.min(best, std.perf.now_ns() - t)
             match y { .Ok(v) => copy_f32(v, mut out), .Err(_) => { return 0 } }
         }

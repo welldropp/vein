@@ -22,7 +22,7 @@ extern "C" {
 
 /* The version this header describes: major in the high 16 bits, minor in the low 16. A library
  * works with this header if the majors are equal and its minor is not lower. */
-#define VEIN_ABI_VERSION UINT32_C(0x00000001)
+#define VEIN_ABI_VERSION UINT32_C(0x00000002)
 
 typedef enum vein_status {
     VEIN_TRAPPED = 0,         /* the call was abandoned; see blood_last_trap_msg() */
@@ -51,6 +51,22 @@ uint32_t vein_abi_version(void);
  * entries vein.input ("H W C") and vein.graph describe the network. The bytes are copied, so
  * `file` may be freed afterwards. On failure *model is 0. */
 int32_t vein_model_load(const uint8_t *file, size_t file_len, vein_model *model);
+
+/* Which engine runs a model. Both give the same answers to about 1e-4. Core is the default and was
+ * faster on every convolutional network measured; see docs/BENCHMARKS.md. A network Heme can't run,
+ * such as one with a custom block, loads on core; ask vein_model_engine() which was used. */
+typedef enum vein_engine {
+    VEIN_ENGINE_AUTO = 0,
+    VEIN_ENGINE_CORE = 1,
+    VEIN_ENGINE_HEME = 2
+} vein_engine;
+
+/* Like vein_model_load, with a vein_engine. Since 0.2; in libvein only. */
+int32_t vein_model_load_engine(const uint8_t *file, size_t file_len, uint32_t engine,
+                               vein_model *model);
+
+/* VEIN_ENGINE_CORE or VEIN_ENGINE_HEME, or a negative vein_status. Since 0.2; in libvein only. */
+int32_t vein_model_engine(vein_model model);
 
 /* Writes six values: input height, width, channels, then output height, width, channels. */
 int32_t vein_model_shape(vein_model model, uint32_t *dims, size_t dims_len);

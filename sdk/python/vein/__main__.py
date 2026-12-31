@@ -8,7 +8,8 @@ import numpy as np
 import torch
 from torch import nn
 
-from .bridge import Library, export_sequential
+from .bridge import Library
+from .export_fx import export_model
 
 
 def main() -> None:
@@ -21,7 +22,7 @@ def main() -> None:
     x = torch.randn(32, 1, 28, 28)
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp) / "demo.safetensors"
-        export_sequential(model, (1, 28, 28), path)
+        export_model(model, (1, 28, 28), path)
         with Library().load(path) as net:
             ours = net.run(x.permute(0, 2, 3, 1).numpy())
     with torch.no_grad():

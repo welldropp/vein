@@ -1,0 +1,51 @@
+namespace vein
+
+priv fn exact(f: Act, x: f32) -> f32 {
+    match f {
+        .Relu => std.f32.max(x, 0.0),
+        .Relu6 => std.f32.min(std.f32.max(x, 0.0), 6.0),
+        .Silu => x / (1.0 + std.f32.exp(-x)),
+        .Gelu => 0.5 * x * (1.0 + std.f32.erf(x * 0.70710678)),
+        .GeluTanh => 0.5 * x * (1.0 + std.f32.tanh(0.7978846 * (x + 0.044715 * x * x * x))),
+        .Sigmoid => 1.0 / (1.0 + std.f32.exp(-x)),
+        .Tanh => std.f32.tanh(x),
+        .Hardswish => x * std.f32.min(std.f32.max(x + 3.0, 0.0), 6.0) / 6.0,
+        .Hardsigmoid => std.f32.min(std.f32.max(x + 3.0, 0.0), 6.0) / 6.0,
+    }
+}
+
+test "vector activations match the scalar functions" {
+    let all: [Act] = [.Relu, .Relu6, .Silu, .Gelu, .GeluTanh, .Sigmoid, .Tanh, .Hardswish, .Hardsigmoid]
+    // 4003 values from -20 to 20, so the last vector is partly empty.
+    let xs: Vec<f32> = []
+    for i in 0..4003u64 { xs.push(i.to_f32() * 0.01 - 20.0) }
+    for f in all {
+        let ys = xs.clone()
+        activate(f, mut ys)
+        for i in 0..xs.len() {
+            let want = exact(f, xs[i])
+            assert (ys[i] - want).abs() <= 5.0e-7 * std.f32.max(1.0, want.abs())
+        }
+    }
+}
+
+test "extreme inputs stay finite" {
+    let xs: [f32] = [-1.0e30, -200.0, -88.0, 0.0, 88.0, 200.0, 1.0e30, 3.0, 1.0]
+    for f in [Act.Sigmoid, Act.Tanh, Act.Relu6] {
+        let ys = xs.to_vec()
+        activate(f, mut ys)
+        for y in ys { assert y.is_finite() && y >= -1.0 && y <= 6.0 }
+    }
+    let p = xs.to_vec()
+    softmax(mut p)
+    assert p[6] == 1.0 && p[0] < 1.0e-30
+}
+
+test "softmax sums to one" {
+    let x: Vec<f32> = []
+    for i in 0..19u64 { x.push(i.to_f32() * 0.3 - 2.0) }
+    softmax(mut x)
+    let total: f32 = 0.0
+    for v in x { total += v }
+    assert (total - 1.0).abs() < 1.0e-6
+}

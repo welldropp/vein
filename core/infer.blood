@@ -1,0 +1,617 @@
+/// Inference without a tape. Building an `Infer` packs each weight matrix once into the order the
+/// multiply kernel reads and drops the original. Running it reuses its buffers: a value's memory
+/// is handed to a later layer as soon as nothing reads that value again.
+namespace vein
+
+/// A `[k, n]` matrix in the panel layout of `gemm_rows`.
+priv struct Packed { k: u64, n: u64, data: Vec<f32> }
+
+priv fn pack(b: [f32], k: u64, n: u64) -> Packed {
+    let wide = (n + NR - 1) / NR * NR
+    let data = Vec.filled<f32>(wide * k, 0.0)
+    let p0: u64 = 0
+    while p0 < k {
+        let kc = std.num.min(KC, k - p0)
+        pack_b(b, n, p0, kc, mut data.slice_mut(wide * p0, wide * (p0 + kc)))
+        p0 += kc
+    }
+    Packed { k, n, data: move data }
+}
+
+/// `c += a * m` for `rows` rows of `a`, on the calling thread. Rows are packed `BLOCK` at a time and
+/// each weight panel is used for the whole block before the next, so panels are read from the
+/// nearest cache instead of being fetched again for every six rows.
+priv fn multiply(rows: u64, a: [f32], m: Packed, mut c: [f32]) {
+    let n = m.n
+    let wide = (n + NR - 1) / NR * NR
+    let left = Vec.filled<f32>(std.num.min(BLOCK, (rows + MR - 1) / MR * MR) * std.num.min(KC, m.k), 0.0)
+    let p0: u64 = 0
+    while p0 < m.k {
+        let kc = std.num.min(KC, m.k - p0)
+        let from: u64 = 0
+        while from < rows {
+            let count = std.num.min(BLOCK, rows - from)
+            pack_rows(a, m.k, from, count, p0, kc, mut left)
+            let j: u64 = 0
+            while j < n {
+                let panel = wide * p0 + j * kc
+                let right = m.data[panel..panel + kc * NR]
+                let i: u64 = 0
+                while i < count {
+                    let strip = left[i * kc..(i + MR) * kc]
+                    if i + MR <= count && j + NR <= n {
+                        kernel(kc, strip, right, mut c, (from + i) * n + j, n)
+                    } else {
+                        let t: [f32; 96] = [0.0; 96]
+                        kernel(kc, strip, right, mut t, 0, NR)
+                        for r in 0..std.num.min(MR, count - i) {
+                            for x in 0..std.num.min(NR, n - j) { c[(from + i + r) * n + j + x] += t[r * NR + x] }
+                        }
+                    }
+                    i += MR
+                }
+                j += NR
+            }
+            from += count
+        }
+        p0 += kc
+    }
+}
+
+/// Interleaves rows `from..from + count` of `a` in groups of six, filling the last with zeros.
+@overflow(wrap)
+priv fn pack_rows(a: [f32], k: u64, from: u64, count: u64, p0: u64, kc: u64, mut out: [f32]) {
+    let i: u64 = 0
+    while i < count {
+        let to = i * kc
+        for r in 0..MR {
+            if i + r < count {
+                let row = a[(from + i + r) * k + p0..(from + i + r) * k + p0 + kc]
+                for p in 0..kc { out[to + p * MR + r] = row[p] }
+            } else {
+                for p in 0..kc { out[to + p * MR + r] = 0.0 }
+            }
+        }
+        i += MR
+    }
+}
+
+/// How a convolution is computed.
+@derive(Copy)
+priv enum Plan {
+    /// Every kernel sees one input channel and there is one per channel.
+    Depthwise,
+    /// The input rows are the matrix rows already.
+    Pointwise,
+    Patches,
+}
+
+priv struct Step {
+    layer: Layer
+    /// Slots read and written, and their shapes for one image.
+    reads: Vec<u64>
+    sizes: Vec<Shape>
+    out: u64
+    size: Shape
+    plan: Plan
+    packed: Vec<Packed>
+    /// Applied to the result in place, straight after this step.
+    then: Option<Act>
+}
+
+pub struct Infer {
+    pub input: Shape
+    pub output: Shape
+    priv steps: Vec<Step>
+    priv shapes: Vec<Shape>
+    priv params: Vec<Vec<f32>>
+    priv slots: Vec<Vec<f32>>
+    priv last: u64
+}
+
+/// Work below this many multiply-adds stays on the calling thread.
+priv const ALONE: u64 = 200000
+
+/// Rows computed at a time: a multiple of the kernel's six, small enough to stay in cache.
+priv const BLOCK: u64 = 96
+
+priv fn is_inplace(layer: Layer) -> bool {
+    layer is .Act { .. } | .Affine { .. } | .LayerNorm { .. } | .RmsNorm { .. } | .AddParam { .. } | .Softmax | .Tokens | .Add | .Mul
+}
+
+/// Columns `from..to` of a `[rows, cols]` matrix.
+priv fn columns(src: [f32], cols: u64, from: u64, to: u64) -> Vec<f32> {
+    let rows = src.len() / cols
+    let out = Vec.with_capacity<f32>(rows * (to - from))
+    for r in 0..rows { for c in from..to { out.push(src[r * cols + c]) } }
+    out
+}
+
+pub fn Infer.new(move m: Model) -> Infer {
+    let Model { sizes, layers, reads, shapes, params } = move m
+    let count = sizes.len()
+    // The last layer that reads each value. The output is read by the caller.
+    let last = Vec.filled<u64>(count, 0)
+    for i in 0..reads.len() { for r in reads[i] { last[r] = i + 1 } }
+    last[count - 1] = count
+    // A layer whose only reader is an activation right after it runs that activation itself.
+    let fused = Vec.filled<bool>(count, false)
+    for i in 1..layers.len() {
+        if layers[i] is .Act { .. } && layers[i - 1] is .Conv2d { .. } && reads[i][0] == i && last[i] == i + 1 {
+            let readers: u64 = 0
+            for rs in reads { for r in rs { if r == i { readers += 1 } } }
+            if readers == 1 { fused[i] = true }
+        }
+    }
+    let slot_of = Vec.filled<u64>(count, 0)
+    let free: Vec<u64> = []
+    let slots: Vec<Vec<f32>> = [[]]
+    let steps: Vec<Step> = []
+    let i: u64 = 0
+    for layer in move layers {
+        let me = i
+        i += 1
+        if fused[me] {
+            let at = steps.len() - 1
+            if layer is .Act { f } { steps[at].then = .Some(f) }
+            slot_of[me + 1] = slot_of[me]
+            continue
+        }
+        let in_slots: Vec<u64> = []
+        let in_sizes: Vec<Shape> = []
+        for r in reads[me] { in_slots.push(slot_of[r]); in_sizes.push(sizes[r]) }
+        let first = reads[me][0]
+        let twice = false
+        for j in 1..reads[me].len() { if reads[me][j] == first { twice = true } }
+        let out = if is_inplace(layer) && last[first] == me + 1 && !twice {
+            slot_of[first]
+        } else {
+            free.pop() ?? { slots.push([]); slots.len() - 1 }
+        }
+        // Free what was read here for the last time.
+        for j in 0..reads[me].len() {
+            let r = reads[me][j]
+            let again = false
+            for q in 0..j { if reads[me][q] == r { again = true } }
+            if last[r] == me + 1 && slot_of[r] != out && !again { free.push(slot_of[r]) }
+        }
+        slot_of[me + 1] = out
+        let plan: Plan = .Patches
+        let packed: Vec<Packed> = []
+        match layer {
+            .Conv2d { win, groups, w, .. } => {
+                let s = shapes[w]
+                if groups == in_sizes[0].c && s.c == groups {
+                    plan = .Depthwise
+                } else {
+                    if groups == 1 && win == (Window { kh: 1, kw: 1 }) { plan = .Pointwise }
+                    let each = s.c / groups
+                    for g in 0..groups {
+                        if groups == 1 {
+                            packed.push(pack(params[w], s.w, s.c))
+                        } else {
+                            packed.push(pack(columns(params[w], s.c, g * each, (g + 1) * each), s.w, each))
+                        }
+                    }
+                }
+            }
+            .Linear { w, .. } | .Dense { w, .. } => { packed.push(pack(params[w], shapes[w].w, shapes[w].c)) }
+            .Attention { qkv, out: o, .. } => {
+                packed.push(pack(params[qkv], shapes[qkv].w, shapes[qkv].c))
+                packed.push(pack(params[o], shapes[o].w, shapes[o].c))
+            }
+            _ => {}
+        }
+        steps.push(Step {
+            layer: move layer, reads: move in_slots, sizes: move in_sizes, out, size: sizes[me + 1],
+            plan, packed: move packed, then: .None,
+        })
+    }
+    // Packed weights are kept only in packed form.
+    for s in steps {
+        if s.packed.len() > 0 {
+            match s.layer {
+                .Conv2d { w, .. } | .Linear { w, .. } | .Dense { w, .. } => { params[w] = [] }
+                .Attention { qkv, out, .. } => { params[qkv] = []; params[out] = [] }
+                _ => {}
+            }
+        }
+    }
+    Infer {
+        input: sizes[0], output: sizes[count - 1], steps: move steps, shapes: move shapes, params: move params,
+        slots: move slots, last: slot_of[count - 1],
+    }
+}
+
+/// Sets the length, keeping the allocation. The contents are unspecified.
+priv fn fit(mut v: Vec<f32>, n: u64) {
+    if v.len() > n { v.truncate(n); return }
+    if v.len() < n {
+        v.reserve(n - v.len())
+        while v.len() < n { v.push(0.0) }
+    }
+}
+
+/// Runs `n` images (`f32`, NHWC) and returns their flattened outputs, borrowed until the next run.
+pub fn Infer.run(mut e: Infer, n: u64, x: [f32]) -> [f32] from { e } needs { std.tasks.Tasks, CustomBlock }
+    requires n > 0 && x.len() == n * e.input.len()
+{
+    fit(mut e.slots[0], x.len())
+    let _ = std.slice.copy_from(mut e.slots[0].view_of_mut(), x)
+    for i in 0..e.steps.len() {
+        let out = std.mem.take(mut e.slots[e.steps[i].out])
+        fit(mut out, n * e.steps[i].size.len())
+        step(e.steps[i], e.slots, e.params, e.shapes, n, mut out)
+        if e.steps[i].then is .Some(f) { act_all(f, mut out) }
+        e.slots[e.steps[i].out] = move out
+    }
+    e.slots[e.last].view_of()
+}
+
+priv fn step(s: Step, slots: [Vec<f32>], params: [Vec<f32>], shapes: [Shape], n: u64, mut out: Vec<f32>) needs { std.tasks.Tasks, CustomBlock } {
+    let here = s.reads[0] == s.out
+    let x: [f32] = slots[s.reads[0]].view_of()
+    let a = s.sizes[0]
+    match s.layer {
+        .Conv2d { win, groups, w, b } => {
+            match s.plan {
+                .Depthwise => depthwise(x, a, win, params[w], params[b], s.size, mut out),
+                .Pointwise => dense(x, s.packed[0], params[b], mut out),
+                .Patches => patches(x, a, win, groups, s.packed, params[b], s.size, mut out),
+            }
+        }
+        .Linear { b, .. } | .Dense { b, .. } => dense(x, s.packed[0], params[b], mut out),
+        .MaxPool { win } => pool(x, a, win, true, true, s.size, mut out),
+        .AvgPool { win, count_pad } => pool(x, a, win, false, count_pad, s.size, mut out),
+        .AdaptiveAvg { .. } => adaptive(x, a, n, s.size, mut out),
+        .Concat => {
+            let to: u64 = 0
+            for j in 0..s.reads.len() {
+                let from: [f32] = slots[s.reads[j]].view_of()
+                let c = s.sizes[j].c
+                for r in 0..out.len() / s.size.c {
+                    for k in 0..c { out[r * s.size.c + to + k] = from[r * c + k] }
+                }
+                to += c
+            }
+        }
+        .Prepend { p } => {
+            let extra = params[p].len()
+            let each = a.len()
+            for i in 0..n {
+                let to = i * (extra + each)
+                let _ = std.slice.copy_from(mut out.slice_mut(to, to + extra), params[p])
+                let _ = std.slice.copy_from(mut out.slice_mut(to + extra, to + extra + each), x[i * each..(i + 1) * each])
+            }
+        }
+        .Take { at } => {
+            for i in 0..n { for k in 0..a.c { out[i * a.c + k] = x[(i * a.w + at) * a.c + k] } }
+        }
+        .Upsample { by, smooth } => { if smooth { bilinear(x, a, n, by, mut out) } else { nearest(x, a, n, by, mut out) } }
+        .Attention { heads, qkv_b, out_b, .. } => attention(x, a, n, heads, s.packed, params[qkv_b], params[out_b], mut out),
+        .Custom { id, params: mine } => {
+            let t = Tape.new()
+            let input = t.leaf(Shape { n, ..a }, x.to_vec())
+            let vars: Vec<Var> = []
+            for j in mine { vars.push(t.leaf(shapes[j], params[j].clone())) }
+            let y = CustomBlock.forward(id, mut t, input, vars)
+            let _ = std.slice.copy_from(mut out.view_of_mut(), t.value(y))
+        }
+        // The rest work in place, on a copy if the input is still needed.
+        _ => {
+            if !here { let _ = std.slice.copy_from(mut out.view_of_mut(), x) }
+            match s.layer {
+                .Act { f } => act_all(f, mut out),
+                .Affine { w, b } => {
+                    for r in 0..out.len() / a.c { for k in 0..a.c { out[r * a.c + k] = out[r * a.c + k] * params[w][k] + params[b][k] } }
+                }
+                .LayerNorm { w, b, eps } => {
+                    let each = chunk_lines(out.len() / a.c, out.len() * 4) * a.c
+                    std.tasks.par_for_chunks_mut<f32>(mut out, each, { _: u64, mut part: [f32] => layer_norm(params[w], params[b], eps, mut part) })
+                }
+                .RmsNorm { w, eps } => rms_norm(params[w], eps, mut out),
+                .AddParam { p } => { for i in 0..n { sum(params[p], mut out.slice_mut(i * a.len(), (i + 1) * a.len())) } }
+                .Softmax => { for r in 0..out.len() / a.c { softmax(mut out.slice_mut(r * a.c, (r + 1) * a.c)) } }
+                .Add => { for j in 1..s.reads.len() { sum(slots[s.reads[j]], mut out) } }
+                .Mul => {
+                    for j in 1..s.reads.len() {
+                        let y: [f32] = slots[s.reads[j]].view_of()
+                        if y.len() == out.len() {
+                            for k in 0..out.len() { out[k] = out[k] * y[k] }
+                        } else {
+                            for i in 0..n { for r in 0..a.h * a.w { for k in 0..a.c {
+                                let at = (i * a.h * a.w + r) * a.c + k
+                                out[at] = out[at] * y[i * a.c + k]
+                            } } }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+priv fn act_all(f: Act, mut out: [f32]) needs { std.tasks.Tasks } {
+    let cost: u64 = match f { .Relu | .Relu6 | .Hardswish | .Hardsigmoid => 1, _ => 8 }
+    let each = chunk_lines(out.len() / 8 + 1, out.len() * cost) * 8
+    std.tasks.par_for_chunks_mut<f32>(mut out, each, { _: u64, mut part: [f32] => activate(f, mut part) })
+}
+
+priv fn sum(x: [f32], mut out: [f32]) {
+    let n = out.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(load(out, i) + load(x, i), mut out, i)
+        i += 8
+    }
+    while i < n { out[i] += x[i]; i += 1 }
+}
+
+/// Fills every row of `out` with `b`.
+priv fn spread(b: [f32], mut out: [f32]) {
+    let c = b.len()
+    for r in 0..out.len() / c { let _ = std.slice.copy_from(mut out[r * c..(r + 1) * c], b) }
+}
+
+/// Splits `lines` equal lines of `out` over the task pool; small jobs stay on this thread.
+priv fn chunk_lines(lines: u64, work: u64) -> u64 needs { std.tasks.Tasks } {
+    if work < ALONE { lines } else { std.num.max(1, lines / (4 * std.tasks.Tasks.width())) }
+}
+
+/// `out = x * m + b`, one row per position.
+priv fn dense(x: [f32], m: Packed, b: [f32], mut out: [f32]) needs { std.tasks.Tasks } {
+    let rows = out.len() / m.n
+    // Whole blocks, so no worker ends on a partial kernel row in the middle.
+    let each = std.num.max(chunk_lines((rows + 5) / 6, rows * m.k * m.n), BLOCK / MR) * MR
+    std.tasks.par_for_chunks_mut<f32>(mut out, each * m.n, { g: u64, mut part: [f32] => {
+        spread(b, mut part)
+        let count = part.len() / m.n
+        multiply(count, x[g * each * m.k..(g * each + count) * m.k], m, mut part)
+    } })
+}
+
+/// Copies the window at output `(y, z)` of the image starting at `base` into `row`: channels
+/// `from..to` of every pixel, zeros outside the image.
+@overflow(wrap)
+priv fn gather(x: [f32], base: u64, s: Shape, win: Window, y: u64, z: u64, from: u64, to: u64, mut row: [f32]) {
+    let c = to - from
+    let at: u64 = 0
+    for dy in 0..win.kh {
+        let iy = y * win.sh + dy * win.dh
+        if iy < win.ph || iy - win.ph >= s.h {
+            for k in 0..win.kw * c { row[at + k] = 0.0 }
+            at += win.kw * c
+            continue
+        }
+        let line = base + (iy - win.ph) * s.w * s.c
+        let left = z * win.sw
+        if win.dw == 1 && c == s.c && left >= win.pw && left - win.pw + win.kw <= s.w {
+            let src = line + (left - win.pw) * c
+            for k in 0..win.kw * c { row[at + k] = x[src + k] }
+            at += win.kw * c
+            continue
+        }
+        for dx in 0..win.kw {
+            let ix = left + dx * win.dw
+            if ix < win.pw || ix - win.pw >= s.w {
+                for k in 0..c { row[at + k] = 0.0 }
+            } else {
+                let src = line + (ix - win.pw) * s.c + from
+                for k in 0..c { row[at + k] = x[src + k] }
+            }
+            at += c
+        }
+    }
+}
+
+priv fn patches(x: [f32], s: Shape, win: Window, groups: u64, m: [Packed], b: [f32], o: Shape, mut out: [f32]) needs { std.tasks.Tasks } {
+    let lines = out.len() / (o.w * o.c)
+    // At least a block per task: a few rows at a time would leave most kernel calls half empty.
+    let each = std.num.min(lines, std.num.max(chunk_lines(lines, out.len() * m[0].k), (BLOCK + o.w - 1) / o.w))
+    let ic = s.c / groups
+    let oc = o.c / groups
+    let cols = m[0].k
+    std.tasks.par_for_chunks_mut<f32>(mut out, each * o.w * o.c, { g: u64, mut part: [f32] => {
+        spread(b, mut part)
+        let first = g * each * o.w
+        let count = part.len() / o.c
+        let rows = Vec.filled<f32>(std.num.min(BLOCK, count) * cols, 0.0)
+        let some = Vec.filled<f32>(if groups == 1 { 0 } else { std.num.min(BLOCK, count) * oc }, 0.0)
+        let at: u64 = 0
+        while at < count {
+            let n = std.num.min(BLOCK, count - at)
+            for q in 0..groups {
+                for r in 0..n {
+                    let pixel = first + at + r
+                    let line = pixel / o.w
+                    gather(x, line / o.h * s.len(), s, win, line % o.h, pixel % o.w, q * ic, (q + 1) * ic, mut rows.slice_mut(r * cols, (r + 1) * cols))
+                }
+                if groups == 1 {
+                    multiply(n, rows, m[0], mut part[at * oc..(at + n) * oc])
+                } else {
+                    for v in mut some { v = 0.0 }
+                    multiply(n, rows[0..n * cols], m[q], mut some.slice_mut(0, n * oc))
+                    for r in 0..n { for k in 0..oc { part[(at + r) * o.c + q * oc + k] += some[r * oc + k] } }
+                }
+            }
+            at += n
+        }
+    } })
+}
+
+priv fn depthwise(x: [f32], s: Shape, win: Window, w: [f32], b: [f32], o: Shape, mut out: [f32]) needs { std.tasks.Tasks } {
+    let lines = out.len() / (o.w * o.c)
+    let each = chunk_lines(lines, out.len() * win.kh * win.kw * 2)
+    std.tasks.par_for_chunks_mut<f32>(mut out, each * o.w * o.c, { g: u64, mut part: [f32] => {
+        // Where each kernel position that lies inside the image reads from, and its weights.
+        let from = Vec.with_capacity<u64>(win.kh * win.kw)
+        let kernel = Vec.with_capacity<u64>(win.kh * win.kw)
+        for q in 0..part.len() / o.c {
+            let line = g * each + q / o.w
+            let base = line / o.h * s.len()
+            from.clear()
+            kernel.clear()
+            for dy in 0..win.kh {
+                let iy = line % o.h * win.sh + dy * win.dh
+                if iy < win.ph || iy - win.ph >= s.h { continue }
+                for dx in 0..win.kw {
+                    let ix = q % o.w * win.sw + dx * win.dw
+                    if ix < win.pw || ix - win.pw >= s.w { continue }
+                    from.push(base + ((iy - win.ph) * s.w + ix - win.pw) * s.c)
+                    kernel.push((dy * win.kw + dx) * s.c)
+                }
+            }
+            depth_pixel(x, w, b, from, kernel, mut part[q * o.c..(q + 1) * o.c])
+        }
+    } })
+}
+
+@overflow(wrap)
+priv fn depth_pixel(x: [f32], w: [f32], b: [f32], from: [u64], kernel: [u64], mut out: [f32]) {
+    let c = out.len()
+    let k: u64 = 0
+    while k + 16 <= c {
+        let p = load(b, k)
+        let q = load(b, k + 8)
+        for j in 0..from.len() {
+            p = std.simd.f32x8.fma(load(x, from[j] + k), load(w, kernel[j] + k), p)
+            q = std.simd.f32x8.fma(load(x, from[j] + k + 8), load(w, kernel[j] + k + 8), q)
+        }
+        std.simd.f32x8.store_slice(p, mut out, k)
+        std.simd.f32x8.store_slice(q, mut out, k + 8)
+        k += 16
+    }
+    while k < c {
+        let v = b[k]
+        for j in 0..from.len() { v += x[from[j] + k] * w[kernel[j] + k] }
+        out[k] = v
+        k += 1
+    }
+}
+
+priv fn pool(x: [f32], s: Shape, win: Window, largest: bool, count_pad: bool, o: Shape, mut out: [f32]) needs { std.tasks.Tasks } {
+    let lines = out.len() / (o.w * o.c)
+    let each = chunk_lines(lines, out.len() * win.kh * win.kw)
+    std.tasks.par_for_chunks_mut<f32>(mut out, each * o.w * o.c, { g: u64, mut part: [f32] => {
+        for q in 0..part.len() / o.c {
+            let line = g * each + q / o.w
+            pool_pixel(x, line / o.h * s.len(), s, win, largest, count_pad, line % o.h, q % o.w, mut part[q * o.c..(q + 1) * o.c])
+        }
+    } })
+}
+
+priv fn pool_pixel(x: [f32], base: u64, s: Shape, win: Window, largest: bool, count_pad: bool, y: u64, z: u64, mut row: [f32]) {
+    let start: f32 = if largest { std.f32.NEG_INFINITY } else { 0.0 }
+    for v in mut row { v = start }
+    let seen: u64 = 0
+    for dy in 0..win.kh {
+        let iy = y * win.sh + dy * win.dh
+        if iy < win.ph || iy - win.ph >= s.h { continue }
+        for dx in 0..win.kw {
+            let ix = z * win.sw + dx * win.dw
+            if ix < win.pw || ix - win.pw >= s.w { continue }
+            let from = base + ((iy - win.ph) * s.w + ix - win.pw) * s.c
+            if largest { keep_max(x[from..from + s.c], mut row) } else { sum(x[from..from + s.c], mut row) }
+            seen += 1
+        }
+    }
+    if !largest { times(1.0 / (if count_pad { win.kh * win.kw } else { seen }).to_f32(), mut row) }
+}
+
+priv fn keep_max(x: [f32], mut out: [f32]) {
+    let n = out.len()
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.max(load(out, i), load(x, i)), mut out, i)
+        i += 8
+    }
+    while i < n { if x[i] > out[i] { out[i] = x[i] }; i += 1 }
+}
+
+/// PyTorch's rule: cell `i` of `o` averages inputs `floor(i*n/o)` up to `ceil((i+1)*n/o)`.
+priv fn adaptive(x: [f32], s: Shape, n: u64, o: Shape, mut out: [f32]) {
+    for v in mut out { v = 0.0 }
+    for i in 0..n { for y in 0..o.h { for z in 0..o.w {
+        let (y0, y1) = (y * s.h / o.h, ((y + 1) * s.h + o.h - 1) / o.h)
+        let (z0, z1) = (z * s.w / o.w, ((z + 1) * s.w + o.w - 1) / o.w)
+        let to = ((i * o.h + y) * o.w + z) * o.c
+        for iy in y0..y1 { for iz in z0..z1 {
+            let from = ((i * s.h + iy) * s.w + iz) * s.c
+            sum(x[from..from + s.c], mut out[to..to + o.c])
+        } }
+        times(1.0 / ((y1 - y0) * (z1 - z0)).to_f32(), mut out[to..to + o.c])
+    } } }
+}
+
+priv fn nearest(x: [f32], s: Shape, n: u64, by: u64, mut out: [f32]) {
+    let w = s.w * by
+    for i in 0..n { for y in 0..s.h * by { for z in 0..w {
+        let from = ((i * s.h + y / by) * s.w + z / by) * s.c
+        let to = ((i * s.h * by + y) * w + z) * s.c
+        for k in 0..s.c { out[to + k] = x[from + k] }
+    } } }
+}
+
+/// The two source positions and the weight of the second, for `align_corners=False`.
+priv fn blend(i: u64, by: u64, n: u64) -> (u64, u64, f32) {
+    let at = (i.to_f32() + 0.5) / by.to_f32() - 0.5
+    if at <= 0.0 { return (0, 0, 0.0) }
+    let a = std.f32.floor(at)
+    let lo = std.num.min(a.to_u64(), n - 1)
+    (lo, std.num.min(lo + 1, n - 1), at - a)
+}
+
+priv fn bilinear(x: [f32], s: Shape, n: u64, by: u64, mut out: [f32]) {
+    let w = s.w * by
+    for i in 0..n { for y in 0..s.h * by {
+        let (y0, y1, v) = blend(y, by, s.h)
+        for z in 0..w {
+            let (z0, z1, u) = blend(z, by, s.w)
+            let a = ((i * s.h + y0) * s.w + z0) * s.c
+            let b = ((i * s.h + y0) * s.w + z1) * s.c
+            let c = ((i * s.h + y1) * s.w + z0) * s.c
+            let d = ((i * s.h + y1) * s.w + z1) * s.c
+            let to = ((i * s.h * by + y) * w + z) * s.c
+            for k in 0..s.c {
+                let top = x[a + k] * (1.0 - u) + x[b + k] * u
+                let bottom = x[c + k] * (1.0 - u) + x[d + k] * u
+                out[to + k] = top * (1.0 - v) + bottom * v
+            }
+        }
+    } }
+}
+
+/// `softmax(q k^T / sqrt(d)) v` for each head, then the output projection.
+priv fn attention(x: [f32], s: Shape, n: u64, heads: u64, m: [Packed], qkv_b: [f32], out_b: [f32], mut out: [f32]) needs { std.tasks.Tasks } {
+    let (t, c) = (s.w, s.c)
+    let d = c / heads
+    let qkv = Vec.filled<f32>(n * t * 3 * c, 0.0)
+    dense(x, m[0], qkv_b, mut qkv)
+    let scale = 1.0 / d.to_f32().sqrt()
+    // One result block per image and head, put back in channel order afterwards.
+    let mixed = Vec.filled<f32>(n * t * c, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut mixed, t * d, { g: u64, mut part: [f32] => {
+        let (i, head) = (g / heads, g % heads)
+        let q = Vec.with_capacity<f32>(t * d)
+        let v = Vec.with_capacity<f32>(t * d)
+        let k = Vec.filled<f32>(t * d, 0.0)
+        for r in 0..t {
+            let row = (i * t + r) * 3 * c + head * d
+            for j in 0..d {
+                q.push(qkv[row + j] * scale)
+                k[j * t + r] = qkv[row + c + j]
+                v.push(qkv[row + 2 * c + j])
+            }
+        }
+        let score = Vec.filled<f32>(t * t, 0.0)
+        multiply(t, q, pack(k, d, t), mut score)
+        for r in 0..t { softmax(mut score.slice_mut(r * t, (r + 1) * t)) }
+        multiply(t, score, pack(v, t, d), mut part)
+    } })
+    let joined = Vec.filled<f32>(n * t * c, 0.0)
+    for i in 0..n { for head in 0..heads { for r in 0..t { for j in 0..d {
+        joined[(i * t + r) * c + head * d + j] = mixed[((i * heads + head) * t + r) * d + j]
+    } } } }
+    dense(joined, m[1], out_b, mut out)
+}
