@@ -1,5 +1,5 @@
 /// Packed 6x16 FMA matrix multiply, split over rows with `std.tasks`.
-namespace vis
+namespace hema
 
 priv const MR: u64 = 6
 priv const NR: u64 = 16

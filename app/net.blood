@@ -1,7 +1,7 @@
 /// A small LeNet-style classifier, its Adam optimizer and its weight file.
 namespace vis
 
-pub struct Net { pub shapes: Vec<Shape>, pub params: Vec<Vec<f32>> }
+pub struct Net { pub shapes: Vec<hema.Shape>, pub params: Vec<Vec<f32>> }
 
 pub fn Net.new(seed: u64) -> Net {
     let rng = std.rand.seeded(seed)
@@ -10,17 +10,17 @@ pub fn Net.new(seed: u64) -> Net {
         let std_dev = (2.0 / rows.to_f32()).sqrt()
         let w = Vec.with_capacity<f32>(rows * cols)
         for _ in 0..rows * cols { w.push(rng.normal_f32() * std_dev) }
-        net.shapes.push(Shape { n: 1, h: 1, w: rows, c: cols })
+        net.shapes.push(hema.Shape { n: 1, h: 1, w: rows, c: cols })
         net.params.push(move w)
-        net.shapes.push(Shape { n: 1, h: 1, w: 1, c: cols })
+        net.shapes.push(hema.Shape { n: 1, h: 1, w: 1, c: cols })
         net.params.push(Vec.filled<f32>(cols, 0.0))
     }
     net
 }
 
 /// Records the forward pass; returns the logits and the parameter variables.
-pub fn Net.forward(net: Net, mut t: Tape, x: Var) -> (Var, Vec<Var>) needs { std.tasks.Tasks } {
-    let p: Vec<Var> = []
+pub fn Net.forward(net: Net, mut t: hema.Tape, x: hema.Var) -> (hema.Var, Vec<hema.Var>) needs { std.tasks.Tasks } {
+    let p: Vec<hema.Var> = []
     for i in 0..net.params.len() { p.push(t.leaf(net.shapes[i], net.params[i].clone())) }
     let a = t.pool(t.relu(t.conv(x, p[0], p[1], 3)))
     let b = t.pool(t.relu(t.conv(a, p[2], p[3], 3)))
@@ -29,7 +29,7 @@ pub fn Net.forward(net: Net, mut t: Tape, x: Var) -> (Var, Vec<Var>) needs { std
 
 pub struct Adam { rate: f32 = 0.002, step: u64 = 0, m: Vec<Vec<f32>> = [], v: Vec<Vec<f32>> = [] }
 
-pub fn Adam.update(mut o: Adam, mut net: Net, t: Tape, vars: [Var]) {
+pub fn Adam.update(mut o: Adam, mut net: Net, t: hema.Tape, vars: [hema.Var]) {
     if o.m.is_empty() {
         for p in net.params { o.m.push(Vec.filled<f32>(p.len(), 0.0)); o.v.push(Vec.filled<f32>(p.len(), 0.0)) }
     }

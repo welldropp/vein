@@ -1,0 +1,9 @@
+/// `hema`: tensors, the autograd tape, matrix multiply and the sequential model.
+/// Pure Blood: no host access and no C code. Callers provide the task pool.
+Package {
+    name: "hema"
+    src: "."
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "hema.io" }]
+}

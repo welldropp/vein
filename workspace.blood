@@ -1,1 +1,4 @@
-Workspace { members: ["app", "image", "jpg"] }
+Workspace {
+    toolchain: "0.0.28"
+    members: ["app", "image", "jpg", "core", "io", "sdk/cabi", "sdk/native", "sdk/wasm"]
+}

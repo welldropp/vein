@@ -1,0 +1,84 @@
+/// What the exported C functions do. A Blood library build exports only its own package's
+/// functions, so `sdk/native` and `sdk/wasm` each list their exports and call into this file.
+///
+/// Status codes start at 1 on purpose. When Blood code traps, the C wrapper returns 0, so 0 can
+/// never mean success. `sdk/include/hema.h` documents the same table; change both together.
+namespace hema.cabi
+
+pub const TRAPPED: i32 = 0
+pub const OK: i32 = 1
+pub const E_ARGUMENT: i32 = -1
+pub const E_HANDLE: i32 = -2
+pub const E_BUFFER: i32 = -3
+pub const E_GRAPH: i32 = -4
+pub const E_SHAPE: i32 = -5
+pub const E_TENSOR: i32 = -6
+pub const E_WEIGHTS: i32 = -7
+pub const E_IMAGE: i32 = -8
+pub const E_UNSUPPORTED: i32 = -9
+pub const E_LIMIT: i32 = -10
+
+/// 0.1. Bump the low half for additions and the high half for anything that breaks a caller.
+pub const ABI_VERSION: u32 = 0x0000_0001
+
+/// One call may process at most this many input values (1 GiB of `f32`).
+priv const MAX_VALUES: u64 = 1 << 28
+
+priv fn load_status(e: hema.Error) -> i32 {
+    match e {
+        .BadGraph => E_GRAPH,
+        .BadShape => E_SHAPE,
+        .MissingTensor => E_TENSOR,
+        .BadWeights => E_WEIGHTS,
+    }
+}
+
+pub fn model_load(file: [u8], mut model: u64) -> i32 needs { hema.CustomBlock } {
+    model = 0
+    let loaded: Result<hema.Sequential, hema.Error> = try { hema.Sequential.load(file)? }
+    match move loaded {
+        .Ok(net) => match std.hot.try_box_new_shared<hema.Sequential>(move net) {
+            .Ok(h) => { model = h; OK }
+            .Err(_) => E_LIMIT,
+        },
+        .Err(e) => load_status(e),
+    }
+}
+
+/// Writes input height, width, channels, then output height, width, channels.
+pub fn model_shape(model: u64, mut dims: [u32]) -> i32 {
+    if dims.len() < 6 { return E_BUFFER }
+    let got = std.hot.try_with_box<hema.Sequential, [u64; 6]>(model, |m: hema.Sequential| -> [u64; 6] {
+        [m.input.h, m.input.w, m.input.c, m.output.h, m.output.w, m.output.c]
+    })
+    let .Some(d) = got else { return E_HANDLE }
+    for i in 0..6 { dims[i] = d[i].to_u32() }
+    OK
+}
+
+/// `room` is the caller's output capacity in values.
+priv fn run(m: hema.Sequential, input: [f32], n: u64, room: u64) -> Result<Vec<f32>, i32> needs { std.tasks.Tasks, hema.CustomBlock } {
+    let each = m.input.len()
+    if n == 0 || n > MAX_VALUES / each || input.len() != n * each { return .Err(E_ARGUMENT) }
+    if room / m.output.len() < n { return .Err(E_BUFFER) }
+    .Ok(m.predict(n, input.to_vec()))
+}
+
+pub fn model_run(model: u64, input: [f32], batch: u32, mut output: [f32]) -> i32 needs { std.tasks.Tasks, hema.CustomBlock } {
+    let room = output.len()
+    let got = std.hot.try_with_box<hema.Sequential, Result<Vec<f32>, i32>>(model, |m: hema.Sequential| -> Result<Vec<f32>, i32> {
+        run(m, input, batch.to_u64(), room)
+    })
+    let .Some(result) = got else { return E_HANDLE }
+    match result {
+        .Ok(values) => {
+            for i in 0..values.len() { output[i] = values[i] }
+            OK
+        }
+        .Err(status) => status,
+    }
+}
+
+pub fn model_free(model: u64) -> i32 {
+    if std.hot.try_box_drop<hema.Sequential>(model) { OK } else { E_HANDLE }
+}

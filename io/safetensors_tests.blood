@@ -1,0 +1,56 @@
+namespace hema.io
+
+priv fn file(header: str, data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let h: [u8] = header
+    out.push_u32_le(h.len().to_u32())
+    out.push_u32_le(0)
+    for b in h { out.push(b) }
+    for b in data { out.push(b) }
+    out
+}
+
+priv fn refusal(bytes: [u8]) -> Option<Error> {
+    match try { parse(bytes)? } { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+test "reads F32, F16 and BF16 with metadata" {
+    let f = file(r#"{"__metadata__":{"k":"v"},"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]},"b":{"dtype":"F16","shape":[2],"data_offsets":[4,8]},"c":{"dtype":"BF16","shape":[1],"data_offsets":[8,10]}}"#,
+        [0, 0, 0xc0, 0x3f, 0, 0x3e, 0, 0xc0, 0xc0, 0x3f])
+    let s = parse(f)?
+    assert s.metadata("k") == .Some("v")
+    assert s.entries.len() == 3
+    let a = s.to_f32(f, s.find("a") ?? 9)?
+    let b = s.to_f32(f, s.find("b") ?? 9)?
+    let c = s.to_f32(f, s.find("c") ?? 9)?
+    assert a[0] == 1.5 && b[0] == 1.5 && b[1] == -2.0 && c[0] == 1.5
+    assert s.find("missing") is .None
+}
+
+test "refuses short, oversized and inconsistent files" {
+    assert refusal([1, 2, 3]) == .Some(.Truncated)
+    assert refusal([255, 0, 0, 0, 0, 0, 0, 0, '{']) == .Some(.Truncated)
+    assert refusal([255, 255, 255, 255, 255, 255, 255, 255, '{']) == .Some(.BadHeader)
+    assert refusal(file("nope", [])) == .Some(.BadHeader)
+    // Shape says 8 bytes, offsets say 4.
+    assert refusal(file(r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,4]}}"#, [0, 0, 0, 0])) == .Some(.BadTensor)
+    // Element count overflows u64.
+    assert refusal(file(r#"{"a":{"dtype":"F32","shape":[4294967296,4294967296],"data_offsets":[0,4]}}"#, [0, 0, 0, 0])) == .Some(.BadTensor)
+    // Data ends before the last tensor does.
+    assert refusal(file(r#"{"a":{"dtype":"F32","shape":[1],"data_offsets":[0,4]}}"#, [0, 0])) == .Some(.Truncated)
+    // A gap, then an overlap.
+    assert refusal(file(r#"{"a":{"dtype":"U8","shape":[1],"data_offsets":[1,2]}}"#, [0, 0])) == .Some(.BadTensor)
+    assert refusal(file(r#"{"a":{"dtype":"U8","shape":[2],"data_offsets":[0,2]},"b":{"dtype":"U8","shape":[2],"data_offsets":[1,3]}}"#, [0, 0, 0])) == .Some(.BadTensor)
+    assert refusal(file(r#"{"a":{"dtype":"Q9","shape":[1],"data_offsets":[0,1]}}"#, [0])) == .Some(.UnsupportedDtype)
+}
+
+test "never traps on damaged files" (seed: u64) {
+    let good = file(r#"{"a":{"dtype":"F32","shape":[2],"data_offsets":[0,8]}}"#, [0, 0, 0, 0, 0, 0, 0, 0])
+    let rng = std.rand.seeded(seed)
+    for _ in 0..200 {
+        let bad = good.clone()
+        for _ in 0..3 { bad[rng.next() % bad.len()] = (rng.next() & 255).to_u8() }
+        let _ = refusal(bad)
+    }
+    assert refusal(good) is .None
+}

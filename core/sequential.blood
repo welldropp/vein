@@ -1,0 +1,64 @@
+/// A sequential network described by a closed `Layer` enum and run on the autograd tape.
+///
+/// Blood has no trait objects and a stored function cannot use the task pool, so a network that is
+/// only known at run time is a `Vec<Layer>`. Your own architecture plugs in through the
+/// `CustomBlock` service: a block builds its output from tape operations, so its gradients come
+/// from the tape and need no hand-written backward pass.
+namespace hema
+
+@derive(Copy, Eq, Show)
+pub enum Error { BadGraph, BadShape, MissingTensor, BadWeights }
+
+pub enum Layer {
+    /// Same-padded, stride 1, odd `k`. `w` and `b` index `Sequential.params`.
+    Conv2d { k: u64, w: u64, b: u64 },
+    Relu,
+    MaxPool2,
+    Linear { w: u64, b: u64 },
+    /// Handled by the `CustomBlock` layer in scope. `params` index `Sequential.params`.
+    Custom { id: u32, params: Vec<u64> },
+}
+
+/// The hook for your own blocks. Write a `layer` for it and `provide` that layer at the root.
+pub service CustomBlock {
+    /// The output shape for one input shape, or `None` if this block refuses it.
+    fn shape(id: u32, input: Shape, params: [Shape]) -> Option<Shape>
+    /// Records the block on `t`.
+    fn forward(id: u32, mut t: Tape, x: Var, params: [Var]) -> Var
+}
+
+/// The default: refuses every custom block, so `Sequential.load` fails cleanly.
+pub layer NoCustom: CustomBlock {
+    fn shape(_id: u32, _input: Shape, _params: [Shape]) -> Option<Shape> { .None }
+    fn forward(_id: u32, mut _t: Tape, x: Var, _params: [Var]) -> Var { x }
+}
+
+pub struct Sequential {
+    pub input: Shape
+    pub output: Shape
+    pub layers: Vec<Layer>
+    pub shapes: Vec<Shape>
+    pub params: Vec<Vec<f32>>
+}
+
+/// Records the whole network on `t`; returns the output and one variable per parameter.
+/// `x` must have shape `[n, input.h, input.w, input.c]`.
+pub fn Sequential.forward(net: Sequential, mut t: Tape, x: Var) -> (Var, Vec<Var>) needs { std.tasks.Tasks, CustomBlock } {
+    let p: Vec<Var> = []
+    for i in 0..net.params.len() { p.push(t.leaf(net.shapes[i], net.params[i].clone())) }
+    let at = x
+    for layer in net.layers {
+        at = match layer {
+            .Conv2d { k, w, b } => t.conv(at, p[w], p[b], k),
+            .Relu => t.relu(at),
+            .MaxPool2 => t.pool(at),
+            .Linear { w, b } => t.dense(at, p[w], p[b]),
+            .Custom { id, params } => {
+                let mine: Vec<Var> = []
+                for i in params { mine.push(p[i]) }
+                CustomBlock.forward(id, mut t, at, mine)
+            }
+        }
+    }
+    (at, move p)
+}

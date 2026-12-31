@@ -1,0 +1,149 @@
+/// Safetensors reader. `parse` validates the whole header first; after that, tensor bytes are
+/// borrowed from the caller's buffer and are copied only when they are converted to `f32`.
+///
+/// Layout: `u64` little-endian header length, a JSON header, then the tensor data.
+namespace hema.io
+
+pub const MAX_HEADER_BYTES: u64 = 100_000_000
+
+@derive(Copy, Eq, Show)
+pub enum Error { Truncated, BadHeader, BadTensor, UnsupportedDtype, NotFound }
+
+/// `Bf16` can be read (it widens to `f32`), although Blood has no `bfloat16` type to compute in.
+@derive(Copy, Eq, Show)
+pub enum Dtype { F32, F16, Bf16, Other }
+
+pub struct Entry { pub name: str, pub dtype: Dtype, pub shape: Vec<u64>, pub begin: u64, pub end: u64 }
+
+pub struct Safetensors { pub entries: Vec<Entry>, pub meta: Vec<(str, str)>, pub data_at: u64 }
+
+/// Bytes per element; 0 for a dtype this reader does not know.
+priv fn width(dtype: str) -> u64 {
+    match dtype {
+        "BOOL" | "U8" | "I8" | "F8_E4M3" | "F8_E5M2" => 1,
+        "U16" | "I16" | "F16" | "BF16" => 2,
+        "U32" | "I32" | "F32" => 4,
+        "U64" | "I64" | "F64" | "C64" => 8,
+        _ => 0,
+    }
+}
+
+priv fn dtype_of(name: str) -> Dtype {
+    match name { "F32" => .F32, "F16" => .F16, "BF16" => .Bf16, _ => .Other }
+}
+
+/// `shape` product times `size`, or `None` if it does not fit in a `u64`.
+priv fn byte_len(shape: [u64], size: u64) -> Option<u64> {
+    let total = size
+    for d in shape {
+        if d != 0 && total > std.u64.MAX / d { return .None }
+        total = total * d
+    }
+    .Some(total)
+}
+
+priv fn read_entry(name: str, v: std.json.Value) -> Entry fails { Error } {
+    let .Some(dv) = v.get_view("dtype") else { fail Error.BadHeader }
+    let .Some(dtype) = dv.as_str() else { fail Error.BadHeader }
+    let .Some(sv) = v.get_view("shape") else { fail Error.BadHeader }
+    let .Some(ov) = v.get_view("data_offsets") else { fail Error.BadHeader }
+    if !sv.is_array() || !ov.is_array() || ov.len() != 2 || sv.len() > 16 { fail Error.BadHeader }
+    let shape: Vec<u64> = []
+    for i in 0..sv.len() {
+        let .Some(dv2) = sv.at_view(i) else { fail Error.BadHeader }
+        let .Some(d) = dv2.as_u64() else { fail Error.BadHeader }
+        shape.push(d)
+    }
+    let .Some(bv) = ov.at_view(0) else { fail Error.BadHeader }
+    let .Some(ev) = ov.at_view(1) else { fail Error.BadHeader }
+    let .Some(begin) = bv.as_u64() else { fail Error.BadHeader }
+    let .Some(end) = ev.as_u64() else { fail Error.BadHeader }
+    if end < begin { fail Error.BadTensor }
+    let size = width(dtype)
+    if size == 0 { fail Error.UnsupportedDtype }
+    let .Some(want) = byte_len(shape, size) else { fail Error.BadTensor }
+    if want != end - begin { fail Error.BadTensor }
+    Entry { name: name.clone(), dtype: dtype_of(dtype), shape: move shape, begin, end }
+}
+
+/// Reads and validates the header. Tensors must cover the data section with no gap or overlap.
+pub fn parse(bytes: [u8]) -> Safetensors fails { Error } {
+    if bytes.len() < 8 { fail Error.Truncated }
+    let n = std.bytes.load_u64_le(bytes, 0)
+    if n > MAX_HEADER_BYTES { fail Error.BadHeader }
+    if n > bytes.len() - 8 { fail Error.Truncated }
+    let root = std.json.Value.parse_bytes(bytes[8..8 + n]) catch { _ => fail Error.BadHeader }
+    let entries: Vec<Entry> = []
+    let meta: Vec<(str, str)> = []
+    match root {
+        .Object { keys, values } => {
+            for i in 0..keys.len() {
+                if keys[i] == "__metadata__" {
+                    match values[i] {
+                        .Object { keys: mk, values: mv } => {
+                            for j in 0..mk.len() {
+                                let .Some(text) = mv[j].as_str() else { fail Error.BadHeader }
+                                meta.push((mk[j].clone(), move text))
+                            }
+                        }
+                        _ => { fail Error.BadHeader }
+                    }
+                } else {
+                    entries.push(read_entry(keys[i], values[i])?)
+                }
+            }
+        }
+        _ => { fail Error.BadHeader }
+    }
+    let spans: Vec<(u64, u64)> = []
+    for e in entries { spans.push((e.begin, e.end)) }
+    std.slice.sort_by(mut spans, { (a: (u64, u64), b: (u64, u64)) -> Ordering =>
+        if a.0 == b.0 { a.1.cmp(b.1) } else { a.0.cmp(b.0) }
+    })
+    let at: u64 = 0
+    for s in spans {
+        if s.0 != at { fail Error.BadTensor }
+        at = s.1
+    }
+    if at < bytes.len() - 8 - n { fail Error.BadTensor }
+    if at > bytes.len() - 8 - n { fail Error.Truncated }
+    Safetensors { entries: move entries, meta: move meta, data_at: 8 + n }
+}
+
+pub fn Safetensors.find(s: Safetensors, name: str) -> Option<u64> {
+    for i in 0..s.entries.len() { if s.entries[i].name == name { return .Some(i) } }
+    .None
+}
+
+pub fn Safetensors.metadata(s: Safetensors, key: str) -> Option<str> {
+    for i in 0..s.meta.len() { if s.meta[i].0 == key { return .Some(s.meta[i].1.clone()) } }
+    .None
+}
+
+/// The raw bytes of tensor `i`, borrowed from `bytes` (the buffer that was parsed).
+pub fn Safetensors.raw(s: Safetensors, bytes: [u8], i: u64) -> [u8] from { bytes } {
+    bytes[s.data_at + s.entries[i].begin..s.data_at + s.entries[i].end]
+}
+
+/// Tensor `i` as `f32`, widening `F16` and `BF16` exactly.
+pub fn Safetensors.to_f32(s: Safetensors, bytes: [u8], i: u64) -> Vec<f32> fails { Error } {
+    let src = s.raw(bytes, i)
+    match s.entries[i].dtype {
+        .F32 => {
+            let out = Vec.with_capacity<f32>(src.len() / 4)
+            for k in 0..src.len() / 4 { out.push(std.f32.from_bits(std.bytes.load_u32_le(src, k * 4))) }
+            out
+        }
+        .F16 => {
+            let out = Vec.with_capacity<f32>(src.len() / 2)
+            for k in 0..src.len() / 2 { out.push(std.f16.to_f32(std.f16.from_bits(std.bytes.load_u16_le(src, k * 2)))) }
+            out
+        }
+        .Bf16 => {
+            let out = Vec.with_capacity<f32>(src.len() / 2)
+            for k in 0..src.len() / 2 { out.push(std.f32.from_bits(std.bytes.load_u16_le(src, k * 2).to_u32() << 16)) }
+            out
+        }
+        .Other => { fail Error.UnsupportedDtype }
+    }
+}

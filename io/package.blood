@@ -1,0 +1,6 @@
+/// `hema.io`: bounds-checked model file readers. Pure Blood, no host access, no C code.
+Package {
+    name: "hema.io"
+    src: "."
+    caps: []
+}

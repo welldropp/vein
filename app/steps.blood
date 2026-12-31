@@ -14,9 +14,9 @@ pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
         let h0 = std.perf.heap_allocs()
         let y0 = std.perf.heap_bytes()
         for _ in 0..reps {
-            let t = vis.Tape.new()
+            let t = hema.Tape.new()
             let t0 = std.perf.now_ns()
-            let i = t.leaf(vis.Shape { n: 64, h: 28, w: 28, c: 1 }, x.clone())
+            let i = t.leaf(hema.Shape { n: 64, h: 28, w: 28, c: 1 }, x.clone())
             let (logits, vars) = net.forward(mut t, i)
             let loss = t.cross_entropy(logits, labels)
             let t1 = std.perf.now_ns()

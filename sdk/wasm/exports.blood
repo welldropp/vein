@@ -1,0 +1,26 @@
+/// Exports of `hema.wasm`: the model functions only. The image codecs would add about 900 KB, and
+/// browsers and Node.js can already decode images.
+///
+/// To ship your own architecture, replace both uses of `hema.NoCustom` with the `CustomBlock`
+/// layer you wrote.
+namespace hema.wasm
+
+@export("hema_abi_version")
+pub fn c_abi_version() -> u32 { hema.cabi.ABI_VERSION }
+
+@export("hema_model_load")
+pub fn c_model_load(file: [u8], mut model: u64) -> i32 {
+    provide { hema.NoCustom } { hema.cabi.model_load(file, mut model) }
+}
+
+/// Writes input height, width, channels, then output height, width, channels.
+@export("hema_model_shape")
+pub fn c_model_shape(model: u64, mut dims: [u32]) -> i32 { hema.cabi.model_shape(model, mut dims) }
+
+@export("hema_model_run")
+pub fn c_model_run(model: u64, input: [f32], batch: u32, mut output: [f32]) -> i32 {
+    provide { std.tasks.PoolTasks, hema.NoCustom } { hema.cabi.model_run(model, input, batch, mut output) }
+}
+
+@export("hema_model_free")
+pub fn c_model_free(model: u64) -> i32 { hema.cabi.model_free(model) }

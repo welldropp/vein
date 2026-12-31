@@ -1,0 +1,12 @@
+/build/
+/data/
+/vis
+/predict
+*.wasm
+*.so
+*.dylib
+*.dll
+.blood/
+__pycache__/
+.pytest_cache/
+*.egg-info/
