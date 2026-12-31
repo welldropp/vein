@@ -59,6 +59,10 @@ priv fn apply(op: u32, im: vein.cv.Frame, a: [f64], mut f: vein.cv.Frame) fails 
             let m = vein.cv.Matrix { m: [a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]] }
             vein.cv.warp(im, m, a[9].to_u64(), a[10].to_u64(), if a[11] == 0.0 { .Nearest } else { .Bilinear }, a[12].to_u8(), mut f)?
         }
+        10 => {
+            let r = vein.cv.Resizer.new()
+            r.run(im, a[0].to_u64(), a[1].to_u64(), if a[2] == 0.0 { .Bilinear } else { .Bicubic }, mut f)?
+        }
         _ => fail vein.cv.Error.BadSize,
     }
 }
@@ -117,4 +121,33 @@ pub fn p_nms(boxes: [f32], scores: [f32], threshold: f32, mut keep: [u64]) -> i6
     if r is .Err(_) || kept.len() > keep.len() { return -1 }
     for i in 0..kept.len() { keep[i] = kept[i] }
     kept.len().to_i64()
+}
+
+/// Heap allocations per frame when two encoded pictures alternate, after a warm-up. `out` gets the
+/// count for decoding alone, then for decoding and preparing a 224 x 224 input.
+@export("probe_frame_allocs")
+pub fn p_frame_allocs(a: [u8], b: [u8], rounds: u32, mut out: [f64]) -> i32 {
+    let r: Result<(), image.Error> = try {
+        let rgba: Vec<u8> = []
+        let made: Result<vein.cv.Preprocess, vein.cv.Error> = try { vein.cv.Preprocess.parse("resize 256;crop 224 224")? }
+        let .Ok(prep) = move made else { return -1 }
+        let input: Vec<f32> = []
+        for _ in 0..224 * 224 * 3 { input.push(0.0) }
+        for both in 0u64..2 {
+            let before: u64 = 0
+            for i in 0..rounds + 2 {
+                if i == 2 { before = std.perf.heap_allocs() }
+                for file in [a, b] {
+                    rgba.clear()
+                    let h = image.decode_into(file, image.Caps.default(), mut rgba)?
+                    if both == 1 {
+                        let p: Result<vein.cv.Placement, vein.cv.Error> = try { prep.run(rgba, h.w.to_u64(), h.h.to_u64(), 4, 224, 224, 3, mut input)? }
+                        if p is .Err(_) { return -1 }
+                    }
+                }
+            }
+            out[both] = (std.perf.heap_allocs() - before).to_f64() / (2 * rounds).to_f64()
+        }
+    }
+    if r is .Ok(_) { 1 } else { -1 }
 }

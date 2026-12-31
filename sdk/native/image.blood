@@ -41,3 +41,27 @@ pub fn c_image_decode(file: [u8], width: u32, height: u32, mut rgba: [u8]) -> i3
         .Err(e) => image_status(e),
     }
 }
+
+/// Decodes `file` and prepares it as the model file's `vein.pre` says.
+@export("vein_model_prepare")
+pub fn c_model_prepare(model: u64, file: [u8], mut input: [f32]) -> i32 {
+    let heme = std.hot.try_with_box<HemeModel, (vein.Shape, str)>(model, |m: HemeModel| -> (vein.Shape, str) { (m.net.input(), m.net.pre.clone()) })
+    let got = if heme is .Some(_) { move heme } else {
+        std.hot.try_with_box<vein.Infer, (vein.Shape, str)>(model, |m: vein.Infer| -> (vein.Shape, str) { (m.input, m.pre.clone()) })
+    }
+    let .Some((want, steps)) = move got else { return vein.cabi.E_HANDLE }
+    if steps.len() == 0 { return vein.cabi.E_GRAPH }
+    if input.len() < want.len() { return vein.cabi.E_BUFFER }
+    let parsed: Result<vein.cv.Preprocess, vein.cv.Error> = try { vein.cv.Preprocess.parse(steps)? }
+    let .Ok(p) = move parsed else { return vein.cabi.E_GRAPH }
+    let decoded: Result<image.Image, image.Error> = try { image.decode(file, image.Caps.default())? }
+    let picture = match move decoded { .Ok(d) => move d, .Err(e) => { return image_status(e) } }
+    let done: Result<vein.cv.Placement, vein.cv.Error> = try {
+        p.run(picture.pixels, picture.w.to_u64(), picture.h.to_u64(), 4, want.w, want.h, want.c, mut input[0..want.len()])?
+    }
+    match done {
+        .Ok(_) => vein.cabi.OK,
+        .Err(.BadSteps) => vein.cabi.E_GRAPH,
+        .Err(_) => vein.cabi.E_LIMIT,
+    }
+}

@@ -1,0 +1,212 @@
+/// Turns a picture into a network's input, following the steps written in the model file.
+///
+/// `vein.pre` lists the steps, separated by `;`, in the order they run:
+///   resize 256            shorter side to 256, longer side in proportion (torchvision's `Resize(256)`)
+///   resize 224 224        height and width exactly; add `bicubic` for the other filter
+///   letterbox 640 640 114 fits the whole picture inside, centred on a background of 114
+///   crop 224 224          the middle; a smaller picture gets a black border (`CenterCrop`)
+///   bgr                   channels in blue, green, red order
+///   mean 0.485 0.456 0.406
+///   std 0.229 0.224 0.225
+/// Values are divided by 255 first, then have the mean taken away and are divided by `std`.
+namespace vein.cv
+
+@derive(Copy)
+priv enum Step {
+    Shorter { size: u64, how: Filter },
+    Exact { w: u64, h: u64, how: Filter },
+    Letterbox { w: u64, h: u64, fill: u8, how: Filter },
+    Crop { w: u64, h: u64 },
+}
+
+/// Where the picture ended up: input `x` = `x * scale_x + left`, and the same for `y`. A detector's
+/// boxes go back to the picture with `unplace`.
+@derive(Copy, Show)
+pub struct Placement { pub scale_x: f64, pub scale_y: f64, pub left: f64, pub top: f64 }
+
+pub fn Placement.unplace(p: Placement, b: Box2) -> Box2 {
+    Box2 {
+        x0: ((b.x0.to_f64() - p.left) / p.scale_x).to_f32(), y0: ((b.y0.to_f64() - p.top) / p.scale_y).to_f32(),
+        x1: ((b.x1.to_f64() - p.left) / p.scale_x).to_f32(), y1: ((b.y1.to_f64() - p.top) / p.scale_y).to_f32(),
+    }
+}
+
+pub struct Preprocess {
+    priv steps: Vec<Step>, priv bgr: bool, priv mean: [f32; 3], priv spread: [f32; 3],
+    priv resizer: Resizer, priv a: Frame, priv b: Frame,
+}
+
+/// More steps than this can only come from a damaged file.
+priv const MAX_STEPS: u64 = 16
+
+priv fn whole(words: Vec<str>, i: u64) -> u64 fails { Error } {
+    if i >= words.len() { fail Error.BadSteps }
+    let n = std.num.parse_u64(words[i]) catch { _ => fail Error.BadSteps }
+    if n == 0 || n > MAX_SIDE { fail Error.BadSteps }
+    n
+}
+
+/// One value for every channel, or three.
+priv fn triple(words: Vec<str>) -> [f32; 3] fails { Error } {
+    if words.len() != 2 && words.len() != 4 { fail Error.BadSteps }
+    let out = [0.0f32; 3]
+    for i in 0..3 {
+        let v = std.num.parse_f32(words[if words.len() == 2 { 1 } else { i + 1 }]) catch { _ => fail Error.BadSteps }
+        if !v.is_finite() { fail Error.BadSteps }
+        out[i] = v
+    }
+    out
+}
+
+/// Reads the steps. Anything unknown, repeated without meaning or out of range is an error.
+pub fn Preprocess.parse(text: str) -> Preprocess fails { Error } {
+    let p = Preprocess { steps: [], bgr: false, mean: [0.0; 3], spread: [1.0; 3], resizer: Resizer.new(), a: Frame.new(), b: Frame.new() }
+    let phrases = std.text.split(text, ";")
+    if phrases.len() > MAX_STEPS { fail Error.BadSteps }
+    for i in 0..phrases.len() {
+        let words = std.text.split_whitespace(phrases[i])
+        if words.len() == 0 {
+            if phrases.len() == 1 { return p }
+            fail Error.BadSteps
+        }
+        let op = words[0].clone()
+        let how: Filter = .Bilinear
+        if op == "resize" || op == "letterbox" {
+            let end = words[words.len() - 1].clone()
+            if end == "bicubic" { how = .Bicubic }
+            if end == "bicubic" || end == "bilinear" { words.truncate(words.len() - 1) }
+        }
+        let n = words.len()
+        match op {
+            "resize" => {
+                if n == 2 { p.steps.push(.Shorter { size: whole(words, 1)?, how }) }
+                else if n == 3 { p.steps.push(.Exact { h: whole(words, 1)?, w: whole(words, 2)?, how }) }
+                else { fail Error.BadSteps }
+            }
+            "letterbox" => {
+                if n != 4 { fail Error.BadSteps }
+                let fill = std.num.parse_u64(words[3]) catch { _ => fail Error.BadSteps }
+                if fill > 255 { fail Error.BadSteps }
+                p.steps.push(.Letterbox { h: whole(words, 1)?, w: whole(words, 2)?, fill: fill.to_u8(), how })
+            }
+            "crop" => {
+                if n != 3 { fail Error.BadSteps }
+                p.steps.push(.Crop { h: whole(words, 1)?, w: whole(words, 2)? })
+            }
+            "bgr" => {
+                if n != 1 || p.bgr { fail Error.BadSteps }
+                p.bgr = true
+            }
+            "mean" => { p.mean = triple(words)? }
+            "std" => {
+                p.spread = triple(words)?
+                for v in p.spread { if !(v > 0.0) { fail Error.BadSteps } }
+            }
+            _ => fail Error.BadSteps,
+        }
+    }
+    p
+}
+
+/// Keeps `RGB` of `RGB` or `RGBA` pixels, or makes them grey, as Pillow's `convert` does.
+@overflow(wrap)
+priv fn convert(src: [u8], c: u64, gray: bool, mut to: [u8]) {
+    let n = src.len() / c
+    for i in 0..n {
+        let (r, g, b) = (src[i * c], src[i * c + 1], src[i * c + 2])
+        if gray {
+            to[i] = ((r.to_u32() * 19595 + g.to_u32() * 38470 + b.to_u32() * 7471 + 32768) >> 16).to_u8()
+        } else {
+            to[i * 3] = r
+            to[i * 3 + 1] = g
+            to[i * 3 + 2] = b
+        }
+    }
+}
+
+/// Copies `src` into a `w` x `h` frame filled with `fill`, its corner at (`x`, `y`). Parts outside
+/// are cut off.
+priv fn paste(src: Frame, x: i64, y: i64, w: u64, h: u64, fill: u8, mut out: Frame) fails { Error } {
+    out.fit(w, h, src.c)?
+    for v in mut out.data { v = fill }
+    let from_x = if x < 0 { (-x).to_u64() } else { 0 }
+    let to_x = if x > 0 { x.to_u64() } else { 0 }
+    if from_x >= src.w || to_x >= w { return }
+    let n = std.num.min(src.w - from_x, w - to_x) * src.c
+    for row in 0..src.h {
+        let at = row.to_i64() + y
+        if at < 0 || at >= h.to_i64() { continue }
+        let from = (row * src.w + from_x) * src.c
+        put(mut out.data, (at.to_u64() * w + to_x) * src.c, src.data[from..from + n])
+    }
+}
+
+/// Prepares one `RGB` or `RGBA` picture, `c` channels of `w` x `h`, as the `out.len()` values of a
+/// network input of `want_w` x `want_h` x `want_c`, where `want_c` is 1 (grey) or 3.
+/// Allocates only for a picture larger than any before it.
+pub fn Preprocess.run(mut p: Preprocess, src: [u8], w: u64, h: u64, c: u64, want_w: u64, want_h: u64, want_c: u64, mut out: [f32]) -> Placement fails { Error } {
+    if (c != 3 && c != 4) || (want_c != 1 && want_c != 3) { fail Error.BadSize }
+    p.a.fit(w, h, want_c)?
+    if src.len() != w * h * c { fail Error.BadBuffer }
+    convert(src, c, want_c == 1, mut p.a.data)
+    let place = Placement { scale_x: 1.0, scale_y: 1.0, left: 0.0, top: 0.0 }
+    for i in 0..p.steps.len() {
+        let (sw, sh) = (p.a.w, p.a.h)
+        match p.steps[i] {
+            .Crop { w: cw, h: ch } => {
+                // torchvision pads a small picture first, then rounds the corner half to even.
+                let x = if sw < cw { ((cw - sw) / 2).to_i64() } else { -middle_of(sw - cw) }
+                let y = if sh < ch { ((ch - sh) / 2).to_i64() } else { -middle_of(sh - ch) }
+                paste(p.a, x, y, cw, ch, 0, mut p.b)?
+                place = Placement { left: place.left + x.to_f64(), top: place.top + y.to_f64(), ..place }
+            }
+            .Letterbox { w: bw, h: bh, fill, how } => {
+                let k = std.f64.min(bw.to_f64() / sw.to_f64(), bh.to_f64() / sh.to_f64())
+                let nw = std.num.clamp((sw.to_f64() * k + 0.5).to_u64(), 1, bw)
+                let nh = std.num.clamp((sh.to_f64() * k + 0.5).to_u64(), 1, bh)
+                p.resizer.run(p.a, nw, nh, how, mut p.b)?
+                std.mem.swap(mut p.a, mut p.b)
+                let x = (bw - nw) / 2
+                let y = (bh - nh) / 2
+                paste(p.a, x.to_i64(), y.to_i64(), bw, bh, fill, mut p.b)?
+                place = scaled(place, sw, sh, nw, nh)
+                place = Placement { left: place.left + x.to_f64(), top: place.top + y.to_f64(), ..place }
+            }
+            .Shorter { size, how } => {
+                let nw = if sw <= sh { size } else { size * sw / sh }
+                let nh = if sw <= sh { size * sh / sw } else { size }
+                if nw > MAX_SIDE || nh > MAX_SIDE { fail Error.BadSize }
+                p.resizer.run(p.a, nw, nh, how, mut p.b)?
+                place = scaled(place, sw, sh, nw, nh)
+            }
+            .Exact { w: nw, h: nh, how } => {
+                p.resizer.run(p.a, nw, nh, how, mut p.b)?
+                place = scaled(place, sw, sh, nw, nh)
+            }
+        }
+        std.mem.swap(mut p.a, mut p.b)
+    }
+    if p.a.w != want_w || p.a.h != want_h { fail Error.BadSteps }
+    if out.len() != p.a.data.len() { fail Error.BadBuffer }
+    for k in 0..want_c {
+        let from = if p.bgr { want_c - 1 - k } else { k }
+        let at = k
+        // 256 possible bytes, so compute each result once.
+        let table = [0.0f32; 256]
+        for v in 0..256 { table[v] = (v.to_f32() / 255.0 - p.mean[k]) / p.spread[k] }
+        for i in 0..want_w * want_h {
+            out[at] = table[p.a.data[i * want_c + from].to_u64()]
+            at += want_c
+        }
+    }
+    place
+}
+
+/// `round(n / 2)` as Python rounds: halves to the even number.
+priv fn middle_of(n: u64) -> i64 { (if n % 4 == 3 { n / 2 + 1 } else { n / 2 }).to_i64() }
+
+priv fn scaled(p: Placement, w: u64, h: u64, nw: u64, nh: u64) -> Placement {
+    let kx = nw.to_f64() / w.to_f64()
+    let ky = nh.to_f64() / h.to_f64()
+    Placement { scale_x: p.scale_x * kx, scale_y: p.scale_y * ky, left: p.left * kx, top: p.top * ky }
+}

@@ -81,9 +81,11 @@ pub struct Model {
     pub reads: Vec<Vec<u64>>
     pub shapes: Vec<Shape>
     pub params: Vec<Vec<f32>>
+    /// How to prepare a picture (`vein.pre`), for `vein.cv.Preprocess.parse`. May be empty.
+    pub pre: str
 }
 
-pub fn Model.new(input: Shape) -> Model { Model { sizes: [input], layers: [], reads: [], shapes: [], params: [] } }
+pub fn Model.new(input: Shape) -> Model { Model { sizes: [input], layers: [], reads: [], shapes: [], params: [], pre: "" } }
 
 pub fn Model.input(m: Model) -> Shape { m.sizes[0] }
 pub fn Model.output(m: Model) -> Shape { m.sizes[m.sizes.len() - 1] }

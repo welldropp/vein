@@ -1,0 +1,163 @@
+/// Resizing that equals Pillow's `Image.resize` byte for byte, which is what torchvision uses for
+/// pictures. Shrinking averages all the pixels it covers.
+namespace vein.cv
+
+@derive(Copy, Eq, Show)
+pub enum Filter { Bilinear, Bicubic }
+
+/// Weights are whole numbers of 2^-22, as in Pillow.
+priv const SHARE: f64 = 4194304.0
+priv const HALF: i32 = 1 << 21
+
+/// Which input pixels make each output pixel, and how much each counts.
+priv struct Span { from: Vec<u64>, count: Vec<u64>, weights: Vec<i32>, exact: Vec<f64>, each: u64, key: (u64, u64, Filter) }
+
+priv fn Span.new() -> Span { Span { from: [], count: [], weights: [], exact: [], each: 0, key: (0, 0, .Bilinear) } }
+
+priv fn Filter.reach(f: Filter) -> f64 { if f == .Bilinear { 1.0 } else { 2.0 } }
+
+priv fn Filter.at(f: Filter, x: f64) -> f64 {
+    let d = x.abs()
+    match f {
+        .Bilinear => if d < 1.0 { 1.0 - d } else { 0.0 },
+        .Bicubic => if d < 1.0 { (1.5 * d - 2.5) * d * d + 1.0 }
+            else if d < 2.0 { ((d - 5.0) * d + 8.0) * d * -0.5 + 2.0 }
+            else { 0.0 },
+    }
+}
+
+priv fn Span.plan(mut s: Span, from: u64, to: u64, how: Filter) {
+    if s.key == (from, to, how) { return }
+    s.key = (from, to, how)
+    let scale = from.to_f64() / to.to_f64()
+    let stretch = if scale < 1.0 { 1.0 } else { scale }
+    let reach = how.reach() * stretch
+    s.each = std.f64.ceil(reach).to_u64() * 2 + 1
+    s.from.clear()
+    s.count.clear()
+    s.weights.clear()
+    for i in 0..to {
+        let middle = (i.to_f64() + 0.5) * scale
+        let low = middle - reach + 0.5
+        let first = if low < 0.0 { 0 } else { low.to_u64() }
+        let end = std.num.min((middle + reach + 0.5).to_u64(), from)
+        let total: f64 = 0.0
+        s.exact.clear()
+        for x in first..end {
+            let v = how.at((x.to_f64() - middle + 0.5) * (1.0 / stretch))
+            s.exact.push(v)
+            total += v
+        }
+        for k in 0..s.each {
+            let v = if k >= s.exact.len() { 0.0 } else if total != 0.0 { s.exact[k] / total } else { s.exact[k] }
+            s.weights.push((if v < 0.0 { v * SHARE - 0.5 } else { v * SHARE + 0.5 }).to_i32())
+        }
+        s.from.push(first)
+        s.count.push(end - first)
+    }
+}
+
+/// Keeps its weights and rows between frames, so a video of one size plans once.
+pub struct Resizer { priv across: Span, priv down: Span, priv middle: Vec<u8>, priv sum: Vec<i32> }
+
+pub fn Resizer.new() -> Resizer { Resizer { across: Span.new(), down: Span.new(), middle: [], sum: [] } }
+
+@inline
+priv fn clip(v: i32) -> u8 {
+    let x = v >> 22
+    (if x < 0 { 0 } else if x > 255 { 255 } else { x }).to_u8()
+}
+
+@overflow(wrap)
+priv fn add_scaled(from: [u8], weight: i32, mut to: [i32]) {
+    if from.len() != to.len() { return }
+    for i in 0..to.len() { to[i] = to[i] + from[i].to_i32() * weight }
+}
+
+@overflow(wrap)
+priv fn resize_row(row: [u8], c: u64, s: Span, mut to: [u8]) {
+    let w = to.len() / c
+    for x in 0..w {
+        let n = s.count[x]
+        let k = s.weights[x * s.each..x * s.each + n]
+        let from = row[s.from[x] * c..(s.from[x] + n) * c]
+        if c == 3 {
+            let (r, g, b) = (HALF, HALF, HALF)
+            for i in 0..n {
+                r = r + from[3 * i].to_i32() * k[i]
+                g = g + from[3 * i + 1].to_i32() * k[i]
+                b = b + from[3 * i + 2].to_i32() * k[i]
+            }
+            to[3 * x] = clip(r)
+            to[3 * x + 1] = clip(g)
+            to[3 * x + 2] = clip(b)
+            continue
+        }
+        for j in 0..c {
+            let v = HALF
+            for i in 0..n { v = v + from[i * c + j].to_i32() * k[i] }
+            to[x * c + j] = clip(v)
+        }
+    }
+}
+
+/// Resizes each row of `src`, `from` bytes long, to `to` bytes.
+priv fn all_rows(src: [u8], from: u64, to: u64, c: u64, s: Span, mut out: [u8]) {
+    for y in 0..src.len() / from { resize_row(src[y * from..(y + 1) * from], c, s, mut out[y * to..(y + 1) * to]) }
+}
+
+/// Mixes rows of `n` bytes. `src` starts at row `first` of the picture.
+priv fn all_columns(src: [u8], first: u64, n: u64, s: Span, mut sum: [i32], mut out: [u8]) {
+    for y in 0..out.len() / n {
+        for i in 0..n { sum[i] = HALF }
+        for i in 0..s.count[y] {
+            let at = (s.from[y] - first + i) * n
+            add_scaled(src[at..at + n], s.weights[y * s.each + i], mut sum)
+        }
+        shrink(sum, mut out[y * n..(y + 1) * n])
+    }
+}
+
+priv fn shrink(sum: [i32], mut to: [u8]) {
+    if sum.len() != to.len() { return }
+    for i in 0..to.len() { to[i] = clip(sum[i]) }
+}
+
+/// Resizes `src` to `w` x `h`. Channels are independent: multiply colours by alpha first if they
+/// must not bleed out of transparent pixels.
+pub fn Resizer.run(mut r: Resizer, src: Frame, w: u64, h: u64, how: Filter, mut out: Frame) fails { Error } {
+    check(src)?
+    out.fit(w, h, src.c)?
+    let c = src.c
+    let from = src.w * c
+    let to = w * c
+    // A direction whose size stays the same is skipped, as in Pillow: its weights change nothing.
+    if src.w == w && src.h == h {
+        put(mut out.data, 0, src.data)
+        return
+    }
+    r.across.plan(src.w, w, how)
+    r.down.plan(src.h, h, how)
+    if src.h == h {
+        all_rows(src.data, from, to, c, r.across, mut out.data)
+        return
+    }
+    grow<i32>(mut r.sum, std.num.max(from, to), 0)
+    if src.w == w {
+        all_columns(src.data, 0, to, r.down, mut r.sum.slice_mut(0, to), mut out.data)
+        return
+    }
+    // The first pass rounds, so the order shows. Pillow 13 starts with the columns when the height
+    // shrinks by more than twice what the width does; before 13 it always started with the rows.
+    if h < src.h && src.h - h > 2 * (if w < src.w { src.w - w } else { 0 }) {
+        grow<u8>(mut r.middle, h * from, 0)
+        all_columns(src.data, 0, from, r.down, mut r.sum.slice_mut(0, from), mut r.middle.slice_mut(0, h * from))
+        all_rows(r.middle[0..h * from], from, to, c, r.across, mut out.data)
+        return
+    }
+    let first = r.down.from[0]
+    let last = r.down.from[h - 1] + r.down.count[h - 1]
+    grow<u8>(mut r.middle, (last - first) * to, 0)
+    all_rows(src.data[first * from..last * from], from, to, c, r.across, mut r.middle.slice_mut(0, (last - first) * to))
+    all_columns(r.middle, first, to, r.down, mut r.sum.slice_mut(0, to), mut out.data)
+}

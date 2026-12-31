@@ -18,8 +18,8 @@ pub const E_IMAGE: i32 = -8
 pub const E_UNSUPPORTED: i32 = -9
 pub const E_LIMIT: i32 = -10
 
-/// 0.2. Bump the low half for additions and the high half for anything that breaks a caller.
-pub const ABI_VERSION: u32 = 0x0000_0002
+/// 0.3. Bump the low half for additions and the high half for anything that breaks a caller.
+pub const ABI_VERSION: u32 = 0x0000_0003
 
 /// One call may process at most this many input values (1 GiB of `f32`).
 priv const MAX_VALUES: u64 = 1 << 28

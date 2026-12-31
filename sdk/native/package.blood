@@ -3,6 +3,6 @@ Package {
     name: "vein.native"
     src: "."
     caps: [.Scheduler]
-    deps: [Dep { name: "vein", caps: [.Scheduler] }, Dep { name: "vein.cabi", caps: [.Scheduler] }, Dep { name: "vein.heme", caps: [.Scheduler] }, Dep { name: "heme" }, Dep { name: "image" }]
+    deps: [Dep { name: "vein", caps: [.Scheduler] }, Dep { name: "vein.cabi", caps: [.Scheduler] }, Dep { name: "vein.heme", caps: [.Scheduler] }, Dep { name: "heme" }, Dep { name: "image" }, Dep { name: "vein.cv" }]
     ffi: Ffi { symbols: ["vein_*"] }
 }

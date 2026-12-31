@@ -20,14 +20,14 @@ from typing import Union
 
 import numpy as np
 
-ABI_VERSION = 0x0000_0002  # VEIN_ABI_VERSION in vein.h
+ABI_VERSION = 0x0000_0003  # VEIN_ABI_VERSION in vein.h
 OK = 1  # 0 means the call trapped, so it is never success
 
 _ERRORS = {
     -1: "a size or count does not fit the model or the limits",
     -2: "the model was freed, or is in use on another thread",
     -3: "output buffer too small",
-    -4: "the vein.input or vein.graph metadata is missing or not understood",
+    -4: "the vein.input, vein.graph or vein.pre metadata is missing or not understood",
     -5: "a tensor's shape does not fit its layer",
     -6: "the graph names a tensor that is not in the file",
     -7: "not a valid safetensors file, or a dtype other than F32, F16 or BF16",
@@ -75,6 +75,7 @@ class Library:
             ("vein_model_shape", i32, [u64, u32p, size]),
             ("vein_model_run", i32, [u64, f32p, size, u32, f32p, size]),
             ("vein_model_free", i32, [u64]),
+            ("vein_model_prepare", i32, [u64, u8p, size, f32p, size]),
             ("vein_image_size", i32, [u8p, size, u32p, u32p]),
             ("vein_image_decode_rgba", i32, [u8p, size, u32, u32, u8p, size]),
             ("blood_last_trap_msg", ct.c_char_p, []),
@@ -156,6 +157,17 @@ class Model:
         out = np.empty((len(x), int(np.prod(self.output_shape))), np.float32)
         with self._lock:
             self._lib._call("vein_model_run", self._handle, _f32(x), x.size, len(x), _f32(out), out.size)
+        return out
+
+    def prepare(self, image: _BytesLike) -> np.ndarray:
+        """Decodes one image file and prepares it as the model file says (``vein.pre``).
+
+        Returns shape ``(1, H, W, C)``, ready for :meth:`run`; ``np.concatenate`` several for a batch.
+        """
+        buf = np.frombuffer(image, np.uint8)
+        out = np.empty((1, *self.input_shape), np.float32)
+        with self._lock:
+            self._lib._call("vein_model_prepare", self._handle, _u8(buf), buf.size, _f32(out), out.size)
         return out
 
     def close(self) -> None:

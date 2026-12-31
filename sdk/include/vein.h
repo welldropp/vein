@@ -22,7 +22,7 @@ extern "C" {
 
 /* The version this header describes: major in the high 16 bits, minor in the low 16. A library
  * works with this header if the majors are equal and its minor is not lower. */
-#define VEIN_ABI_VERSION UINT32_C(0x00000002)
+#define VEIN_ABI_VERSION UINT32_C(0x00000003)
 
 typedef enum vein_status {
     VEIN_TRAPPED = 0,         /* the call was abandoned; see blood_last_trap_msg() */
@@ -30,7 +30,7 @@ typedef enum vein_status {
     VEIN_E_ARGUMENT = -1,     /* a size or count does not fit the model or the limits */
     VEIN_E_HANDLE = -2,       /* unknown or freed model, or one in use on another thread */
     VEIN_E_BUFFER = -3,       /* an output buffer is too small */
-    VEIN_E_GRAPH = -4,        /* vein.input or vein.graph is missing or not understood */
+    VEIN_E_GRAPH = -4,        /* vein.input, vein.graph or vein.pre is missing or not understood */
     VEIN_E_SHAPE = -5,        /* a tensor's shape does not fit its layer */
     VEIN_E_TENSOR = -6,       /* the graph names a tensor that is not in the file */
     VEIN_E_WEIGHTS = -7,      /* not a valid safetensors file, or not F32, F16 or BF16 */
@@ -88,6 +88,13 @@ int32_t vein_image_size(const uint8_t *file, size_t file_len, uint32_t *width, u
  * resized to width x height with bilinear filtering. `rgba` needs width * height * 4 bytes. */
 int32_t vein_image_decode_rgba(const uint8_t *file, size_t file_len, uint32_t width,
                                uint32_t height, uint8_t *rgba, size_t rgba_len);
+
+/* Decodes one image file and prepares it as the model file's vein.pre entry says: resize, crop,
+ * colour order, mean and std. Writes exactly input height * width * channels floats, one image of
+ * vein_model_run's input. VEIN_E_GRAPH if the entry is missing or does not end at the input size.
+ * Transparency is dropped. Since 0.3. */
+int32_t vein_model_prepare(vein_model model, const uint8_t *file, size_t file_len, float *input,
+                           size_t input_len);
 
 /* ---- From the Blood runtime inside libvein. ---- */
 

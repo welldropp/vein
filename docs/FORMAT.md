@@ -1,6 +1,6 @@
 # Model file format
 
-A Vein model is an ordinary safetensors file with two metadata entries. Tensors keep PyTorch's names and layout, so the file also loads with `load_state_dict`. `export_model` writes these files; you can write one by hand.
+A Vein model is an ordinary safetensors file with two metadata entries, and an optional third. Tensors keep PyTorch's names and layout, so the file also loads with `load_state_dict`. `export_model` writes these files; you can write one by hand.
 
 ```text
 vein.input = "224 224 3"
@@ -40,3 +40,26 @@ vein.graph = "conv2d a.weight a.bias s=2 p=3;batchnorm b.weight b.bias b.running
 | `custom ID P...` | | Handed to `CustomBlock` with those tensors |
 
 `F32`, `F16` and `BF16` tensors are read; all are widened to `f32`. Input and output are NHWC.
+
+## Preparing pictures
+
+`vein.pre` says how a picture becomes the input. `Model.prepare` in Python, `vein_model_prepare` in C and `vein.cv.Preprocess` in Blood run it.
+
+```text
+vein.pre = "resize 256;crop 224 224;mean 0.485 0.456 0.406;std 0.229 0.224 0.225"
+```
+
+| Step | Meaning |
+|---|---|
+| `resize N` | Shorter side to `N`, longer side in proportion, like torchvision's `Resize(N)` |
+| `resize H W` | Exactly this size |
+| `letterbox H W V` | Fits the whole picture inside, centred on a background of value `V` (0 to 255) |
+| `crop H W` | The middle; a smaller picture gets a black border |
+| `bgr` | Channels in blue, green, red order |
+| `mean R G B` `std R G B` | Taken away after dividing by 255, then divided by; one number stands for all channels |
+
+- Steps run in order and must end at the size in `vein.input`.
+- `resize` and `letterbox` average (bilinear). A last word `bicubic` picks the other filter.
+- A one-channel input gets a grey picture. Transparency is dropped.
+- An unknown step or a number out of range is an error when the first picture is prepared.
+- Results equal torchvision on Pillow 13 exactly. Older Pillow versions run the two resize passes in another order for some shapes, which changes some pixels by one level.

@@ -461,11 +461,15 @@ def export_model(
     path: Union[str, os.PathLike],
     *,
     dtype: "torch.dtype | None" = None,
+    preprocess: "str | None" = None,
 ) -> None:
     """Writes ``model`` to a safetensors file that Vein can run.
 
     ``input_shape`` is PyTorch's ``(channels, height, width)``. ``dtype`` may be ``torch.float16``
     or ``torch.bfloat16`` for a file half the size; Vein widens it to float32 when loading.
+    ``preprocess`` holds the steps that turn a picture into the input, such as
+    ``"resize 256;crop 224 224;mean 0.485 0.456 0.406;std 0.229 0.224 0.225"``; ``Model.prepare``
+    runs them. docs/FORMAT.md lists them all.
     """
     from safetensors.torch import save_file
 
@@ -484,4 +488,7 @@ def export_model(
         k: v.detach().to("cpu", dtype if v.is_floating_point() else v.dtype).clone().contiguous()
         for k, v in model.state_dict().items()
     }
-    save_file(tensors, os.fspath(path), metadata={"vein.input": f"{h} {w} {c}", "vein.graph": graph})
+    metadata = {"vein.input": f"{h} {w} {c}", "vein.graph": graph}
+    if preprocess is not None:
+        metadata["vein.pre"] = preprocess
+    save_file(tensors, os.fspath(path), metadata=metadata)

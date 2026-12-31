@@ -102,6 +102,8 @@ priv struct Step {
 pub struct Infer {
     pub input: Shape
     pub output: Shape
+    /// `Model.pre`, kept for whoever prepares the pictures.
+    pub pre: str
     priv steps: Vec<Step>
     priv shapes: Vec<Shape>
     priv params: Vec<Vec<f32>>
@@ -128,7 +130,7 @@ priv fn columns(src: [f32], cols: u64, from: u64, to: u64) -> Vec<f32> {
 }
 
 pub fn Infer.new(move m: Model) -> Infer {
-    let Model { sizes, layers, reads, shapes, params } = move m
+    let Model { sizes, layers, reads, shapes, params, pre } = move m
     let count = sizes.len()
     // The last layer that reads each value. The output is read by the caller.
     let last = Vec.filled<u64>(count, 0)
@@ -219,7 +221,7 @@ pub fn Infer.new(move m: Model) -> Infer {
     }
     Infer {
         input: sizes[0], output: sizes[count - 1], steps: move steps, shapes: move shapes, params: move params,
-        slots: move slots, last: slot_of[count - 1],
+        slots: move slots, last: slot_of[count - 1], pre: move pre,
     }
 }
 

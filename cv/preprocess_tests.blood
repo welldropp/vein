@@ -1,0 +1,60 @@
+namespace vein.cv
+
+test "preparing pictures allocates nothing once the largest was seen" {
+    let big = noisy(121, 83, 4, 1)
+    let small = noisy(64, 90, 4, 2)
+    let p = Preprocess.parse("letterbox 50 60 114;resize 40;crop 32 32;bgr;mean 0.5;std 0.25")?
+    let out: Vec<f32> = []
+    for _ in 0..32 * 32 * 3 { out.push(0.0) }
+    for _ in 0..2 {
+        p.run(big.data, 121, 83, 4, 32, 32, 3, mut out)?
+        p.run(small.data, 64, 90, 4, 32, 32, 3, mut out)?
+    }
+    let before = std.perf.heap_allocs()
+    for _ in 0..5 {
+        p.run(big.data, 121, 83, 4, 32, 32, 3, mut out)?
+        p.run(small.data, 64, 90, 4, 32, 32, 3, mut out)?
+    }
+    assert std.perf.heap_allocs() == before
+    let fresh = Preprocess.parse("letterbox 50 60 114;resize 40;crop 32 32;bgr;mean 0.5;std 0.25")?
+    let again = out.clone()
+    fresh.run(small.data, 64, 90, 4, 32, 32, 3, mut again)?
+    assert out == again
+}
+
+test "a box found in the input goes back to its place in the picture" {
+    let im = noisy(200, 100, 3, 3)
+    let p = Preprocess.parse("letterbox 64 64 0")?
+    let out: Vec<f32> = []
+    for _ in 0..64 * 64 * 3 { out.push(0.0) }
+    let place = p.run(im.data, 200, 100, 3, 64, 64, 3, mut out)?
+    // 200 x 100 becomes 64 x 32, 16 rows down.
+    let b = place.unplace(Box2 { x0: 0.0, y0: 16.0, x1: 32.0, y1: 48.0 })
+    assert b.x0 == 0.0 && b.y0 == 0.0 && b.x1 == 100.0 && b.y1 == 100.0
+}
+
+test "random step text is read or refused, and never traps" {
+    let rng = std.rand.seeded(7)
+    let words = ["resize", "crop", "letterbox", "bgr", "mean", "std", ";", ";", "5", "0", "32768", "32769", "-1", "nan", "1e40", "bicubic", "18446744073709551616", "é"]
+    let out = [0.0f32; 75]
+    let im = noisy(7, 9, 3, 1)
+    let ran: u64 = 0
+    for _ in 0..3000 {
+        let text: str = ""
+        for _ in 0..1 + rng.next() % 7 {
+            text.push(words[rng.next() % 18])
+            text.push(" ")
+        }
+        if rng.next() % 2 == 0 { text.push("; resize 5 5") }
+        // Huge sizes are legal but slow; reading them is enough.
+        let r: Result<(), Error> = try {
+            let p = Preprocess.parse(text)?
+            if !text.contains("32768") {
+                p.run(im.data, 7, 9, 3, 5, 5, 3, mut out)?
+                ran += 1
+            }
+        }
+        assert r is .Ok(_) || r is .Err(.BadSteps) || r is .Err(.BadSize)
+    }
+    assert ran > 0
+}

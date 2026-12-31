@@ -1,6 +1,6 @@
 /// Builds a `Model` from a safetensors file whose tensors keep their PyTorch names and layout.
 ///
-/// Two metadata entries describe the network, so the same file still loads in PyTorch:
+/// Metadata entries describe the network, so the same file still loads in PyTorch:
 ///   vein.input = "224 224 3"      height width channels
 ///   vein.graph = "conv2d a.weight a.bias s=2 p=3;relu;add @2 @5;..."
 ///
@@ -263,6 +263,7 @@ pub fn Model.load(bytes: [u8]) -> Model needs { CustomBlock } fails { Error } {
     let st = vein.io.parse(bytes) catch { _ => fail Error.BadWeights }
     let .Some(input) = st.metadata("vein.input") else { fail Error.BadGraph }
     let .Some(graph) = st.metadata("vein.graph") else { fail Error.BadGraph }
+    let st_pre = st.metadata("vein.pre")
     let dims = std.text.split_whitespace(input)
     if dims.len() != 3 { fail Error.BadGraph }
     let at = Shape { n: 1, h: number(dims[0])?, w: number(dims[1])?, c: number(dims[2])? }
@@ -275,6 +276,7 @@ pub fn Model.load(bytes: [u8]) -> Model needs { CustomBlock } fails { Error } {
         let layer = l.layer(bytes, s)?
         l.m.push(move layer, s.reads)?
     }
+    if st_pre is .Some(text) { l.m.pre = text }
     let Loader { m, .. } = move l
     m.fold()
     m
