@@ -10,7 +10,7 @@ Every test also passes on GitHub's Linux machines, except the two that need down
 
 | Works | Proof |
 |---|---|
-| Vein's 585 Blood tests: image codecs (471), vision, engines, model reader, trainer, reference networks, command line, custom block gradients | `blood test` (also runs Heme's own) |
+| 114 Blood tests of Vein's own code: vision, engines, model reader, trainer, reference networks, command line, custom block gradients | `blood test` (also runs the 471 tests that came with the image codecs, and Heme's 676) |
 | Gradients of the MNIST network within 1e-5 of PyTorch | `pytest tests/python/test_gradients.py` |
 | MNIST after two epochs of training: 98.38% (97.90% after one), about 12,000 images per second | `app/`, run by hand with the dataset |
 | ResNet-18 and MobileNetV2 with **pretrained weights** on 100 COCO photos: every top class as PyTorch. Largest difference, relative to the largest output: 1.6e-5 with the core engine, 2.3e-5 with Heme | `python tools/fetch_pretrained.py`, then `pytest tests/python/test_pretrained.py` |
