@@ -1,3 +1,17 @@
+<div align="center">
+
+<img src="docs/assets/banner.webp" width="100%" alt="Vein: end-to-end computer vision, powered by Blood">
+
+<br>
+
+[quick start](#quick-start) | [what works](docs/STATUS.md) | [benchmarks](docs/BENCHMARKS.md) | [model format](docs/FORMAT.md) | [plan](docs/BLUEPRINT.md)
+
+[![ci](https://github.com/welldropp/vein/actions/workflows/ci.yml/badge.svg)](https://github.com/welldropp/vein/actions/workflows/ci.yml)
+[![licence](https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-green)](#licence)
+[![blood](https://img.shields.io/badge/blood-0.0.28-c4183c)](https://github.com/anomalyco/blood)
+
+</div>
+
 # Vein
 
 A computer-vision SDK written in [Blood](https://github.com/anomalyco/blood). Train in PyTorch, then ship image decoding, vision filters and the network as one library for C, Python, Node.js and the browser.
