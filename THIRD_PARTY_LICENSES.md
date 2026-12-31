@@ -10,6 +10,7 @@ Allowed for anything linked, vendored or copied: MIT, Apache-2.0, BSD-2-Clause, 
 |---|---|---|---|
 | Blood `pkg/image`, commit `ff0495d` | `image/` | MIT | 2026 Anomaly |
 | image-rs 0.24.8 (VP8 loop filters, YUV coefficients and upsampling follow it) | inside `image/vp8/` | MIT or Apache-2.0, used under MIT | PistonDevelopers and image-rs contributors |
+| pycocotools 2.0.11 (`cv/data/mask.blood` follows the method of its `maskApi.c`) | `cv/data/mask.blood` | BSD-2-Clause | 2014 Piotr Dollar and Tsung-Yi Lin |
 | Heme v0.3.0, commit `ae2f45c` | `third_party/heme`, submodule, unchanged | MIT | 2026 Cameron Lyons |
 
 Vein builds only `third_party/heme/heme`, which is Blood code with no C. Its GPU engines are not built. The CUDA one needs NVIDIA's proprietary libraries, which Vein doesn't allow.
@@ -42,14 +43,9 @@ Blood `pkg/blas` 0.0.28 (MIT, 2026 Anomaly) is fetched the same way, but Heme li
 | Pillow, pytest | tests | MIT-CMU, MIT |
 | ONNX, ONNX Script, ONNX Runtime | `tools/bench_models.py` | Apache-2.0, MIT, MIT |
 | OpenCV (headless), torchvision | tests | Apache-2.0 with bundled parts, BSD-3-Clause |
+| pycocotools | tests | BSD-2-Clause |
 
 The default PyTorch wheel for Linux also installs NVIDIA's proprietary CUDA libraries. Vein never links or ships them.
-
-## Planned: check each licence file again before adding
-
-| Component | Milestone | Expected licence |
-|---|---|---|
-| `raster`, `ndimage` or `skimage` from blood-numerics | M2 | Per package: Apache-2.0, BSD-3-Clause and others |
 
 ## Licence texts
 
@@ -76,6 +72,35 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+### BSD-2-Clause: pycocotools
+
+Copyright (c) 2014, Piotr Dollar and Tsung-Yi Lin
+All rights reserved.
+
+Redistribution and use in source and binary forms, with or without
+modification, are permitted provided that the following conditions are met:
+
+1. Redistributions of source code must retain the above copyright notice, this
+   list of conditions and the following disclaimer.
+2. Redistributions in binary form must reproduce the above copyright notice,
+   this list of conditions and the following disclaimer in the documentation
+   and/or other materials provided with the distribution.
+
+THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS" AND
+ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE IMPLIED
+WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE ARE
+DISCLAIMED. IN NO EVENT SHALL THE COPYRIGHT OWNER OR CONTRIBUTORS BE LIABLE FOR
+ANY DIRECT, INDIRECT, INCIDENTAL, SPECIAL, EXEMPLARY, OR CONSEQUENTIAL DAMAGES
+(INCLUDING, BUT NOT LIMITED TO, PROCUREMENT OF SUBSTITUTE GOODS OR SERVICES;
+LOSS OF USE, DATA, OR PROFITS; OR BUSINESS INTERRUPTION) HOWEVER CAUSED AND
+ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY, OR TORT
+(INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE OF THIS
+SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
+
+The views and conclusions contained in the software and documentation are those
+of the authors and should not be interpreted as representing official policies,
+either expressed or implied, of the FreeBSD Project.
 
 ### Apache-2.0
 

@@ -55,9 +55,10 @@ vein/
 ├── engine/heme/                           native engine on Heme            ✓
 ├── third_party/heme/                      pinned submodule, never edited   ✓
 ├── cv/                                    no C code, no allocation per frame
-│   ├── frame.blood  filter.blood          reused buffers, grey, blur, Sobel ✓
-│   ├── detect.blood                       IoU and NMS                     ✓
-│   ├── preprocess, geometry, track, metric, data                          M2
+│   ├── frame  filter  point  morph  canny  label  resize  warp            ✓
+│   ├── preprocess.blood                   picture to network input        ✓
+│   ├── detect  score  track               boxes, mAP, SORT                ✓
+│   └── data/                              label files, augmentation, loader ✓
 ├── sdk/
 │   ├── include/vein.h                     versioned C99 interface         ✓
 │   ├── cabi/                              logic shared by both exports    ✓

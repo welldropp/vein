@@ -6,10 +6,10 @@ A computer-vision SDK written in [Blood](https://github.com/anomalyco/blood). Tr
 
 - **One model file.** Vein reads a safetensors file that keeps PyTorch's names and layout, so the same file still loads in PyTorch.
 - **Checked against PyTorch.** Outputs and gradients are tested to 1e-5.
-- **Checked against OpenCV.** Grey conversion, blur and Sobel edges give the same bytes.
-- **Made for video.** The edge pipeline makes no heap allocation after its first frame.
+- **Checked against OpenCV.** Filters, thresholds, Canny, morphology, labelling and warps give the same bytes.
+- **Made for video.** Filters, preprocessing, detection and tracking make no heap allocation once their buffers have grown.
 - **No C dependencies.** Codecs, filters, engines and model reader are all Blood.
-- **Small on the web.** The WebAssembly module is 367 KB.
+- **Small on the web.** The WebAssembly module is 368 KB.
 
 See [measured speed, including where Vein is slower](docs/BENCHMARKS.md).
 
@@ -40,6 +40,18 @@ with Library().load("mobilenet.safetensors") as net:
 ```
 
 The exporter raises `ExportError` for a layer Vein can't run yet, rather than write a file that gives different answers. [docs/FORMAT.md](docs/FORMAT.md) lists every layer.
+
+### From a picture file
+
+Store the preparation in the model file, and every program prepares pictures the same way:
+
+```python
+steps = "resize 256;crop 224 224;mean 0.485 0.456 0.406;std 0.229 0.224 0.225"
+export_model(model, (3, 224, 224), "mobilenet.safetensors", preprocess=steps)
+
+with Library().load("mobilenet.safetensors") as net:
+    scores = net.run(net.prepare(open("photo.jpg", "rb").read()))
+```
 
 ### From C
 
@@ -94,6 +106,38 @@ pub fn next(mut edges: vein.cv.Edges, rgb: [u8], w: u64, h: u64) -> [u8] from { 
 }
 ```
 
+### Following objects
+
+```blood
+/// What is kept from one frame to the next.
+pub struct Watcher { order: Vec<u64>, keep: Vec<u64>, boxes: Vec<vein.cv.Box2>, classes: Vec<u32>, tracker: vein.cv.Tracker }
+
+/// Drops overlapping detections and follows the rest. Report the `tracker.tracks` that are `sure`.
+pub fn Watcher.next(mut s: Watcher, boxes: [vein.cv.Box2], scores: [f32], classes: [u32]) fails { vein.cv.Error } {
+    vein.cv.nms_by_class(boxes, scores, classes, 0.5, mut s.order, mut s.keep)?
+    s.boxes.clear()
+    s.classes.clear()
+    for i in s.keep {
+        s.boxes.push(boxes[i])
+        s.classes.push(classes[i])
+    }
+    s.tracker.next(s.boxes, s.classes)?
+}
+```
+
+### What `vein.cv` holds
+
+| Job | Files in `cv/` |
+|---|---|
+| Grey, blur, median, Sobel, threshold, equalisation, erode, dilate, Canny, connected regions | `filter`, `point`, `morph`, `canny`, `label` |
+| Resize, affine and perspective warps | `resize`, `warp` |
+| Picture file to network input | `preprocess` |
+| Box decoding, IoU to CIoU, NMS, Soft-NMS, COCO mAP | `detect`, `score` |
+| Kalman filter and SORT tracking | `track` |
+| COCO, YOLO, Pascal VOC, CSV, JSON lines, folders and tar shards | `data/dataset`, `data/text` |
+| Flip, crop, resize, colour, MixUp and Mosaic, with boxes and masks | `data/augment`, `data/mask` |
+| Preparing the next batch in the background | `data/prefetch` |
+
 To use your own architecture, write a `layer` for `vein.CustomBlock`. A block built from tape operations gets its gradients for free; see [`core/model_tests.blood`](core/model_tests.blood).
 
 ## PyTorch and Vein together
@@ -111,7 +155,7 @@ There is no GPU support yet.
 
 ```sh
 blood check && blood test
-pip install torch torchvision numpy safetensors pillow opencv-python-headless pytest
+pip install torch torchvision numpy safetensors pillow==13.0.0 opencv-python-headless==5.1.0.95 pycocotools pytest
 python -m pytest tests/python
 ```
 
