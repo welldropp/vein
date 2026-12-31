@@ -5,7 +5,7 @@
 namespace vein.cv
 
 @derive(Copy, Eq, Show)
-pub enum Error { BadSize, BadBuffer, BadSteps }
+pub enum Error { BadSize, BadBuffer, BadSteps, BadFile }
 
 /// The largest accepted width or height. Keeps every index and sum far from overflow.
 pub const MAX_SIDE: u64 = 32768

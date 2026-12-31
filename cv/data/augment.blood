@@ -1,0 +1,261 @@
+/// Changes to a picture that take its boxes and its mask along.
+namespace vein.cv
+
+/// A picture with its labels. `mask` has one class number per pixel, or is empty. `weights` says
+/// how much each box counts, below 1 only after `mix`.
+pub struct Scene { pub image: Frame, pub mask: Frame, pub boxes: Vec<Box2>, pub classes: Vec<u32>, pub weights: Vec<f32> }
+
+pub fn Scene.new() -> Scene { Scene { image: Frame.new(), mask: Frame.new(), boxes: [], classes: [], weights: [] } }
+
+/// Adds one object.
+pub fn Scene.add(mut s: Scene, box: Box2, class: u32) {
+    s.boxes.push(box)
+    s.classes.push(class)
+    s.weights.push(1.0)
+}
+
+priv fn check_scene(s: Scene) fails { Error } {
+    check(s.image)?
+    if s.mask.data.len() > 0 {
+        check(s.mask)?
+        if s.mask.w != s.image.w || s.mask.h != s.image.h || s.mask.c != 1 { fail Error.BadBuffer }
+    }
+    if s.boxes.len() != s.classes.len() || s.boxes.len() != s.weights.len() { fail Error.BadBuffer }
+}
+
+priv fn mirror_row(mut row: [u8], c: u64) {
+    let w = row.len() / c
+    for x in 0..w / 2 {
+        for k in 0..c {
+            let a = row[x * c + k]
+            row[x * c + k] = row[(w - 1 - x) * c + k]
+            row[(w - 1 - x) * c + k] = a
+        }
+    }
+}
+
+priv fn flip_frame(mut f: Frame, down: bool) {
+    let n = f.w * f.c
+    if !down {
+        for y in 0..f.h { mirror_row(mut f.data.slice_mut(y * n, (y + 1) * n), f.c) }
+        return
+    }
+    for y in 0..f.h / 2 {
+        for i in 0..n {
+            let a = f.data[y * n + i]
+            f.data[y * n + i] = f.data[(f.h - 1 - y) * n + i]
+            f.data[(f.h - 1 - y) * n + i] = a
+        }
+    }
+}
+
+/// Mirrors left and right.
+pub fn Scene.flip(mut s: Scene) fails { Error } {
+    check_scene(s)?
+    flip_frame(mut s.image, false)
+    if s.mask.data.len() > 0 { flip_frame(mut s.mask, false) }
+    let w = s.image.w.to_f32()
+    for b in mut s.boxes { b = Box2 { x0: w - b.x1, x1: w - b.x0, ..b } }
+}
+
+/// Mirrors top and bottom.
+pub fn Scene.flip_down(mut s: Scene) fails { Error } {
+    check_scene(s)?
+    flip_frame(mut s.image, true)
+    if s.mask.data.len() > 0 { flip_frame(mut s.mask, true) }
+    let h = s.image.h.to_f32()
+    for b in mut s.boxes { b = Box2 { y0: h - b.y1, y1: h - b.y0, ..b } }
+}
+
+/// Cuts boxes off at the frame's edges and drops those with less than `least` of their area left.
+priv fn Scene.trim(mut s: Scene, from: u64, w: u64, h: u64, least: f32) {
+    let kept = from
+    for i in from..s.boxes.len() {
+        let b = s.boxes[i]
+        let t = Box2 {
+            x0: std.f32.clamp(b.x0, 0.0, w.to_f32()), y0: std.f32.clamp(b.y0, 0.0, h.to_f32()),
+            x1: std.f32.clamp(b.x1, 0.0, w.to_f32()), y1: std.f32.clamp(b.y1, 0.0, h.to_f32()),
+        }
+        if !(t.area() > 0.0 && t.area() >= least * b.area()) { continue }
+        s.boxes[kept] = t
+        s.classes[kept] = s.classes[i]
+        s.weights[kept] = s.weights[i]
+        kept += 1
+    }
+    s.boxes.truncate(kept)
+    s.classes.truncate(kept)
+    s.weights.truncate(kept)
+}
+
+/// The class number that fills a mask where there is no picture; training usually ignores 255.
+pub const NOTHING: u8 = 255
+
+/// How strongly `Augment.colour` changes a picture; 1 leaves it alone.
+@derive(Copy, Show)
+pub struct Colour { pub brightness: f32 = 1.0, pub contrast: f32 = 1.0, pub saturation: f32 = 1.0 }
+
+/// Does the changes that need room to work in, and keeps that room.
+pub struct Augment { priv resizer: Resizer, priv spare: Frame }
+
+pub fn Augment.new() -> Augment { Augment { resizer: Resizer.new(), spare: Frame.new() } }
+
+/// Keeps the `w` x `h` pixels whose corner is at (`x`, `y`), which may lie partly outside; those
+/// parts get `fill`. A box stays if at least `least` of its area is left, from 0 to 1.
+pub fn Augment.crop(mut a: Augment, mut s: Scene, x: i64, y: i64, w: u64, h: u64, fill: u8, least: f32) fails { Error } {
+    check_scene(s)?
+    let far = MAX_SIDE.to_i64()
+    if x < -far || x > far || y < -far || y > far { fail Error.BadSize }
+    paste(s.image, -x, -y, w, h, fill, mut a.spare)?
+    std.mem.swap(mut s.image, mut a.spare)
+    if s.mask.data.len() > 0 {
+        paste(s.mask, -x, -y, w, h, NOTHING, mut a.spare)?
+        std.mem.swap(mut s.mask, mut a.spare)
+    }
+    let (dx, dy) = (x.to_f32(), y.to_f32())
+    for b in mut s.boxes { b = Box2 { x0: b.x0 - dx, y0: b.y0 - dy, x1: b.x1 - dx, y1: b.y1 - dy } }
+    s.trim(0, w, h, least)
+}
+
+/// Resizes to `w` x `h`; the mask takes the nearest pixel, so no new classes appear.
+pub fn Augment.resize(mut a: Augment, mut s: Scene, w: u64, h: u64) fails { Error } {
+    check_scene(s)?
+    let kx = w.to_f64() / s.image.w.to_f64()
+    let ky = h.to_f64() / s.image.h.to_f64()
+    a.resizer.run(s.image, w, h, .Bilinear, mut a.spare)?
+    std.mem.swap(mut s.image, mut a.spare)
+    if s.mask.data.len() > 0 {
+        nearest(s.mask, w, h, mut a.spare)?
+        std.mem.swap(mut s.mask, mut a.spare)
+    }
+    for b in mut s.boxes {
+        b = Box2 {
+            x0: (b.x0.to_f64() * kx).to_f32(), y0: (b.y0.to_f64() * ky).to_f32(),
+            x1: (b.x1.to_f64() * kx).to_f32(), y1: (b.y1.to_f64() * ky).to_f32(),
+        }
+    }
+}
+
+/// One channel, the pixel under each new pixel's centre. Adds up the position as Pillow does, so a
+/// centre that falls exactly between two pixels goes the same way.
+priv fn nearest(src: Frame, w: u64, h: u64, mut out: Frame) fails { Error } {
+    out.fit(w, h, 1)?
+    let (kx, ky) = (src.w.to_f64() / w.to_f64(), src.h.to_f64() / h.to_f64())
+    let y = ky * 0.5
+    for row in 0..h {
+        let from = std.num.min(y.to_u64(), src.h - 1) * src.w
+        let x = kx * 0.5
+        for i in 0..w {
+            out.data[row * w + i] = src.data[from + std.num.min(x.to_u64(), src.w - 1)]
+            x += kx
+        }
+        y += ky
+    }
+}
+
+/// Between two bytes: `a` at 0, `b` at 1, and beyond.
+@inline
+priv fn blend(a: u8, b: u8, k: f32) -> u8 {
+    let v = a.to_f32() + k * (b.to_f32() - a.to_f32())
+    (if !(v > 0.0) { 0.0 } else if v >= 255.0 { 255.0 } else { v }).to_u8()
+}
+
+@overflow(wrap)
+priv fn luma(r: u8, g: u8, b: u8) -> u8 { ((r.to_u32() * 19595 + g.to_u32() * 38470 + b.to_u32() * 7471 + 32768) >> 16).to_u8() }
+
+/// Changes brightness, then contrast, then saturation of an RGB picture, as torchvision's
+/// `adjust_brightness`, `adjust_contrast` and `adjust_saturation` do for pictures.
+pub fn Scene.colour(mut s: Scene, how: Colour) fails { Error } {
+    check_scene(s)?
+    if s.image.c != 3 { fail Error.BadSize }
+    for k in [how.brightness, how.contrast, how.saturation] { if !(k >= 0.0 && k <= 100.0) { fail Error.BadSize } }
+    let n = s.image.w * s.image.h
+    if how.brightness != 1.0 { for v in mut s.image.data { v = blend(0, v, how.brightness) } }
+    if how.contrast != 1.0 {
+        let sum: u64 = 0
+        for i in 0..n { sum += luma(s.image.data[3 * i], s.image.data[3 * i + 1], s.image.data[3 * i + 2]).to_u64() }
+        let mean = (sum.to_f64() / n.to_f64() + 0.5).to_u8()
+        for v in mut s.image.data { v = blend(mean, v, how.contrast) }
+    }
+    if how.saturation != 1.0 {
+        for i in 0..n {
+            let y = luma(s.image.data[3 * i], s.image.data[3 * i + 1], s.image.data[3 * i + 2])
+            for k in 0..3 { s.image.data[3 * i + k] = blend(y, s.image.data[3 * i + k], how.saturation) }
+        }
+    }
+}
+
+/// MixUp (Zhang et al. 2018): `share` of `s` and the rest of `other`, a picture of the same size.
+/// Both keep their boxes, weighted by their share. The mask comes from the stronger picture.
+pub fn Scene.mix(mut s: Scene, other: Scene, share: f32) fails { Error } {
+    check_scene(s)?
+    check_scene(other)?
+    if s.image.w != other.image.w || s.image.h != other.image.h || s.image.c != other.image.c { fail Error.BadSize }
+    if (s.mask.data.len() > 0) != (other.mask.data.len() > 0) || !(share >= 0.0 && share <= 1.0) { fail Error.BadSize }
+    for i in 0..s.image.data.len() {
+        s.image.data[i] = (s.image.data[i].to_f32() * share + other.image.data[i].to_f32() * (1.0 - share) + 0.5).to_u8()
+    }
+    if share < 0.5 && s.mask.data.len() > 0 { put(mut s.mask.data, 0, other.mask.data) }
+    for w in mut s.weights { w *= share }
+    for i in 0..other.boxes.len() {
+        s.boxes.push(other.boxes[i])
+        s.classes.push(other.classes[i])
+        s.weights.push(other.weights[i] * (1.0 - share))
+    }
+}
+
+/// Mosaic (Bochkovskiy et al. 2020): four pictures on one of `w` x `h`, meeting at (`x`, `y`) with
+/// their inner corners. What sticks out is cut off, gaps get `fill`, and a box stays if at least
+/// `least` of its area is left.
+pub fn Augment.mosaic(mut a: Augment, four: [Scene], w: u64, h: u64, x: u64, y: u64, fill: u8, least: f32, mut out: Scene) fails { Error } {
+    if four.len() != 4 || x > w || y > h { fail Error.BadSize }
+    let c = four[0].image.c
+    let masked = four[0].mask.data.len() > 0
+    for i in 0..4 {
+        check_scene(four[i])?
+        if four[i].image.c != c || (four[i].mask.data.len() > 0) != masked { fail Error.BadSize }
+    }
+    out.image.fit(w, h, c)?
+    for v in mut out.image.data { v = fill }
+    if masked {
+        out.mask.fit(w, h, 1)?
+        for v in mut out.mask.data { v = NOTHING }
+    } else {
+        out.mask.data.clear()
+        out.mask.w = 0
+        out.mask.h = 0
+    }
+    out.boxes.clear()
+    out.classes.clear()
+    out.weights.clear()
+    for i in 0..4 {
+        let left = i % 2 == 0
+        let top = i < 2
+        let at_x = if left { x.to_i64() - four[i].image.w.to_i64() } else { x.to_i64() }
+        let at_y = if top { y.to_i64() - four[i].image.h.to_i64() } else { y.to_i64() }
+        lay(four[i].image, at_x, at_y, mut out.image)
+        if masked { lay(four[i].mask, at_x, at_y, mut out.mask) }
+        let first = out.boxes.len()
+        for k in 0..four[i].boxes.len() {
+            let b = four[i].boxes[k]
+            let (dx, dy) = (at_x.to_f32(), at_y.to_f32())
+            out.boxes.push(Box2 { x0: b.x0 + dx, y0: b.y0 + dy, x1: b.x1 + dx, y1: b.y1 + dy })
+            out.classes.push(four[i].classes[k])
+            out.weights.push(four[i].weights[k])
+        }
+        out.trim(first, w, h, least)
+    }
+}
+
+/// Copies the part of `src` that falls inside `out` when its corner is at (`x`, `y`).
+priv fn lay(src: Frame, x: i64, y: i64, mut out: Frame) {
+    let from_x = if x < 0 { (-x).to_u64() } else { 0 }
+    let to_x = if x > 0 { x.to_u64() } else { 0 }
+    if from_x >= src.w || to_x >= out.w { return }
+    let n = std.num.min(src.w - from_x, out.w - to_x) * src.c
+    for row in 0..src.h {
+        let at = row.to_i64() + y
+        if at < 0 || at >= out.h.to_i64() { continue }
+        let from = (row * src.w + from_x) * src.c
+        put(mut out.data, (at.to_u64() * out.w + to_x) * src.c, src.data[from..from + n])
+    }
+}

@@ -151,7 +151,7 @@ def test_header_matches_the_library(built, tmp_path):
     names = [l.split("(")[0].split()[-1] for l in (out / "generated.h").read_text().splitlines()
              if l.startswith("extern") and " vein_" in l]
     ours = (ROOT / "sdk/include/vein.h").read_text()
-    assert len(names) == 9 and all(f" {n}(" in ours for n in names)
+    assert len(names) == 10 and all(f" {n}(" in ours for n in names)
     (tmp_path / "t.c").write_text(
         f'#include "{ROOT}/sdk/include/vein.h"\n#include "{out}/generated.h"\n'
         "int main(void) { vein_model m = 9; uint32_t d[6];\n"

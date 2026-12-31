@@ -1,0 +1,319 @@
+/// Readers for the usual ways to store labelled pictures. They take the bytes of a file and touch
+/// no disk, so the caller decides what may be opened. Damaged input is `Error.BadFile`, never a trap.
+namespace vein.cv
+
+/// One object in a picture, in pixels.
+pub struct Label {
+    pub class: u32, pub box: Box2,
+    /// A group too dense to separate, which scoring ignores.
+    pub crowd: bool, pub area: f64,
+    /// Outlines as x, y, x, y...; together they make the object's mask.
+    pub outlines: Vec<Vec<f64>>,
+    /// Or the mask as run lengths, column by column, starting with background.
+    pub runs: Vec<u32>,
+}
+
+/// One picture. `w` and `h` are 0 when the label file doesn't say. `class` is set when the whole
+/// picture has one class.
+pub struct Sample { pub file: str, pub id: i64, pub w: u64, pub h: u64, pub class: Option<u32>, pub labels: Vec<Label> }
+
+pub struct Dataset { pub names: Vec<str>, pub samples: Vec<Sample> }
+
+/// Coordinates beyond this can only come from a damaged file.
+priv const FAR: f64 = 1.0e7
+
+priv fn plain_label(class: u32, box: Box2) -> Label {
+    Label { class, box, crowd: false, area: box.area().to_f64(), outlines: [], runs: [] }
+}
+
+priv fn sane(b: Box2) -> bool {
+    let far = FAR.to_f32()
+    b.x0 >= -far && b.y0 >= -far && b.x1 <= far && b.y1 <= far && b.x1 >= b.x0 && b.y1 >= b.y0
+}
+
+/// Gives each new name the next number.
+priv struct Names { list: Vec<str>, index: Map<str, u32> }
+
+priv fn Names.number(mut n: Names, name: str) -> u32 {
+    if n.index.get_cloned_str(name) is .Some(i) { return i }
+    let i = n.list.len().to_u32()
+    n.list.push(name.clone())
+    n.index.insert(name.clone(), i)
+    i
+}
+
+/// One folder per class, as torchvision's `ImageFolder` reads them: `paths` are relative to the
+/// dataset's folder, and the first part names the class. Classes and files are sorted by name.
+pub fn read_folders(paths: [str]) -> Dataset {
+    let files: Vec<str> = []
+    let classes: Vec<str> = []
+    for p in paths {
+        let at = std.text.find(p, "/") catch { std.NotFound => continue }
+        if at == 0 || !is_picture(p) { continue }
+        files.push(p.clone())
+        classes.push(p[..at].clone())
+    }
+    std.slice.sort<str>(mut files)
+    std.slice.sort<str>(mut classes)
+    let names = Names { list: [], index: Map.new() }
+    for c in classes { let _ = names.number(c) }
+    let samples: Vec<Sample> = []
+    for f in files {
+        let at = std.text.find(f, "/") catch { std.NotFound => continue }
+        let class = names.number(f[..at].clone())
+        samples.push(Sample { file: f.clone(), id: samples.len().to_i64(), w: 0, h: 0, class: .Some(class), labels: [] })
+    }
+    Dataset { names: names.list, samples }
+}
+
+priv fn is_picture(path: str) -> bool {
+    let p = std.text.ascii_lower_str(path)
+    for end in [".jpg", ".jpeg", ".png", ".ppm", ".bmp", ".pgm", ".tif", ".tiff", ".webp"] { if p.ends_with(end) { return true } }
+    false
+}
+
+/// COCO's `instances` JSON. Classes are numbered by their COCO id, smallest first.
+pub fn read_coco(json: [u8]) -> Dataset fails { Error } {
+    coco(json) catch { _ => fail Error.BadFile }
+}
+
+priv struct Category { id: i64, name: str }
+
+priv fn coco(json: [u8]) -> Dataset fails { Error, std.json.Bad } {
+    let root = std.json.Cursor.new(json)
+    let kinds: Vec<Category> = []
+    if root.opt_field("categories")? is .Some(found) {
+        let list = found
+        while list.next_elem()? is .Some(c) { kinds.push(Category { id: c.field("id")?.as_i64()?, name: c.str_or("name", "")? }) }
+    }
+    std.slice.sort_by(mut kinds, { (a: Category, b: Category) -> Ordering => a.id.cmp(b.id) })
+    let out = Dataset { names: [], samples: [] }
+    let class_of: Map<i64, u32> = Map.new()
+    for k in kinds {
+        if class_of.contains(k.id) { fail Error.BadFile }
+        class_of.insert(k.id, out.names.len().to_u32())
+        out.names.push(k.name.clone())
+    }
+    let sample_of: Map<i64, u64> = Map.new()
+    let images = root.field("images")?
+    while images.next_elem()? is .Some(im) {
+        let id = im.field("id")?.as_i64()?
+        let (w, h) = (im.u64_or("width", 0)?, im.u64_or("height", 0)?)
+        if w > MAX_SIDE || h > MAX_SIDE || sample_of.contains(id) { fail Error.BadFile }
+        sample_of.insert(id, out.samples.len())
+        out.samples.push(Sample { file: im.str_or("file_name", "")?, id, w, h, class: .None, labels: [] })
+    }
+    let .Some(found) = root.opt_field("annotations")? else { return out }
+    let notes = found
+    while notes.next_elem()? is .Some(a) {
+        let .Some(s) = sample_of.get_cloned(a.field("image_id")?.as_i64()?) else { fail Error.BadFile }
+        let .Some(class) = class_of.get_cloned(a.field("category_id")?.as_i64()?) else { fail Error.BadFile }
+        let v = numbers(a.field("bbox")?)?
+        if v.len() != 4 { fail Error.BadFile }
+        let box = Box2 { x0: v[0].to_f32(), y0: v[1].to_f32(), x1: (v[0] + v[2]).to_f32(), y1: (v[1] + v[3]).to_f32() }
+        if !sane(box) { fail Error.BadFile }
+        let l = plain_label(class, box)
+        l.area = a.f64_or("area", v[2] * v[3])?
+        l.crowd = if a.opt_field("iscrowd")? is .Some(c) { c.as_i64()? != 0 } else { false }
+        if a.opt_field("segmentation")? is .Some(found) {
+            let seg = found
+            match seg.kind()? {
+                .Array => { while seg.next_elem()? is .Some(ring) { l.outlines.push(numbers(ring)?) } }
+                .Object => {
+                    // COCO's compressed runs are a string; those need decoding elsewhere.
+                    let counts = seg.field("counts")?
+                    if counts.kind()? is .Array { while counts.next_elem()? is .Some(n) {
+                        let run = n.as_u64()?
+                        if run > MAX_SIDE * MAX_SIDE { fail Error.BadFile }
+                        l.runs.push(run.to_u32())
+                    } }
+                }
+                _ => {}
+            }
+        }
+        out.samples[s].labels.push(move l)
+    }
+    out
+}
+
+priv fn numbers(list: std.json.Cursor) -> Vec<f64> fails { Error, std.json.Bad } {
+    let c = list
+    let out: Vec<f64> = []
+    while c.next_elem()? is .Some(n) {
+        let x = n.as_f64()?
+        if !(x.abs() <= FAR) { fail Error.BadFile }
+        out.push(x)
+    }
+    out
+}
+
+/// A YOLO label file for a picture of `w` x `h`. Each line is a class number and either centre,
+/// width and height, or an outline, all as fractions of the picture's size.
+pub fn read_yolo(text: str, w: u64, h: u64) -> Vec<Label> fails { Error } {
+    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE { fail Error.BadSize }
+    let out: Vec<Label> = []
+    for line in std.text.lines(text) {
+        let words = std.text.split_whitespace(line)
+        if words.len() == 0 { continue }
+        let class = std.num.parse_u64(words[0]) catch { _ => fail Error.BadFile }
+        if class > std.u32.MAX.to_u64() || words.len() < 5 || words.len() % 2 == 0 { fail Error.BadFile }
+        let v: Vec<f64> = []
+        for i in 1..words.len() {
+            let x = std.num.parse_f64(words[i]) catch { _ => fail Error.BadFile }
+            if !(x.abs() <= 100.0) { fail Error.BadFile }
+            v.push(x * (if i % 2 == 1 { w } else { h }).to_f64())
+        }
+        if v.len() == 4 {
+            let b = Box2 { x0: (v[0] - v[2] / 2.0).to_f32(), y0: (v[1] - v[3] / 2.0).to_f32(), x1: (v[0] + v[2] / 2.0).to_f32(), y1: (v[1] + v[3] / 2.0).to_f32() }
+            if !sane(b) { fail Error.BadFile }
+            out.push(plain_label(class.to_u32(), b))
+            continue
+        }
+        let l = plain_label(class.to_u32(), around(v))
+        l.outlines.push(move v)
+        out.push(move l)
+    }
+    out
+}
+
+/// The box around an outline.
+priv fn around(v: [f64]) -> Box2 {
+    let (x0, y0, x1, y1) = (v[0], v[1], v[0], v[1])
+    for i in 0..v.len() / 2 {
+        x0 = std.f64.min(x0, v[2 * i])
+        x1 = std.f64.max(x1, v[2 * i])
+        y0 = std.f64.min(y0, v[2 * i + 1])
+        y1 = std.f64.max(y1, v[2 * i + 1])
+    }
+    Box2 { x0: x0.to_f32(), y0: y0.to_f32(), x1: x1.to_f32(), y1: y1.to_f32() }
+}
+
+/// A Pascal VOC annotation. Coordinates stay as written: VOC counts pixels from 1. Class numbers
+/// come from `names`; an unknown name is added to it, so pass the same list for every file.
+pub fn read_voc(xml: [u8], mut names: Vec<str>) -> Sample fails { Error } {
+    let out = Sample { file: "", id: 0, w: 0, h: 0, class: .None, labels: [] }
+    let x = Xml { src: xml, at: 0, path: [], ends: 0 }
+    let name: Option<str> = .None
+    let v: [Option<f64>; 4] = [.None; 4]
+    let text: str = ""
+    loop {
+        match xml_step(mut x, mut text)? {
+            .End => { break }
+            .Open => { text = "" }
+            .Close(path) => {
+                let word = std.text.trim(text)
+                text = ""
+                match path {
+                    "annotation/filename" => { out.file = word }
+                    "annotation/size/width" => { out.w = side(word)? }
+                    "annotation/size/height" => { out.h = side(word)? }
+                    "annotation/object/name" => { name = .Some(word) }
+                    "annotation/object/bndbox/xmin" => { v[0] = .Some(coordinate(word)?) }
+                    "annotation/object/bndbox/ymin" => { v[1] = .Some(coordinate(word)?) }
+                    "annotation/object/bndbox/xmax" => { v[2] = .Some(coordinate(word)?) }
+                    "annotation/object/bndbox/ymax" => { v[3] = .Some(coordinate(word)?) }
+                    "annotation/object" => {
+                        let .Some(n) = move name else { fail Error.BadFile }
+                        name = .None
+                        let (.Some(x0), .Some(y0), .Some(x1), .Some(y1)) = (v[0], v[1], v[2], v[3]) else { fail Error.BadFile }
+                        v = [.None; 4]
+                        let b = Box2 { x0: x0.to_f32(), y0: y0.to_f32(), x1: x1.to_f32(), y1: y1.to_f32() }
+                        if !sane(b) { fail Error.BadFile }
+                        let class = for i in 0..names.len() { if names[i] == n { break i } } else {
+                            names.push(move n)
+                            names.len() - 1
+                        }
+                        out.labels.push(plain_label(class.to_u32(), b))
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn side(word: str) -> u64 fails { Error } {
+    let n = std.num.parse_u64(word) catch { _ => fail Error.BadFile }
+    if n > MAX_SIDE { fail Error.BadFile }
+    n
+}
+
+priv fn coordinate(word: str) -> f64 fails { Error } {
+    let x = std.num.parse_f64(word) catch { _ => fail Error.BadFile }
+    if !(x.abs() <= FAR) { fail Error.BadFile }
+    x
+}
+
+/// A comma-separated table with a header row. The column `file` is needed; `class` holds names; and
+/// `x0`, `y0`, `x1`, `y1` hold a box. Without a box the class belongs to the whole picture.
+/// Rows of one file make one sample.
+pub fn read_csv(text: [u8]) -> Dataset fails { Error } {
+    let rows = Csv { src: text, at: 0 }
+    let row: Vec<str> = []
+    if !csv_row(mut rows, mut row)? { fail Error.BadFile }
+    let head = row.clone()
+    let column = [head.len(); 6]
+    let known = ["file", "class", "x0", "y0", "x1", "y1"]
+    for i in 0..head.len() { for k in 0..6 { if std.text.trim(head[i]) == known[k] { column[k] = i } } }
+    if column[0] == head.len() { fail Error.BadFile }
+    let boxed = column[2] < head.len() && column[3] < head.len() && column[4] < head.len() && column[5] < head.len()
+    let names = Names { list: [], index: Map.new() }
+    let at: Map<str, u64> = Map.new()
+    let samples: Vec<Sample> = []
+    while csv_row(mut rows, mut row)? {
+        if row.len() != head.len() { fail Error.BadFile }
+        let file = row[column[0]].clone()
+        let class: Option<u32> = if column[1] < head.len() && row[column[1]].len() > 0 { .Some(names.number(row[column[1]])) } else { .None }
+        let i = at.get_cloned_str(file) ?? samples.len()
+        if i == samples.len() {
+            at.insert(file.clone(), i)
+            samples.push(Sample { file: move file, id: i.to_i64(), w: 0, h: 0, class: .None, labels: [] })
+        }
+        // An empty box cell means a picture without objects.
+        if boxed && row[column[2]].len() > 0 {
+            let b = Box2 { x0: coordinate(row[column[2]])?.to_f32(), y0: coordinate(row[column[3]])?.to_f32(), x1: coordinate(row[column[4]])?.to_f32(), y1: coordinate(row[column[5]])?.to_f32() }
+            if !sane(b) { fail Error.BadFile }
+            samples[i].labels.push(plain_label(class ?? 0, b))
+        } else { samples[i].class = class }
+    }
+    Dataset { names: names.list, samples }
+}
+
+/// One JSON object per line: `{"file": "a.jpg", "class": "cat"}` for a whole picture, or
+/// `{"file": "a.jpg", "boxes": [[x0, y0, x1, y1]], "classes": ["cat"]}`.
+pub fn read_jsonl(text: [u8]) -> Dataset fails { Error } {
+    jsonl(text) catch { _ => fail Error.BadFile }
+}
+
+priv fn jsonl(text: [u8]) -> Dataset fails { Error, std.json.Bad } {
+    let names = Names { list: [], index: Map.new() }
+    let samples: Vec<Sample> = []
+    let from: u64 = 0
+    while from < text.len() {
+        let end = from
+        while end < text.len() && text[end] != '\n' { end += 1 }
+        let line = text[from..end]
+        from = end + 1
+        let blank = for b in line { if b != ' ' && b != '\r' && b != '\t' { break false } } else { true }
+        if blank { continue }
+        let c = std.json.Cursor.new(line)
+        let s = Sample { file: c.field("file")?.as_str()?, id: samples.len().to_i64(), w: 0, h: 0, class: .None, labels: [] }
+        if c.opt_str("class")? is .Some(name) { s.class = .Some(names.number(name)) }
+        if c.opt_field("boxes")? is .Some(found) {
+            let boxes = found
+            let classes = c.field("classes")?
+            while boxes.next_elem()? is .Some(b) {
+                let v = numbers(b)?
+                let .Some(name) = classes.next_elem()? else { fail Error.BadFile }
+                if v.len() != 4 { fail Error.BadFile }
+                let box = Box2 { x0: v[0].to_f32(), y0: v[1].to_f32(), x1: v[2].to_f32(), y1: v[3].to_f32() }
+                if !sane(box) { fail Error.BadFile }
+                s.labels.push(plain_label(names.number(name.as_str()?), box))
+            }
+            if classes.next_elem()? is .Some(_) { fail Error.BadFile }
+        }
+        samples.push(move s)
+    }
+    Dataset { names: names.list, samples }
+}

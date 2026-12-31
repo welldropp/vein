@@ -1,0 +1,89 @@
+/// Object masks from COCO outlines and run lengths, equal to `pycocotools`.
+///
+/// Follows the method of pycocotools' `maskApi.c` (Simplified BSD licence, see
+/// THIRD_PARTY_LICENSES.md): trace each edge at five times the resolution, then note where the
+/// outline crosses each column's pixel centres.
+namespace vein.cv
+
+priv const FINE: f64 = 5.0
+
+/// Buffers for drawing, kept between masks.
+pub struct MaskPen { priv us: Vec<i64>, priv vs: Vec<i64>, priv marks: Vec<u64> }
+
+pub fn MaskPen.new() -> MaskPen { MaskPen { us: [], vs: [], marks: [] } }
+
+/// Draws a label's mask as 1 on 0 into `out`, `w` x `h`. A label without outlines or runs gets its
+/// filled box.
+pub fn MaskPen.draw(mut p: MaskPen, l: Label, w: u64, h: u64, mut out: Frame) fails { Error } {
+    out.fit(w, h, 1)?
+    for v in mut out.data { v = 0 }
+    if l.runs.len() > 0 {
+        let at: u64 = 0
+        for i in 0..l.runs.len() {
+            let n = l.runs[i].to_u64()
+            if n > w * h - at { fail Error.BadFile }
+            if i % 2 == 1 { for k in at..at + n { out.data[k % h * w + k / h] = 1 } }
+            at += n
+        }
+        if at != w * h { fail Error.BadFile }
+        return
+    }
+    if l.outlines.len() == 0 {
+        let b = l.box
+        let ring = [b.x0.to_f64(), b.y0.to_f64(), b.x0.to_f64(), b.y1.to_f64(), b.x1.to_f64(), b.y1.to_f64(), b.x1.to_f64(), b.y0.to_f64()]
+        p.fill(ring, w, h, mut out)?
+        return
+    }
+    for i in 0..l.outlines.len() { p.fill(l.outlines[i], w, h, mut out)? }
+}
+
+priv fn MaskPen.fill(mut p: MaskPen, ring: [f64], w: u64, h: u64, mut out: Frame) fails { Error } {
+    let n = ring.len() / 2
+    if n < 3 || ring.len() % 2 != 0 { fail Error.BadFile }
+    // An edge far longer than the picture would take a point per step to trace.
+    let far = 4.0 * MAX_SIDE.to_f64()
+    for x in ring { if !(x.abs() <= far) { fail Error.BadFile } }
+    p.us.clear()
+    p.vs.clear()
+    for j in 0..n {
+        let k = (j + 1) % n
+        let (xs, ys) = ((FINE * ring[2 * j] + 0.5).to_i64(), (FINE * ring[2 * j + 1] + 0.5).to_i64())
+        let (xe, ye) = ((FINE * ring[2 * k] + 0.5).to_i64(), (FINE * ring[2 * k + 1] + 0.5).to_i64())
+        let dx = (xe - xs).abs()
+        let dy = (ye - ys).abs()
+        let turned = (dx >= dy && xs > xe) || (dx < dy && ys > ye)
+        if turned {
+            std.mem.swap(mut xs, mut xe)
+            std.mem.swap(mut ys, mut ye)
+        }
+        let long = std.num.max(dx, dy)
+        let slant = if dx >= dy { (ye - ys).to_f64() / dx.to_f64() } else { (xe - xs).to_f64() / dy.to_f64() }
+        for d in 0..=long {
+            let t = if turned { long - d } else { d }
+            if dx >= dy {
+                p.us.push(t + xs)
+                p.vs.push(if dx == 0 { ys } else { (ys.to_f64() + slant * t.to_f64() + 0.5).to_i64() })
+            } else {
+                p.us.push((xs.to_f64() + slant * t.to_f64() + 0.5).to_i64())
+                p.vs.push(t + ys)
+            }
+        }
+    }
+    p.marks.clear()
+    for j in 1..p.us.len() {
+        let (u, before) = (p.us[j], p.us[j - 1])
+        if u == before { continue }
+        let x = ((if u < before { u } else { u - 1 }).to_f64() + 0.5) / FINE - 0.5
+        if x.floor() != x || x < 0.0 || x > (w - 1).to_f64() { continue }
+        let y = (std.num.min(p.vs[j], p.vs[j - 1]).to_f64() + 0.5) / FINE - 0.5
+        p.marks.push(x.to_u64() * h + std.f64.ceil(std.f64.max(0.0, std.f64.min(h.to_f64(), y))).to_u64())
+    }
+    std.slice.sort_unstable<u64>(mut p.marks)
+    // Between an odd mark and the next one, pixels are inside.
+    let i: u64 = 0
+    while i < p.marks.len() {
+        let end = if i + 1 < p.marks.len() { p.marks[i + 1] } else { w * h }
+        for k in p.marks[i]..end { out.data[k % h * w + k / h] = 1 }
+        i += 2
+    }
+}

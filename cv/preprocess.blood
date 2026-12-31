@@ -115,7 +115,7 @@ priv fn convert(src: [u8], c: u64, gray: bool, mut to: [u8]) {
     for i in 0..n {
         let (r, g, b) = (src[i * c], src[i * c + 1], src[i * c + 2])
         if gray {
-            to[i] = ((r.to_u32() * 19595 + g.to_u32() * 38470 + b.to_u32() * 7471 + 32768) >> 16).to_u8()
+            to[i] = luma(r, g, b)
         } else {
             to[i * 3] = r
             to[i * 3 + 1] = g
@@ -129,16 +129,7 @@ priv fn convert(src: [u8], c: u64, gray: bool, mut to: [u8]) {
 priv fn paste(src: Frame, x: i64, y: i64, w: u64, h: u64, fill: u8, mut out: Frame) fails { Error } {
     out.fit(w, h, src.c)?
     for v in mut out.data { v = fill }
-    let from_x = if x < 0 { (-x).to_u64() } else { 0 }
-    let to_x = if x > 0 { x.to_u64() } else { 0 }
-    if from_x >= src.w || to_x >= w { return }
-    let n = std.num.min(src.w - from_x, w - to_x) * src.c
-    for row in 0..src.h {
-        let at = row.to_i64() + y
-        if at < 0 || at >= h.to_i64() { continue }
-        let from = (row * src.w + from_x) * src.c
-        put(mut out.data, (at.to_u64() * w + to_x) * src.c, src.data[from..from + n])
-    }
+    lay(src, x, y, mut out)
 }
 
 /// Prepares one `RGB` or `RGBA` picture, `c` channels of `w` x `h`, as the `out.len()` values of a

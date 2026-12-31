@@ -261,3 +261,195 @@ pub fn p_track(boxes: [f32], counts: [u32], mut out: [f64]) -> i64 {
     }
     rows.to_i64()
 }
+
+priv fn line_of(l: vein.cv.Label) -> str {
+    let corners = "${l.box.x0}\t${l.box.y0}\t${l.box.x1}\t${l.box.y1}"
+    "L\t${l.class}\t$corners\t${l.crowd}\t${l.area}\t${l.outlines.len()}\t${l.runs.len()}\n"
+}
+
+/// Reads a label file and writes it as lines of text. Kinds: 0 COCO, 1 VOC, 2 CSV, 3 JSON lines,
+/// 4 YOLO, 5 folders (one path per line), 6 tar. Gives the length, or -1 for a refused file.
+@export("probe_read")
+pub fn p_read(kind: u32, file: [u8], w: u32, h: u32, mut out: [u8]) -> i64 {
+    let text: str = ""
+    let r: Result<(), vein.cv.Error> = try {
+        if kind == 4 {
+            let made: Result<str, std.Malformed> = try { std.text.from_utf8_slice(file)? }
+            let .Ok(words) = move made else { return -1 }
+            let ls = vein.cv.read_yolo(words, w.to_u64(), h.to_u64())?
+            for i in 0..ls.len() { text.push(line_of(ls[i])) }
+        } else if kind == 6 {
+            let t = vein.cv.Tar.new(file)
+            while t.next()? is .Some(m) {
+                let (key, part) = m.split()
+                text.push("M\t${m.name}\t${m.from}\t${m.to}\t$key\t$part\n")
+            }
+        } else {
+            let d = match kind {
+                0 => vein.cv.read_coco(file)?,
+                1 => {
+                    let names: Vec<str> = []
+                    let s = vein.cv.read_voc(file, mut names)?
+                    vein.cv.Dataset { names, samples: [s] }
+                }
+                2 => vein.cv.read_csv(file)?,
+                3 => vein.cv.read_jsonl(file)?,
+                _ => vein.cv.read_folders(std.text.lines(std.text.from_utf8_lossy(file))),
+            }
+            for i in 0..d.names.len() { text.push("N\t${d.names[i]}\n") }
+            for i in 0..d.samples.len() {
+                let class = if d.samples[i].class is .Some(c) { c.to_i64() } else { -1 }
+                text.push("S\t${d.samples[i].file}\t${d.samples[i].id}\t${d.samples[i].w}\t${d.samples[i].h}\t$class\n")
+                for k in 0..d.samples[i].labels.len() { text.push(line_of(d.samples[i].labels[k])) }
+            }
+        }
+    }
+    if r is .Err(_) { return -1 }
+    let bytes = std.bytes.of_str(text)
+    if bytes.len() > out.len() { return -2 }
+    for i in 0..bytes.len() { out[i] = bytes[i] }
+    bytes.len().to_i64()
+}
+
+/// Draws every object of the first picture of a COCO file, one mask after the other.
+@export("probe_masks")
+pub fn p_masks(file: [u8], mut out: [u8]) -> i64 {
+    let at: u64 = 0
+    let r: Result<(), vein.cv.Error> = try {
+        let d = vein.cv.read_coco(file)?
+        let pen = vein.cv.MaskPen.new()
+        let m = vein.cv.Frame.new()
+        for i in 0..d.samples[0].labels.len() {
+            pen.draw(d.samples[0].labels[i], d.samples[0].w, d.samples[0].h, mut m)?
+            for v in m.data {
+                out[at] = v
+                at += 1
+            }
+        }
+    }
+    if r is .Ok(_) { at.to_i64() } else { -1 }
+}
+
+priv fn scene_of(pixels: [u8], mask: [u8], w: u64, h: u64, b: [f32], first: u32) -> vein.cv.Scene fails { vein.cv.Error } {
+    let s = vein.cv.Scene.new()
+    s.image.set(pixels, w, h, 3)?
+    if mask.len() > 0 { s.mask.set(mask, w, h, 1)? }
+    for i in 0..b.len() / 4 { s.add(box_at(b, i), first + i.to_u32()) }
+    s
+}
+
+/// One change to a picture. `how` holds: 0 flip, 1 flip down, 2 crop (x, y, w, h, fill, least),
+/// 3 resize (w, h), 4 colour (three factors). `out_boxes` rows are class, weight and box; the
+/// result is the picture's width, height and number of boxes.
+@export("probe_change")
+pub fn p_change(kind: u32, pixels: [u8], mask: [u8], w: u32, h: u32, b: [f32], how: [f32], mut out: [u8], mut out_mask: [u8], mut out_boxes: [f32], mut size: [u64]) -> i32 {
+    let r: Result<(), vein.cv.Error> = try {
+        let s = scene_of(pixels, mask, w.to_u64(), h.to_u64(), b, 0)?
+        let a = vein.cv.Augment.new()
+        match kind {
+            0 => s.flip()?,
+            1 => s.flip_down()?,
+            2 => a.crop(mut s, how[0].to_i64(), how[1].to_i64(), how[2].to_u64(), how[3].to_u64(), how[4].to_u8(), how[5])?,
+            3 => a.resize(mut s, how[0].to_u64(), how[1].to_u64())?,
+            _ => s.colour(vein.cv.Colour { brightness: how[0], contrast: how[1], saturation: how[2] })?,
+        }
+        give(s, mut out, mut out_mask, mut out_boxes, mut size)
+    }
+    if r is .Ok(_) { 1 } else { -1 }
+}
+
+priv fn give(s: vein.cv.Scene, mut out: [u8], mut out_mask: [u8], mut out_boxes: [f32], mut size: [u64]) {
+    for i in 0..s.image.data.len() { out[i] = s.image.data[i] }
+    for i in 0..s.mask.data.len() { out_mask[i] = s.mask.data[i] }
+    for i in 0..s.boxes.len() {
+        let row = [s.classes[i].to_f32(), s.weights[i], s.boxes[i].x0, s.boxes[i].y0, s.boxes[i].x1, s.boxes[i].y1]
+        for k in 0..6 { out_boxes[6 * i + k] = row[k] }
+    }
+    size[0] = s.image.w
+    size[1] = s.image.h
+    size[2] = s.boxes.len()
+}
+
+/// Joins pictures of one size, each with two boxes: two by MixUp if `share` is not negative,
+/// otherwise four by Mosaic on a frame of `ow` x `oh` meeting at (`x`, `y`).
+@export("probe_join")
+pub fn p_join(pixels: [u8], mask: [u8], w: u32, h: u32, b: [f32], share: f32, ow: u32, oh: u32, x: u32, y: u32, least: f32, mut out: [u8], mut out_mask: [u8], mut out_boxes: [f32], mut size: [u64]) -> i32 {
+    let r: Result<(), vein.cv.Error> = try {
+        let n = w.to_u64() * h.to_u64()
+        let all: Vec<vein.cv.Scene> = []
+        for i in 0..pixels.len() / (3 * n) {
+            all.push(scene_of(pixels[3 * n * i..3 * n * (i + 1)], mask[n * i..n * (i + 1)], w.to_u64(), h.to_u64(), b[8 * i..8 * i + 8], 2 * i.to_u32())?)
+        }
+        if share >= 0.0 {
+            let s = all[0].clone()
+            s.mix(all[1], share)?
+            give(s, mut out, mut out_mask, mut out_boxes, mut size)
+        } else {
+            let s = vein.cv.Scene.new()
+            let a = vein.cv.Augment.new()
+            a.mosaic(all, ow.to_u64(), oh.to_u64(), x.to_u64(), y.to_u64(), 114, least, mut s)?
+            give(s, mut out, mut out_mask, mut out_boxes, mut size)
+        }
+    }
+    if r is .Ok(_) { 1 } else { -1 }
+}
+
+priv fn load_one(files: Vec<Vec<u8>>, i: u64, mut s: vein.cv.Scene) {
+    let r: Result<(), image.Error> = try {
+        s.image.data.clear()
+        let head = image.decode_into(files[i % files.len()], image.Caps.default(), mut s.image.data)?
+        s.image.w = head.w.to_u64()
+        s.image.h = head.h.to_u64()
+        s.image.c = 4
+    }
+    if r is .Err(_) { s.image.w = 0 }
+}
+
+/// Goes through `count` pictures (`a` and `b` in turns), using each for `work` passes over its
+/// bytes: first one after the other, then loading in the background. Writes the seconds, the
+/// allocations per picture and the sum of all bytes for each way.
+@export("probe_prefetch")
+pub fn p_prefetch(a: [u8], b: [u8], count: u32, work: u32, mut out: [f64]) -> i32 {
+    let files: Vec<Vec<u8>> = [a.to_vec(), b.to_vec()]
+    let sum: u64 = 0
+    let one = vein.cv.Scene.new()
+    for i in 0..4u64 { load_one(files, i, mut one) }
+    let allocs = std.perf.heap_allocs()
+    let t = std.perf.now_ns()
+    for i in 0..count.to_u64() {
+        load_one(files, i, mut one)
+        sum += use_up(one, work)
+    }
+    out[0] = (std.perf.now_ns() - t).to_f64() / 1.0e9
+    out[1] = (std.perf.heap_allocs() - allocs).to_f64() / count.to_f64()
+    out[2] = sum.to_f64()
+    sum = 0
+    provide { std.tasks.PoolTasks } {
+        for warm in 0u64..2 {
+            sum = 0
+            allocs = std.perf.heap_allocs()
+            t = std.perf.now_ns()
+            let n = if warm == 0 { 4 } else { count.to_u64() }
+            sum = in_background(files, n, work)
+        }
+    }
+    out[3] = (std.perf.now_ns() - t).to_f64() / 1.0e9
+    out[4] = (std.perf.heap_allocs() - allocs).to_f64() / count.to_f64()
+    out[5] = sum.to_f64()
+    1
+}
+
+priv fn in_background(files: Vec<Vec<u8>>, count: u64, work: u32) -> u64 needs { std.tasks.Tasks } {
+    let sum: u64 = 0
+    vein.cv.prefetch<Vec<Vec<u8>>, vein.cv.Scene>(files, count, vein.cv.Scene.new(), vein.cv.Scene.new(), { (files: Vec<Vec<u8>>, i: u64, mut s: vein.cv.Scene) -> () => load_one(files, i, mut s) }, { (_: u64, s: vein.cv.Scene) -> bool =>
+        sum += use_up(s, work)
+        true
+    })
+    sum
+}
+
+priv fn use_up(s: vein.cv.Scene, work: u32) -> u64 {
+    let sum: u64 = 0
+    for _ in 0..work { for v in s.image.data { sum += v.to_u64() } }
+    sum
+}

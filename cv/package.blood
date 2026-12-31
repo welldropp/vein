@@ -3,4 +3,5 @@ Package {
     name: "vein.cv"
     src: "."
     caps: []
+    test_caps: [.Scheduler]
 }

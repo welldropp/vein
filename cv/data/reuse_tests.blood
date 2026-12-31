@@ -1,0 +1,77 @@
+namespace vein.cv
+
+priv fn drawn(w: u64, h: u64, seed: u64) -> Scene fails { Error } {
+    let rng = std.rand.seeded(seed)
+    let s = Scene.new()
+    let n = w * h
+    s.image.fit(w, h, 3)?
+    for v in mut s.image.data { v = (rng.next() & 255).to_u8() }
+    s.mask.fit(w, h, 1)?
+    for v in mut s.mask.data { v = (rng.next() % 5).to_u8() }
+    for i in 0..n % 7 + 2 { s.add(Box2 { x0: i.to_f32(), y0: 2.0, x1: i.to_f32() + 9.0, y1: 12.0 }, i.to_u32()) }
+    s
+}
+
+/// Refills `to` without giving up its buffers.
+priv fn again(from: Scene, mut to: Scene) fails { Error } {
+    to.image.set(from.image.data, from.image.w, from.image.h, 3)?
+    to.mask.set(from.mask.data, from.mask.w, from.mask.h, 1)?
+    to.boxes.clear()
+    to.classes.clear()
+    to.weights.clear()
+    for i in 0..from.boxes.len() { to.add(from.boxes[i], from.classes[i]) }
+}
+
+priv fn round(from: Scene, other: Scene, mut a: Augment, mut four: Vec<Scene>, mut out: Scene) fails { Error } {
+    for i in 0..4 {
+        again(from, mut four[i])?
+        four[i].flip()?
+        four[i].flip_down()?
+        a.crop(mut four[i], -3, 2, 50, 40, 7, 0.1)?
+        a.resize(mut four[i], 64, 48)?
+        four[i].colour(Colour { brightness: 1.2, contrast: 0.7, saturation: 1.4 })?
+    }
+    a.mosaic(four, 80, 60, 40, 30, 114, 0.1, mut out)?
+    again(other, mut four[0])?
+    a.resize(mut four[0], 80, 60)?
+    out.mix(four[0], 0.4)?
+}
+
+test "changing pictures allocates nothing once the buffers have grown" {
+    let (big, small) = (drawn(90, 70, 1)?, drawn(41, 33, 2)?)
+    let a = Augment.new()
+    let four: Vec<Scene> = [Scene.new(), Scene.new(), Scene.new(), Scene.new()]
+    let out = Scene.new()
+    let pen = MaskPen.new()
+    let mask = Frame.new()
+    let ring = Label { class: 0, box: Box2 { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0 }, crowd: false, area: 0.0, outlines: [[3.5, 2.0, 60.0, 11.0, 30.0, 47.5]], runs: [] }
+    // Buffers trade places, so a few rounds pass before each has held the largest picture.
+    for _ in 0..6 {
+        round(big, small, mut a, mut four, mut out)?
+        round(small, big, mut a, mut four, mut out)?
+        pen.draw(ring, 90, 70, mut mask)?
+    }
+    let before = std.perf.heap_allocs()
+    for _ in 0..10 {
+        round(big, small, mut a, mut four, mut out)?
+        round(small, big, mut a, mut four, mut out)?
+        pen.draw(ring, 90, 70, mut mask)?
+    }
+    assert std.perf.heap_allocs() == before
+    // And the buffers' past doesn't show.
+    let fresh: Vec<Scene> = [Scene.new(), Scene.new(), Scene.new(), Scene.new()]
+    let clean = Scene.new()
+    round(small, big, mut Augment.new(), mut fresh, mut clean)?
+    assert out.image.data == clean.image.data && out.mask.data == clean.mask.data && out.boxes.len() == clean.boxes.len()
+}
+
+test "changes refuse parts that don't fit" {
+    let s = drawn(20, 10, 3)?
+    let a = Augment.new()
+    assert (try { a.crop(mut s, 0, 0, 0, 5, 0, 0.0)? }) is .Err(.BadSize)
+    assert (try { a.crop(mut s, std.i64.MIN, 0, 5, 5, 0, 0.0)? }) is .Err(.BadSize)
+    assert (try { s.colour(Colour { contrast: -1.0 })? }) is .Err(.BadSize)
+    assert (try { s.mix(drawn(10, 20, 3)?, 0.5)? }) is .Err(.BadSize)
+    s.mask.w = 21
+    assert (try { s.flip()? }) is .Err(.BadBuffer)
+}

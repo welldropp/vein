@@ -1,0 +1,277 @@
+/// The small parts of CSV, XML and tar that datasets use.
+namespace vein.cv
+
+/// Rows of a CSV file, quoted as RFC 4180 says.
+@derive(Copy)
+priv struct Csv { src: [u8], at: u64 }
+
+/// Reads the next row that is not empty into `row`; false at the end.
+priv fn csv_row(mut c: Csv, mut row: Vec<str>) -> bool fails { Error } {
+    row.clear()
+    while c.at < c.src.len() && (c.src[c.at] == '\n' || c.src[c.at] == '\r') { c.at += 1 }
+    if c.at >= c.src.len() { return false }
+    loop {
+        let cell: Vec<u8> = []
+        if c.at < c.src.len() && c.src[c.at] == '"' {
+            c.at += 1
+            loop {
+                if c.at >= c.src.len() { fail Error.BadFile }
+                let b = c.src[c.at]
+                c.at += 1
+                if b != '"' { cell.push(b); continue }
+                if c.at < c.src.len() && c.src[c.at] == '"' { cell.push('"'); c.at += 1; continue }
+                break
+            }
+            if c.at < c.src.len() && c.src[c.at] != ',' && c.src[c.at] != '\n' && c.src[c.at] != '\r' { fail Error.BadFile }
+        } else {
+            while c.at < c.src.len() && c.src[c.at] != ',' && c.src[c.at] != '\n' && c.src[c.at] != '\r' {
+                cell.push(c.src[c.at])
+                c.at += 1
+            }
+        }
+        row.push(std.text.from_utf8_slice(cell) catch { _ => fail Error.BadFile })
+        if c.at >= c.src.len() || c.src[c.at] != ',' { return true }
+        c.at += 1
+    }
+}
+
+/// What the XML reader found. A close carries the path of names down to the closed element.
+priv enum Mark { Open, Close(str), End }
+
+/// Reads elements and text. Attributes, comments and declarations are passed over; a document type
+/// is refused, so nothing can be defined or fetched.
+priv struct Xml { src: [u8], at: u64, path: Vec<str>, ends: u64 }
+
+/// More nesting than any label file has.
+priv const DEEP: u64 = 32
+
+priv fn Xml.until(mut x: Xml, mark: str) -> [u8] from { x } fails { Error } {
+    let from = x.at
+    let m = std.bytes.of_str(mark)
+    while x.at + m.len() <= x.src.len() {
+        if x.src[x.at..x.at + m.len()] == m {
+            x.at += m.len()
+            return x.src[from..x.at - m.len()]
+        }
+        x.at += 1
+    }
+    fail Error.BadFile
+}
+
+/// Goes to the next start or end of an element, and adds the text on the way to `text`.
+priv fn xml_step(mut x: Xml, mut text: str) -> Mark fails { Error } {
+    if x.ends > 0 {
+        x.ends = 0
+        return x.leave()
+    }
+    loop {
+        if x.at >= x.src.len() {
+            if x.path.len() > 0 { fail Error.BadFile }
+            return .End
+        }
+        let b = x.src[x.at]
+        if b != '<' {
+            let from = x.at
+            while x.at < x.src.len() && x.src[x.at] != '<' { x.at += 1 }
+            unescape(x.src[from..x.at], mut text)?
+            continue
+        }
+        x.at += 1
+        if x.starts("!--") {
+            let _ = x.until("-->")?
+            continue
+        }
+        if x.starts("![CDATA[") {
+            x.at += 8
+            let inside = x.until("]]>")?
+            std.text.push_utf8(mut text, inside) catch { _ => fail Error.BadFile }
+            continue
+        }
+        if x.starts("?") {
+            let _ = x.until("?>")?
+            continue
+        }
+        if x.starts("!") { fail Error.BadFile }
+        if x.starts("/") {
+            x.at += 1
+            let name = first_word(x.until(">")?)?
+            if x.path.len() == 0 || x.path[x.path.len() - 1] != name { fail Error.BadFile }
+            return x.leave()
+        }
+        let name = x.tag()?
+        if x.path.len() >= DEEP { fail Error.BadFile }
+        x.path.push(name)
+        return .Open
+    }
+}
+
+/// Reads a start tag up to its `>`, which may stand inside a quoted attribute.
+priv fn Xml.tag(mut x: Xml) -> str fails { Error } {
+    let from = x.at
+    let quote: u8 = 0
+    while x.at < x.src.len() {
+        let b = x.src[x.at]
+        if quote != 0 { if b == quote { quote = 0 } }
+        else if b == '"' || b == '\'' { quote = b }
+        else if b == '>' {
+            let end = x.at
+            x.at += 1
+            if end > from && x.src[end - 1] == '/' {
+                x.ends = 1
+                return first_word(x.src[from..end - 1])?
+            }
+            return first_word(x.src[from..end])?
+        }
+        x.at += 1
+    }
+    fail Error.BadFile
+}
+
+priv fn Xml.starts(x: Xml, word: str) -> bool {
+    let w = std.bytes.of_str(word)
+    x.at + w.len() <= x.src.len() && x.src[x.at..x.at + w.len()] == w
+}
+
+priv fn Xml.leave(mut x: Xml) -> Mark {
+    let path = std.text.join(x.path, "/")
+    x.path.truncate(x.path.len() - 1)
+    .Close(path)
+}
+
+priv fn first_word(bytes: [u8]) -> str fails { Error } {
+    let end: u64 = 0
+    while end < bytes.len() && bytes[end] != ' ' && bytes[end] != '\n' && bytes[end] != '\r' && bytes[end] != '\t' { end += 1 }
+    if end == 0 { fail Error.BadFile }
+    std.text.from_utf8_slice(bytes[0..end]) catch { _ => fail Error.BadFile }
+}
+
+priv fn unescape(raw: [u8], mut text: str) fails { Error } {
+    let at: u64 = 0
+    while at < raw.len() {
+        let end = at
+        while end < raw.len() && raw[end] != '&' { end += 1 }
+        std.text.push_utf8(mut text, raw[at..end]) catch { _ => fail Error.BadFile }
+        if end == raw.len() { return }
+        let stop = end
+        while stop < raw.len() && raw[stop] != ';' { stop += 1 }
+        if stop == raw.len() { fail Error.BadFile }
+        let word = std.text.from_utf8_slice(raw[end + 1..stop]) catch { _ => fail Error.BadFile }
+        match word {
+            "amp" => text.push("&"),
+            "lt" => text.push("<"),
+            "gt" => text.push(">"),
+            "quot" => text.push("\""),
+            "apos" => text.push("'"),
+            _ => fail Error.BadFile,
+        }
+        at = stop + 1
+    }
+}
+
+/// Reads the files of a tar archive one by one, such as a WebDataset shard.
+@derive(Copy)
+pub struct Tar { priv src: [u8], priv at: u64 }
+
+pub fn Tar.new(bytes: [u8]) -> Tar from { bytes } { Tar { src: bytes, at: 0 } }
+
+/// A file's name and where its bytes are in the archive.
+pub struct Member { pub name: str, pub from: u64, pub to: u64 }
+
+/// The name without its folder's dots cut: `a/001.seg.png` belongs to the sample `a/001`, and its
+/// part is `seg.png`. Neighbouring files with one key make one sample.
+pub fn Member.split(m: Member) -> (str, str) {
+    let base = (std.text.rfind(m.name, "/") catch { std.NotFound => return cut(m.name, 0) }) + 1
+    cut(m.name, base)
+}
+
+priv fn cut(name: str, base: u64) -> (str, str) {
+    for i in base..name.len() { if name.byte(i) == '.' { return (name[..i].clone(), name[i + 1..].clone()) } }
+    (name.clone(), "")
+}
+
+priv fn octal(field: [u8]) -> u64 fails { Error } {
+    let n: u64 = 0
+    // Large files store the size in binary, marked by the top bit.
+    if field[0] & 128 != 0 {
+        for i in 1..field.len() {
+            if n >= 1 << 48 { fail Error.BadFile }
+            n = n * 256 + field[i].to_u64()
+        }
+        return n
+    }
+    let seen = false
+    for b in field {
+        if b >= '0' && b <= '7' {
+            n = n * 8 + (b - '0').to_u64()
+            seen = true
+        } else if b == 0 || b == ' ' { if seen { break } }
+        else { fail Error.BadFile }
+    }
+    n
+}
+
+priv fn words_of(field: [u8]) -> str fails { Error } {
+    let end: u64 = 0
+    while end < field.len() && field[end] != 0 { end += 1 }
+    std.text.from_utf8_slice(field[0..end]) catch { _ => fail Error.BadFile }
+}
+
+/// The next ordinary file; `None` at the end. Long names (GNU and PAX) are understood; folders and
+/// links are passed over.
+pub fn Tar.next(mut t: Tar) -> Option<Member> fails { Error } {
+    let long: Option<str> = .None
+    loop {
+        if t.at + 512 > t.src.len() { return .None }
+        let h = t.src[t.at..t.at + 512]
+        let sum: u64 = 8 * 32
+        let empty = true
+        for i in 0..512 {
+            if h[i] != 0 { empty = false }
+            if i < 148 || i >= 156 { sum += h[i].to_u64() }
+        }
+        if empty { return .None }
+        if octal(h[148..156])? != sum { fail Error.BadFile }
+        let size = octal(h[124..136])?
+        let from = t.at + 512
+        if size > t.src.len() - from { fail Error.BadFile }
+        t.at = std.num.min(from + (size + 511) / 512 * 512, t.src.len())
+        let body = t.src[from..from + size]
+        match h[156] {
+            'L' => { long = .Some(words_of(body)?) }
+            'x' => { if pax_path(body)? is .Some(p) { long = .Some(p) } }
+            '0' | 0 => {
+                let name = match move long {
+                    .Some(n) => move n,
+                    .None => {
+                        let front = if h[257..262] == b"ustar" { words_of(h[345..500])? } else { "" }
+                        let back = words_of(h[0..100])?
+                        if front.len() > 0 { "$front/$back" } else { back }
+                    }
+                }
+                return .Some(Member { name, from, to: from + size })
+            }
+            _ => { long = .None }
+        }
+    }
+}
+
+/// Records are `length key=value\n`, where the length counts the whole record.
+priv fn pax_path(body: [u8]) -> Option<str> fails { Error } {
+    let at: u64 = 0
+    let found: Option<str> = .None
+    while at < body.len() {
+        let n: u64 = 0
+        let i = at
+        while i < body.len() && body[i] >= '0' && body[i] <= '9' && n < 1 << 32 {
+            n = n * 10 + (body[i] - '0').to_u64()
+            i += 1
+        }
+        if i >= body.len() || body[i] != ' ' || n > body.len() - at || at + n < i + 2 { fail Error.BadFile }
+        let record = body[i + 1..at + n - 1]
+        if record.len() > 5 && record[0..5] == b"path=" {
+            found = .Some(std.text.from_utf8_slice(record[5..]) catch { _ => fail Error.BadFile })
+        }
+        at += n
+    }
+    found
+}

@@ -1,0 +1,139 @@
+namespace vein.cv
+
+priv const COCO: str = "{\"images\":[{\"id\":7,\"file_name\":\"a.jpg\",\"width\":40,\"height\":30},{\"id\":3,\"file_name\":\"b.jpg\",\"width\":8,\"height\":8}],\"annotations\":[{\"id\":1,\"image_id\":3,\"category_id\":18,\"bbox\":[1,2,3.5,4],\"area\":9,\"iscrowd\":0,\"segmentation\":[[1,2,4,2,4,6]]},{\"id\":2,\"image_id\":7,\"category_id\":1,\"bbox\":[0,0,40,30],\"iscrowd\":1,\"segmentation\":{\"size\":[30,40],\"counts\":[5,10,1185]}}],\"categories\":[{\"id\":18,\"name\":\"dog\"},{\"id\":1,\"name\":\"person\"}]}"
+priv const VOC: str = "<?xml version=\"1.0\"?><!-- x --><annotation a=\"1>2\"><filename>a&amp;b.jpg</filename><size><width>500</width><height>375</height><depth>3</depth></size><empty/><object><name>dog</name><part><name>head</name><bndbox><xmin>1</xmin></bndbox></part><bndbox><xmin>48</xmin><ymin>240</ymin><xmax>195</xmax><ymax>371</ymax></bndbox></object><object><name><![CDATA[cat]]></name><bndbox><ymin>12.5</ymin><xmin>8</xmin><xmax>352</xmax><ymax>498</ymax></bndbox></object></annotation>"
+priv const CSV: str = "file,class,x0,y0,x1,y1\r\n\"a, \"\"b\"\".jpg\",cat,1,2,3,4\r\n\"a, \"\"b\"\".jpg\",dog,0,0,9.5,9\n\nc.jpg,,,,,\n"
+priv const LINES: str = "{\"file\":\"a.jpg\",\"class\":\"cat\"}\n\n{\"file\":\"b.jpg\",\"boxes\":[[1,2,3,4],[5,6,7,8]],\"classes\":[\"dog\",\"cat\"]}\n"
+
+test "a COCO file" {
+    let d = read_coco(std.bytes.of_str(COCO))?
+    assert d.names == ["person", "dog"]
+    assert d.samples[0].file == "a.jpg" && d.samples[1].id == 3
+    let a = d.samples[1].labels[0].box
+    assert a.x0 == 1.0 && a.y0 == 2.0 && a.x1 == 4.5 && a.y1 == 6.0
+    assert d.samples[1].labels[0].class == 1 && d.samples[1].labels[0].area == 9.0
+    assert d.samples[0].labels[0].crowd && d.samples[0].labels[0].area == 1200.0
+    let mask = Frame.new()
+    let pen = MaskPen.new()
+    pen.draw(d.samples[0].labels[0], 40, 30, mut mask)?
+    let sum: u64 = 0
+    for v in mask.data { sum += v.to_u64() }
+    // Runs go down the columns: ten pixels from row 5 of column 0.
+    assert sum == 10 && mask.data[5 * 40] == 1 && mask.data[4 * 40] == 0 && mask.data[14 * 40] == 1
+}
+
+test "a VOC file" {
+    let names: Vec<str> = ["cat"]
+    let s = read_voc(std.bytes.of_str(VOC), mut names)?
+    assert s.file == "a&b.jpg" && s.w == 500 && s.h == 375
+    assert names == ["cat", "dog"]
+    assert s.labels.len() == 2 && s.labels[0].class == 1 && s.labels[1].class == 0
+    assert s.labels[0].box.x0 == 48.0 && s.labels[0].box.y1 == 371.0 && s.labels[1].box.y0 == 12.5
+}
+
+test "YOLO lines" {
+    let l = read_yolo("2 0.5 0.5 0.2 0.4\r\n0 0 0 1 0 1 1\n", 100, 50)?
+    assert l.len() == 2 && l[0].class == 2
+    assert l[0].box.x0 == 40.0 && l[0].box.y0 == 15.0 && l[0].box.x1 == 60.0 && l[0].box.y1 == 35.0
+    assert l[1].box.x1 == 100.0 && l[1].box.y1 == 50.0 && l[1].outlines.len() == 1
+    assert (try { read_yolo("1 0.5 0.5 0.2", 9, 9)? }) is .Err(.BadFile)
+    assert (try { read_yolo("1 0.5 nan 0.2 0.1", 9, 9)? }) is .Err(.BadFile)
+    assert (try { read_yolo("1 0.5 0.5 -0.2 0.1", 9, 9)? }) is .Err(.BadFile)
+}
+
+test "a CSV table" {
+    let d = read_csv(std.bytes.of_str(CSV))?
+    assert d.names == ["cat", "dog"] && d.samples.len() == 2
+    assert d.samples[0].file == "a, \"b\".jpg" && d.samples[0].labels.len() == 2 && d.samples[0].labels[1].box.x1 == 9.5
+    assert d.samples[1].labels.len() == 0 && d.samples[1].class is .None
+    let whole = read_csv(b"class,file\ncat,x.png\n")?
+    assert whole.samples[0].class == .Some(0)
+    assert (try { read_csv(b"file\n\"a")? }) is .Err(.BadFile)
+    assert (try { read_csv(b"file,class\na")? }) is .Err(.BadFile)
+}
+
+test "JSON lines" {
+    let d = read_jsonl(std.bytes.of_str(LINES))?
+    assert d.names == ["cat", "dog"] && d.samples[0].class == .Some(0)
+    assert d.samples[1].labels.len() == 2 && d.samples[1].labels[0].class == 1
+    assert (try { read_jsonl(b"{\"file\":\"a\",\"boxes\":[[1,2,3,4]],\"classes\":[]}")? }) is .Err(.BadFile)
+}
+
+test "folders name the classes" {
+    let d = read_folders(["b/2.JPG", "a/x/1.png", "notes.txt", "b/1.jpg", "b/readme.txt", "top.jpg"])
+    assert d.names == ["a", "b"] && d.samples.len() == 3
+    assert d.samples[1].file == "b/1.jpg" && d.samples[1].class == .Some(1)
+}
+
+test "readers survive damaged files" {
+    let rng = std.rand.seeded(11)
+    let files = [std.bytes.of_str(COCO), std.bytes.of_str(VOC), std.bytes.of_str(CSV), std.bytes.of_str(LINES), std.bytes.of_str("3 0.5 0.5 0.1 0.1\n1 0 0 1 0 1 1\n")]
+    let fine: u64 = 0
+    let mask = Frame.new()
+    let pen = MaskPen.new()
+    for round in 0..5000 {
+        let k = round % 5
+        let f = files[k].clone()
+        for _ in 0..1 + rng.next() % 4 {
+            let at = rng.next() % f.len()
+            match rng.next() % 4 {
+                0 => { f[at] = (rng.next() & 255).to_u8() }
+                1 => { f[at] = files[k][rng.next() % files[k].len()] }
+                2 => { f.truncate(at + 1) }
+                _ => { f[at] = b"0987-e.[]{}<>,;\""[rng.next() % 16] }
+            }
+        }
+        let r: Result<Vec<Label>, Error> = try {
+            match k {
+                0 => labels_of(read_coco(f)?),
+                1 => {
+                    let names: Vec<str> = []
+                    let s = read_voc(f, mut names)?
+                    s.labels
+                }
+                2 => labels_of(read_csv(f)?),
+                3 => labels_of(read_jsonl(f)?),
+                _ => read_yolo(std.text.from_utf8_lossy(f), 50, 50)?,
+            }
+        }
+        if move r is .Ok(ls) {
+            fine += 1
+            for i in 0..ls.len() { let _: Result<(), Error> = try { pen.draw(ls[i], 40, 30, mut mask)? } }
+        }
+    }
+    assert fine > 100
+}
+
+priv fn labels_of(move d: Dataset) -> Vec<Label> {
+    let out: Vec<Label> = []
+    for s in move d.samples { for l in move s.labels { out.push(move l) } }
+    out
+}
+
+priv fn fill(n: u64, i: u64, mut b: Vec<u64>) {
+    b.clear()
+    for k in 0..n { b.push(i * k) }
+}
+
+test "background batches arrive in order" {
+    provide { std.tasks.PoolTasks } {
+        let good: u64 = 0
+        prefetch<u64, Vec<u64>>(100, 50, [], [], { (n: u64, i: u64, mut b: Vec<u64>) -> () => fill(n, i, mut b) }, { (i: u64, b: Vec<u64>) -> bool =>
+            if i == good && b.len() == 100 && b[2] == 2 * i { good += 1 }
+            true
+        })
+        assert good == 50
+    }
+}
+
+test "a loop that stops early leaves nothing waiting" {
+    provide { std.tasks.PoolTasks } {
+        let count: u64 = 0
+        prefetch<u64, u64>(0, 1000000, 0, 0, { (_: u64, i: u64, mut b: u64) -> () => b = i }, { (i: u64, b: u64) -> bool =>
+            assert i == b
+            count += 1
+            i < 9
+        })
+        assert count == 10
+    }
+}

@@ -1,0 +1,41 @@
+/// Prepares the next batch in the background while the current one is used.
+namespace vein.cv
+
+/// Calls `make(data, i, mut buffer)` for `i` in `0..count` on another thread and
+/// `use_(i, buffer)` here, in order. The two buffers `a` and `b` go back and forth, so once they
+/// have grown, a loop allocates only the little that waiting between threads needs. `data` is what
+/// `make` reads, such as the files and their labels. `use_` returns false to stop early. Without
+/// threads, as in WebAssembly, the two take turns. Blood can't expand this call inside a loop, so
+/// give one pass over the data a function of its own and loop over that.
+@inline
+pub fn prefetch<D: std.Shareable, T: std.Portable + std.Storable>(data: D, count: u64, move a: T, move b: T, make: |D, u64, mut T| -> (), use_: |u64, T| -> bool) needs { std.tasks.Tasks } {
+    if count == 0 { return }
+    scope {
+        let ready: std.sync.Channel<T> = std.sync.Channel.new(2)
+        defer std.sync.Channel.release(move ready)
+        let free: std.sync.Channel<T> = std.sync.Channel.new(2)
+        defer std.sync.Channel.release(move free)
+        let _ = free.send(move a)
+        let _ = free.send(move b)
+        let maker = fork {
+            for i in 0..count {
+                let got: Option<T> = try { .Some(free.recv()?) } catch { std.sync.ChannelClosed => .None }
+                let .Some(buffer) = move got else { break }
+                make(data, i, mut buffer)
+                if ready.send(move buffer) is .Err(_) { break }
+            }
+        }
+        // However the loop below ends, both channels close, so the maker can't be left waiting.
+        defer {
+            free.close()
+            ready.close()
+            std.tasks.Task.join_ok(move maker)
+        }
+        for i in 0..count {
+            let got: Option<T> = try { .Some(ready.recv()?) } catch { std.sync.ChannelClosed => .None }
+            let .Some(buffer) = move got else { break }
+            if !use_(i, buffer) { break }
+            if free.send(move buffer) is .Err(_) { break }
+        }
+    }
+}
