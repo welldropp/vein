@@ -60,9 +60,9 @@ def test_train_eval_and_go_on(cli, folder, tmp_path, lib):
     assert float(top["top-1"]) == pytest.approx(right, abs=1e-4) and top["top-5"] == "1.0000"
 
 
-def test_finetune(cli, folder, tmp_path):
+def test_finetune(cli, folder, tmp_path, lib):
     start = tmp_path / "start.safetensors"
-    start.write_bytes(vein.reference("resnet18", 10, (32, 32)))
+    start.write_bytes(vein.reference("resnet18", 10, (32, 32), lib=lib))
     said = cli("finetune", start, folder, tmp_path / "f.onnx", "--epochs", 1, "--batch", 6, "--lora", 2)
     assert "wrote" in said
     info = numbers(cli("info", tmp_path / "f.onnx"))
@@ -95,9 +95,9 @@ def test_export_and_bench(cli, detector, tmp_path):
     assert int(said["runs"]) >= 5 and float(said["fastest"]) <= float(said["median"])
 
 
-def test_info_counts_like_pytorch(cli, tmp_path):
+def test_info_counts_like_pytorch(cli, tmp_path, lib):
     models = pytest.importorskip("torchvision").models
-    (tmp_path / "m").write_bytes(vein.reference("mobilenet_v2", 1000))
+    (tmp_path / "m").write_bytes(vein.reference("mobilenet_v2", 1000, lib=lib))
     assert int(numbers(cli("info", tmp_path / "m"))["parameters"]) == sum(p.numel() for p in models.mobilenet_v2().parameters())
 
 

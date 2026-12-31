@@ -32,6 +32,7 @@ Every test also passes on GitHub's Linux machines, except the two that need down
 | Networks with several outputs, exported as safetensors and ONNX: within 1e-5 of PyTorch and ONNX Runtime | same |
 | `vein info`, `predict`, `train`, `finetune`, `eval`, `export` and `bench`; the same seed writes the same file; a saved run goes on; mistakes get a reason, not a crash | `pytest tests/python/test_cli.py` |
 | The Linux x86-64 wheel holds the library and all licence texts, and runs away from the repository without PyTorch | `pytest tests/python/test_wheel.py` |
+| On GitHub's arm64 Linux (Ubuntu 24.04) and macOS 15 (Apple silicon) machines: the wheel, the Python package, the photo test above, both engines, and the Blood tests of `core`, `cv`, `models` and `sdk` | `.github/workflows/ci.yml`, job `wheel`: `test_wheel.py`, `test_sdk.py`, `test_gate.py`, `test_engines.py` |
 | The camera demo in Chromium, with a made-up camera: finds and follows the objects, and asks no other server for anything | `pytest tests/python/test_demo.py` |
 
 ## Training and fine-tuning
@@ -90,7 +91,7 @@ Sizes include 1x1, 1xN, Nx1 and odd ones; contents are random, extreme and flat.
 ## Not checked here
 
 - Windows, any GPU, and browsers other than Chromium. A real camera.
-- arm64 and macOS: the workflow builds and tries a wheel there, but no result is recorded yet.
+- On arm64 and macOS: the Python tests other than the four files named above.
 - Speed of the filters outside the edge pipeline, and speed on arm64.
 - mAP of a trained detector. FCOS agrees with torchvision after short training on made-up pictures, but it hasn't run with pretrained weights or on COCO: the download was blocked where these checks ran.
 - Training a reference network from scratch to a published accuracy.
