@@ -7,7 +7,7 @@
 [quick start](#quick-start) | [what works](docs/STATUS.md) | [benchmarks](docs/BENCHMARKS.md) | [model format](docs/FORMAT.md) | [plan](docs/BLUEPRINT.md)
 
 [![ci](https://github.com/welldropp/vein/actions/workflows/ci.yml/badge.svg)](https://github.com/welldropp/vein/actions/workflows/ci.yml)
-[![licence](https://img.shields.io/badge/licence-MIT%20OR%20Apache--2.0-green)](#licence)
+[![licence](https://img.shields.io/badge/licence-MIT-green)](#licence)
 [![blood](https://img.shields.io/badge/blood-0.0.28-c4183c)](https://github.com/anomalyco/blood)
 
 </div>
@@ -220,6 +220,6 @@ python -m pytest tests/python
 
 ## Licence
 
-Vein is licensed under either of [Apache License 2.0](LICENSE-APACHE) or [MIT](LICENSE-MIT), at your option. Unless you say otherwise, any contribution you submit is licensed the same way.
+Vein is licensed under the [MIT License](LICENSE). Unless you say otherwise, any contribution you submit is licensed the same way.
 
-The `image/` directory comes from the Blood project and `third_party/heme` from Heme; both are MIT only. [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) lists everything else.
+The `image/` directory comes from the Blood project and `third_party/heme` from Heme; both are MIT too. [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md) lists everything else.

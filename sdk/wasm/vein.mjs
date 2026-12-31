@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT OR Apache-2.0
+// SPDX-License-Identifier: MIT
 // Runs Vein models in browsers and Node.js. Needs vein.wasm; see README.md for the build command.
 
 const OK = 1; // 0 means the module trapped, so it is never success

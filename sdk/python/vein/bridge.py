@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-License-Identifier: MIT
 """Runs models in libvein. Needs NumPy only.
 
     from vein import Library, export_model

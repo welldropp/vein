@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-License-Identifier: MIT
 """``python -m vein``: export an untrained network and compare Vein with PyTorch."""
 
 import tempfile

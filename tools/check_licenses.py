@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-License-Identifier: MIT
 """Fails when a component is missing from THIRD_PARTY_LICENSES.md or a file lacks its licence line.
 
 It checks that components are recorded, not that the record is right: read each licence yourself.
@@ -34,9 +34,9 @@ for name in files:
         continue
     path = ROOT / name
     if path.suffix in (".py", ".h", ".c", ".mjs", ".js", ".ts") and not name.startswith("tests/") and not name.endswith(".d.ts"):
-        if "SPDX-License-Identifier: MIT OR Apache-2.0" not in path.read_text()[:300]:
+        if "SPDX-License-Identifier: MIT\n" not in path.read_text()[:300]:
             problems.append(f"{name}: no SPDX line")
-for name in ("LICENSE-MIT", "LICENSE-APACHE", "image/LICENSE"):
+for name in ("LICENSE", "image/LICENSE"):
     if not (ROOT / name).is_file():
         problems.append(f"{name} is missing")
 

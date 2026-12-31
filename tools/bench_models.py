@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-License-Identifier: MIT
 """Times real networks on both Vein engines, PyTorch and ONNX Runtime. Writes a Markdown table.
 
     pip install torch torchvision safetensors onnx onnxscript onnxruntime

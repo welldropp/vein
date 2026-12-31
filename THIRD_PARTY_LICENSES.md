@@ -1,6 +1,6 @@
 # Third-party licences
 
-Vein's own code is `MIT OR Apache-2.0`. This file lists everything else. Update it in the same commit that adds, upgrades or removes a component, after reading the component's own licence file.
+Vein's own code is [MIT](LICENSE). This file lists everything else. Update it in the same commit that adds, upgrades or removes a component, after reading the component's own licence file.
 
 Allowed for anything linked, vendored or copied: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, Zlib, Unlicense, public domain.
 
@@ -102,7 +102,3 @@ SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 The views and conclusions contained in the software and documentation are those
 of the authors and should not be interpreted as representing official policies,
 either expressed or implied, of the FreeBSD Project.
-
-### Apache-2.0
-
-See [LICENSE-APACHE](LICENSE-APACHE).

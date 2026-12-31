@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-License-Identifier: MIT
 """Model files by name, from a folder on this computer first.
 
     net = vein.hub.load("mobilenet.safetensors")

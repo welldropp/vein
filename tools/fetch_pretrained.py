@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-License-Identifier: MIT
 """Downloads what tests/python/test_pretrained.py needs into data/, which git ignores.
 
     python tools/fetch_pretrained.py

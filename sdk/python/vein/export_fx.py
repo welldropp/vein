@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT OR Apache-2.0
+# SPDX-License-Identifier: MIT
 """Exports PyTorch models, branches included, to files that Vein runs.
 
     from vein import export_model

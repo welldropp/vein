@@ -1,6 +1,6 @@
 /*
  * vein.h - C99 interface to libvein.
- * SPDX-License-Identifier: MIT OR Apache-2.0
+ * SPDX-License-Identifier: MIT
  *
  * Every function that returns int32_t returns a vein_status. Success is VEIN_OK, which is 1.
  * VEIN_TRAPPED is 0 because the Blood runtime returns zero from any exported function that traps

@@ -38,7 +38,7 @@ Moving the tape and the multiply was necessary, because Blood does not let a pac
 
 ```text
 vein/
-├── README.md  LICENSE-MIT  LICENSE-APACHE  THIRD_PARTY_LICENSES.md        ✓
+├── README.md  LICENSE  THIRD_PARTY_LICENSES.md                    ✓
 ├── workspace.blood  package.lock          compiler pin and members        ✓
 ├── core/                                  no C code, no host access
 │   ├── gemm.blood                        matrix multiply                 ✓

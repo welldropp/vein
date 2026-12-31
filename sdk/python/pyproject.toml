@@ -7,7 +7,7 @@ name = "vein-cv"
 version = "0.0.1"
 description = "Run PyTorch-trained vision models in libvein"
 requires-python = ">=3.9"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 dependencies = ["numpy>=1.22"]
 
 [project.optional-dependencies]
