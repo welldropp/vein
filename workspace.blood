@@ -1,4 +1,4 @@
 Workspace {
     toolchain: "0.0.28"
-    members: ["app", "image", "jpg", "core", "io", "cv", "engine/heme", "third_party/heme/heme", "sdk/cabi", "sdk/native", "sdk/wasm", "tools/probe", "tools/parity"]
+    members: ["app", "image", "jpg", "core", "io", "cv", "models", "engine/heme", "third_party/heme/heme", "sdk/cabi", "sdk/native", "sdk/wasm", "tools/probe", "tools/parity", "examples/custom_block/block", "examples/custom_block/tune", "examples/custom_block/lib"]
 }

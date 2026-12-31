@@ -16,7 +16,7 @@
 
 A computer-vision SDK written in [Blood](https://github.com/anomalyco/blood). Train in PyTorch, fine-tune in PyTorch or Vein, then ship image decoding, vision filters and the network as one library for C, Python, Node.js and the browser.
 
-> **Early stage.** ResNet, MobileNet and small Vision Transformers run today. See [what works](docs/STATUS.md) and [what is planned](docs/BLUEPRINT.md). Blood itself is pre-alpha, so the compiler version is pinned to 0.0.28.
+> **Early stage.** ResNet, MobileNet, Vision Transformers and the FCOS detector run and train today. See [what works](docs/STATUS.md) and [what is planned](docs/BLUEPRINT.md). Blood itself is pre-alpha, so the compiler version is pinned to 0.0.28.
 
 - **One model file.** Vein reads a safetensors file that keeps PyTorch's names and layout, so the same file still loads in PyTorch.
 - **Fine-tuning built in.** Frozen layers, new heads and LoRA, with results that load back in PyTorch.
@@ -25,7 +25,7 @@ A computer-vision SDK written in [Blood](https://github.com/anomalyco/blood). Tr
 - **Checked against OpenCV.** Filters, thresholds, Canny, morphology, labelling and warps give the same bytes.
 - **Made for video.** Filters, preprocessing, detection and tracking make no heap allocation once their buffers have grown.
 - **No C dependencies.** Codecs, filters, engines and model reader are all Blood.
-- **Small on the web.** The WebAssembly module is 436 KB.
+- **Small on the web.** The WebAssembly module is 440 KB.
 
 See [measured speed, including where Vein is slower](docs/BENCHMARKS.md).
 
@@ -155,6 +155,33 @@ pub fn fine_tune(file: [u8], pixels: [f32], labels: [u32], classes: u64) -> Vec<
 
 `net.save(s)` writes a `.vein` file to continue from later, and `vein.to_onnx` turns a model file into ONNX.
 
+### A detector
+
+`vein.models` has ResNet, MobileNetV2 and V3, ViT and the FCOS detector, with torchvision's names, so its checkpoints fit.
+
+```blood
+/// A detector for your classes, ready to be trained.
+pub fn detector(classes: u64) -> vein.Net needs { vein.CustomBlock } fails { vein.Error } {
+    vein.Net.load(vein.models.fcos(.Resnet18, vein.models.Scene { classes, height: 512, width: 512 })?)?
+}
+
+/// The loss of a batch, to call `backward` on. `objects` has one list per picture.
+pub fn loss_of(net: vein.Net, mut t: vein.Tape, x: vein.Var, vars: [vein.Var], objects: [Vec<vein.models.Object>]) -> vein.Var
+    needs { std.tasks.Tasks, vein.CustomBlock } fails { vein.Error } {
+    let f = vein.models.Fcos.new(net.input(), net.output())?
+    let y = net.forward(mut t, x, vars)
+    f.loss(mut t, y, objects)?.total
+}
+
+/// Puts what is in one picture into `found`, best first.
+pub fn detect(f: vein.models.Fcos, mut e: vein.Infer, picture: [f32], mut spare: vein.models.Spare, mut found: vein.cv.Found)
+    needs { std.tasks.Tasks, vein.CustomBlock } fails { vein.Error } {
+    f.detect(e.run(1, picture), vein.models.Limits {}, mut spare, mut found)?
+}
+```
+
+For checkpoints trained in torchvision, set `f.offset` to 0.
+
 ### Edges on video
 
 ```blood
@@ -197,7 +224,7 @@ pub fn Watcher.next(mut s: Watcher, boxes: [vein.cv.Box2], scores: [f32], classe
 | Flip, crop, resize, colour, MixUp and Mosaic, with boxes and masks | `data/augment`, `data/mask` |
 | Preparing the next batch in the background | `data/prefetch` |
 
-To use your own architecture, write a `layer` for `vein.CustomBlock`. A block built from tape operations gets its gradients for free; see [`core/model_tests.blood`](core/model_tests.blood).
+To use your own architecture, write a `layer` for `vein.CustomBlock`. A block built from tape operations gets its gradients for free; [`examples/custom_block`](examples/custom_block) has a complete one, with a gradient check, a fine-tuning loop and a template for your own repository.
 
 ## PyTorch and Vein together
 

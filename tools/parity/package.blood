@@ -5,6 +5,6 @@ Package {
     name: "vein.parity"
     src: "."
     entry: "vein.parity.main"
-    deps: [Dep { name: "vein" }, Dep { name: "vein.io" }]
+    deps: [Dep { name: "vein" }, Dep { name: "vein.io" }, Dep { name: "vein.models" }, Dep { name: "convnext" }, Dep { name: "vein.cv" }]
     ffi: Ffi {}
 }

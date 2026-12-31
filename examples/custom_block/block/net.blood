@@ -1,0 +1,14 @@
+namespace convnext
+
+/// A small network with two blocks: a convolution to shrink the picture, the blocks, the average
+/// of what they found, and one score per class.
+pub fn network(height: u64, width: u64, channels: u64, classes: u64) -> Vec<u8> fails { vein.Error } {
+    let d = vein.models.Draft.new(height, width, channels, 1)
+    let stem = vein.models.Kernel { k: 3, stride: 2, bias: true }
+    let x = d.conv_from("stem", d.input(), 24, stem, .Normal { spread: 0.02 })?
+    let y = add(mut d, "blocks.0", x)?
+    let z = add(mut d, "blocks.1", y)?
+    let mean = d.average(z)
+    let _ = d.linear("head", mean, classes, .Normal { spread: 0.02 })?
+    d.finish("")?
+}

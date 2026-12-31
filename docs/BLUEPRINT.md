@@ -11,7 +11,7 @@ Vein is a vision SDK: a photo or video frame goes in, a finished answer comes ou
 | [BloodSpark](https://github.com/gl00mt1t4n/bloodspark) | The idea of reusing memory instead of allocating per step | Idea only. Its pool holds `f32` and `f64`; Vein keeps one pixel buffer per pipeline stage |
 | [BloodTorch](https://github.com/ismailferdi/BloodTorch) | The discipline of testing each function against a reference | Idea only. See `tests/python/test_cv.py` |
 
-Two engines run the same model. The core engine is the default everywhere: it was faster in every measurement, keeps the WebAssembly module at 436 KB and runs custom blocks. Heme can be selected in `libvein`; it checks our answers and leads to GPU features later. They share one memory layout, so the same loaded weights serve both.
+Two engines run the same model. The core engine is the default everywhere: it was faster in every measurement, keeps the WebAssembly module at 440 KB and runs custom blocks. Heme can be selected in `libvein`; it checks our answers and leads to GPU features later. They share one memory layout, so the same loaded weights serve both.
 
 ## How the prototype is reused
 
@@ -71,7 +71,8 @@ vein/
 │   └── cli/                               the vein command                M5
 ├── app/                                   MNIST example and gradient dump ✓
 ├── jpg/                                   JPEG speed test                 ✓
-├── examples/                              custom_block (M4), c/ (M5)
+├── models/                                reference networks, FCOS      ✓
+├── examples/                              custom_block ✓, c/ (M5)
 ├── tests/python/                          PyTorch, OpenCV, C, WebAssembly ✓
 ├── tools/probe/  tools/parity/            let tests call Blood directly    ✓
 ├── .github/workflows/ci.yml               every test on each push          ✓

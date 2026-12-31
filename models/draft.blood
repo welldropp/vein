@@ -1,0 +1,167 @@
+/// Describes a network step by step and writes it as a model file (docs/FORMAT.md) with fresh
+/// weights. `Net.load` trains the file, `Model.load` runs it, and PyTorch reads its tensors.
+///
+///   let d = Draft.new(32, 32, 3, 7)
+///   let x = d.conv("stem", d.input(), 16, Kernel { k: 3 })?
+///   let y = d.act("relu", d.batch_norm("norm", x)?)
+///   let z = d.linear("head", d.average(y), 10, .Normal { spread: 0.01 })?
+///   let net = vein.Net.load(d.finish("")?)?
+///
+/// The last step is the output. Shapes are checked when the file is loaded.
+namespace vein.models
+
+/// The result of a step, or the input image.
+@derive(Copy, Eq, Show)
+pub struct Value { priv at: u64, pub channels: u64 }
+
+/// How a tensor starts.
+@derive(Copy, Eq, Show)
+pub enum Fill {
+    Const { v: f32 },
+    /// Normally distributed with this deviation.
+    Normal { spread: f32 },
+    /// Evenly from `-edge` to `edge`.
+    Uniform { edge: f32 },
+}
+
+/// A square convolution. It pads by half the kernel unless `pad` is off.
+@derive(Copy, Eq, Show)
+pub struct Kernel { pub k: u64, pub stride: u64 = 1, pub groups: u64 = 1, pub pad: bool = true, pub bias: bool = false }
+
+pub struct Draft {
+    priv height: u64
+    priv width: u64
+    priv depth: u64
+    priv file: vein.io.Writer
+    priv steps: Vec<str>
+    priv made: std.Map<str, Vec<u64>>
+    priv rng: std.rand.Rng
+}
+
+/// For images of `height` x `width` with `channels`. The same `seed` gives the same weights.
+pub fn Draft.new(height: u64, width: u64, channels: u64, seed: u64) -> Draft {
+    Draft { height, width, depth: channels, file: vein.io.Writer.new(), steps: [], made: std.Map.new(), rng: std.rand.seeded(seed) }
+}
+
+pub fn Draft.input(d: Draft) -> Value { Value { at: 0, channels: d.depth } }
+
+/// Appends a step of docs/FORMAT.md, without its `@` part. `channels` is what comes out.
+pub fn Draft.step(mut d: Draft, text: str, reads: [Value], channels: u64) -> Value {
+    let line = text.clone()
+    if reads.len() != 1 || reads[0].at != d.steps.len() { for r in reads { line = "$line @${r.at}" } }
+    d.steps.push(move line)
+    Value { at: d.steps.len(), channels }
+}
+
+/// Stores a tensor in PyTorch's shape. Using a name again shares the tensor, which needs the same
+/// shape.
+pub fn Draft.tensor(mut d: Draft, name: str, shape: [u64], fill: Fill) fails { vein.Error } {
+    if d.made.lookup(name) is .Some(before) {
+        if before.view_of() != shape { fail vein.Error.BadShape }
+        return
+    }
+    let count: u64 = 1
+    for s in shape {
+        if s == 0 || s > MAX_SIDE || count > MAX_SIZE / s { fail vein.Error.BadShape }
+        count *= s
+    }
+    let data = Vec.with_capacity<f32>(count)
+    for _ in 0..count {
+        data.push(match fill {
+            .Const { v } => v,
+            .Normal { spread } => d.rng.normal_f32() * spread,
+            .Uniform { edge } => (2.0 * d.rng.unit_f32() - 1.0) * edge,
+        })
+    }
+    d.file.add_f32(name, shape, data) catch { _ => fail vein.Error.BadGraph }
+    d.made.insert(name.clone(), shape.to_vec())
+}
+
+priv const MAX_SIDE: u64 = 1 << 24
+priv const MAX_SIZE: u64 = 1 << 30
+
+/// A convolution with He initialisation over its outputs (He et al., 2015) and no bias at first.
+pub fn Draft.conv(mut d: Draft, name: str, x: Value, out: u64, o: Kernel) -> Value fails { vein.Error } {
+    if out == 0 || out > MAX_SIDE || o.k == 0 || o.k > MAX_SIDE { fail vein.Error.BadShape }
+    let spread = (2.0 / (out.to_f32() * o.k.to_f32() * o.k.to_f32())).sqrt()
+    d.conv_from(name, x, out, o, .Normal { spread })?
+}
+
+/// A convolution whose weights start as `fill`.
+pub fn Draft.conv_from(mut d: Draft, name: str, x: Value, out: u64, o: Kernel, fill: Fill) -> Value fails { vein.Error } {
+    if o.groups == 0 || x.channels % o.groups != 0 { fail vein.Error.BadShape }
+    d.tensor("$name.weight", [out, x.channels / o.groups, o.k, o.k], fill)?
+    let bias = if o.bias { "$name.bias" } else { "-" }
+    if o.bias { d.tensor(bias, [out], .Const { v: 0.0 })? }
+    let groups = if o.groups > 1 { " g=${o.groups}" } else { "" }
+    d.step("conv2d $name.weight $bias s=${o.stride} p=${if o.pad { o.k / 2 } else { 0 }}$groups", [x], out)
+}
+
+pub fn Draft.batch_norm(mut d: Draft, name: str, x: Value) -> Value fails { vein.Error } { d.batch_norm_with(name, x, "eps=1e-05")? }
+
+/// `settings` are those of `batchnorm` in docs/FORMAT.md.
+pub fn Draft.batch_norm_with(mut d: Draft, name: str, x: Value, settings: str) -> Value fails { vein.Error } {
+    for (part, v) in [("weight", 1.0f32), ("bias", 0.0), ("running_mean", 0.0), ("running_var", 1.0)] { d.tensor("$name.$part", [x.channels], .Const { v })? }
+    d.step("batchnorm $name.weight $name.bias $name.running_mean $name.running_var $settings", [x], x.channels)
+}
+
+pub fn Draft.group_norm(mut d: Draft, name: str, x: Value, groups: u64) -> Value fails { vein.Error } {
+    for (part, v) in [("weight", 1.0f32), ("bias", 0.0)] { d.tensor("$name.$part", [x.channels], .Const { v })? }
+    d.step("groupnorm $name.weight $name.bias g=$groups eps=1e-05", [x], x.channels)
+}
+
+pub fn Draft.layer_norm(mut d: Draft, name: str, x: Value) -> Value fails { vein.Error } {
+    for (part, v) in [("weight", 1.0f32), ("bias", 0.0)] { d.tensor("$name.$part", [x.channels], .Const { v })? }
+    d.step("layernorm $name.weight $name.bias eps=1e-06", [x], x.channels)
+}
+
+/// Any step without tensors that keeps the channels: `relu`, `tokens`, `maxpool k=3 s=2 p=1`.
+pub fn Draft.act(mut d: Draft, text: str, x: Value) -> Value { d.step(text, [x], x.channels) }
+
+/// The mean over all positions.
+pub fn Draft.average(mut d: Draft, x: Value) -> Value { d.step("adaptiveavg o=1", [x], x.channels) }
+
+pub fn Draft.add(mut d: Draft, x: Value, y: Value) -> Value { d.step("add", [x, y], x.channels) }
+
+/// A fully connected layer after `average` or `take`: one value per channel.
+pub fn Draft.linear(mut d: Draft, name: str, x: Value, out: u64, fill: Fill) -> Value fails { vein.Error } {
+    d.matrix("linear", name, x, out, fill)?
+}
+
+/// The same matrix at every position.
+pub fn Draft.dense(mut d: Draft, name: str, x: Value, out: u64, fill: Fill) -> Value fails { vein.Error } {
+    d.matrix("dense", name, x, out, fill)?
+}
+
+priv fn Draft.matrix(mut d: Draft, kind: str, name: str, x: Value, out: u64, fill: Fill) -> Value fails { vein.Error } {
+    d.tensor("$name.weight", [out, x.channels], fill)?
+    d.tensor("$name.bias", [out], .Const { v: 0.0 })?
+    d.step("$kind $name.weight $name.bias", [x], out)
+}
+
+/// The model file. `pre` says how to prepare a picture (`vein.pre`) and may be empty.
+pub fn Draft.finish(mut d: Draft, pre: str) -> Vec<u8> fails { vein.Error } {
+    if d.steps.len() == 0 { fail vein.Error.BadGraph }
+    d.file.metadata("vein.input", "${d.height} ${d.width} ${d.depth}")
+    d.file.metadata("vein.graph", std.text.join(d.steps, ";"))
+    if pre.len() > 0 { d.file.metadata("vein.pre", pre) }
+    d.file.finish()
+}
+
+/// The network of `model` with the tensors of `weights`, a safetensors file that has them all in
+/// the same shapes, such as a checkpoint of torchvision. Tensors the network doesn't use are left
+/// out.
+pub fn adopt(model: [u8], weights: [u8]) -> Vec<u8> fails { vein.Error } {
+    let (plan, file) = (open(model)?, open(weights)?)
+    let out = vein.io.Writer.new()
+    for e in plan.entries {
+        let .Some(i) = file.find(e.name) else { fail vein.Error.MissingTensor }
+        let found = file.entries[i]
+        if found.shape != e.shape { fail vein.Error.BadShape }
+        out.add_raw(e.name, found.label, found.shape, file.raw(weights, i)) catch { _ => fail vein.Error.BadWeights }
+    }
+    for (key, value) in plan.meta { out.metadata(key, value) }
+    out.finish()
+}
+
+priv fn open(file: [u8]) -> vein.io.Safetensors fails { vein.Error } { vein.io.parse(file) catch { _ => fail vein.Error.BadWeights } }

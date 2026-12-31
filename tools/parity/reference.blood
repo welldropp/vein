@@ -1,0 +1,113 @@
+/// The reference networks, for `tests/python/test_models.py`.
+///
+///   parity model NAME CLASSES HEIGHT WIDTH OUT   writes a fresh network
+///   parity adopt MODEL WEIGHTS OUT               the network with a checkpoint's tensors
+///   parity learn MODEL DATA OUT RATE             writes the loss before and after one step
+namespace vein.parity
+
+pub fn new_model(args: [str]) needs { std.sys.Fs } fails { std.sys.IoError, vein.Error } {
+    let o = vein.models.Classes { count: step_of(args[2]), height: step_of(args[3]), width: step_of(args[4]), seed: 5 }
+    let file = match args[1] {
+        "resnet18" => vein.models.resnet(.Resnet18, o)?,
+        "resnet50" => vein.models.resnet(.Resnet50, o)?,
+        "mobilenet_v2" => vein.models.mobilenet_v2(o)?,
+        "mobilenet_v3_small" => vein.models.mobilenet_v3(false, o)?,
+        "mobilenet_v3_large" => vein.models.mobilenet_v3(true, o)?,
+        "fcos_resnet18" => vein.models.fcos(.Resnet18, vein.models.Scene { classes: o.count, height: o.height, width: o.width, seed: 5 })?,
+        "fcos_resnet50" => vein.models.fcos(.Resnet50, vein.models.Scene { classes: o.count, height: o.height, width: o.width, seed: 5 })?,
+        "convnext" => convnext.network(o.height, o.width, 3, o.count)?,
+        "vit_b_16" => vein.models.vit(vein.models.Vit {}, o)?,
+        _ => fail vein.Error.Unsupported,
+    }
+    std.sys.Fs.write(args[5], file)?
+}
+
+pub fn adopt_weights(args: [str]) needs { std.sys.Fs } fails { std.sys.IoError, vein.Error } {
+    std.sys.Fs.write(args[3], vein.models.adopt(std.sys.Fs.read(args[1])?, std.sys.Fs.read(args[2])?)?)?
+}
+
+pub fn learn(args: [str]) needs { std.tasks.Tasks, std.sys.Fs, vein.CustomBlock } fails { std.sys.IoError, vein.io.Error, vein.Error } {
+    let net = vein.Net.load(std.sys.Fs.read(args[1])?)?
+    let b = read_batch(std.sys.Fs.read(args[2])?)?
+    let rate = std.num.parse_f32(args[4]) catch { _ => fail vein.Error.Unsupported }
+    let losses: Vec<f32> = []
+    for step in 0..2u64 {
+        let t = vein.Tape.new()
+        let vars = net.params.record(mut t)
+        let x = t.input(b.shape, b.x.clone())
+        let y = net.forward(mut t, x, vars)
+        let flat = t.flatten(y)
+        let loss = t.cross_entropy(flat, b.labels, 0.0)
+        losses.push(t.value(loss)[0])
+        if step == 1 { break }
+        t.backward(loss)
+        net.params.keep_stats(t, vars)
+        let g = vein.Grads.new()
+        g.add(t, vars, 1.0)
+        let o = vein.Optimizer.new(.Sgd { momentum: 0.0, nesterov: false, decay: 0.0 })
+        o.update(mut net.params, g, rate)
+    }
+    write_floats("${args[3]}.losses", losses)?
+    std.sys.Fs.write(args[3], net.to_bytes(.F32)?)?
+}
+
+/// The rows of `objects` in a data file: picture, class, x0, y0, x1, y1.
+priv fn read_objects(file: [u8], pictures: u64) -> Vec<Vec<vein.models.Object>> fails { vein.io.Error } {
+    let rows = floats(vein.io.parse(file)?, file, "objects")?
+    let out: Vec<Vec<vein.models.Object>> = []
+    for _ in 0..pictures { out.push([]) }
+    for i in 0..rows.len() / 6 {
+        let r = rows[i * 6..i * 6 + 6]
+        out[r[0].to_u64()].push(vein.models.Object { class: r[1].to_u32(), area: vein.cv.Box2 { x0: r[2], y0: r[3], x1: r[4], y1: r[5] } })
+    }
+    out
+}
+
+/// parity spot MODEL DATA OUT RATE: the three parts of the detector's loss before and after a step.
+pub fn spot(args: [str]) needs { std.tasks.Tasks, std.sys.Fs, vein.CustomBlock } fails { std.sys.IoError, vein.io.Error, vein.Error } {
+    let net = vein.Net.load(std.sys.Fs.read(args[1])?)?
+    let data = std.sys.Fs.read(args[2])?
+    let b = read_batch(data)?
+    let objects = read_objects(data, b.shape.at(0))?
+    let rate = std.num.parse_f32(args[4]) catch { _ => fail vein.Error.Unsupported }
+    let f = vein.models.Fcos.new(net.input(), net.output())?
+    f.offset = 0.0
+    let losses: Vec<f32> = []
+    for step in 0..2u64 {
+        let t = vein.Tape.new()
+        let vars = net.params.record(mut t)
+        let x = t.input(b.shape, b.x.clone())
+        let y = net.forward(mut t, x, vars)
+        let loss = f.loss(mut t, y, objects)?
+        for v in [loss.class, loss.area, loss.middle] { losses.push(t.value(v)[0]) }
+        if step == 1 { break }
+        t.backward(loss.total)
+        net.params.keep_stats(t, vars)
+        let g = vein.Grads.new()
+        g.add(t, vars, 1.0)
+        let o = vein.Optimizer.new(.Sgd { momentum: 0.0, nesterov: false, decay: 0.0 })
+        o.update(mut net.params, g, rate)
+    }
+    write_floats("${args[3]}.losses", losses)?
+    std.sys.Fs.write(args[3], net.to_bytes(.F32)?)?
+}
+
+/// parity find MODEL DATA OUT LOWEST: rows of picture, class, score and box.
+pub fn find(args: [str]) needs { std.tasks.Tasks, std.sys.Fs, vein.CustomBlock } fails { std.sys.IoError, vein.io.Error, vein.Error } {
+    let e = vein.Infer.new(vein.Model.load(std.sys.Fs.read(args[1])?)?)
+    let b = read_batch(std.sys.Fs.read(args[2])?)?
+    let f = vein.models.Fcos.new(e.input, e.output)?
+    f.offset = 0.0
+    let lowest = std.num.parse_f32(args[4]) catch { _ => fail vein.Error.Unsupported }
+    let (spare, found) = (vein.models.Spare.new(), vein.cv.Found.new())
+    let rows: Vec<f32> = []
+    let each = e.input.len()
+    for i in 0..b.shape.at(0) {
+        f.detect(e.run(1, b.x[i * each..(i + 1) * each]), vein.models.Limits { lowest }, mut spare, mut found)?
+        for j in 0..found.boxes.len() {
+            let a = found.boxes[j]
+            for v in [i.to_f32(), found.classes[j].to_f32(), found.scores[j], a.x0, a.y0, a.x1, a.y1] { rows.push(v) }
+        }
+    }
+    write_floats(args[3], rows)?
+}

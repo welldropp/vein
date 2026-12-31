@@ -1,0 +1,298 @@
+/// FCOS (Tian et al., 2019), a detector without anchor boxes: every cell of five feature maps
+/// says what is there, how far away the four sides of its box are, and how close to the middle
+/// it lies. The maps come from a feature pyramid (Lin et al., 2017) on a residual network.
+///
+/// The file's tensors have torchvision's names, so its checkpoints fit (`adopt`). The output has
+/// one row per cell, from the finest map to the coarsest: a score for each class before the
+/// sigmoid, the distances to the left, top, right and bottom side in strides, and the middle
+/// score before the sigmoid.
+namespace vein.models
+
+/// What a detector is for. `height` and `width` must be multiples of 128, so that every map
+/// covers the picture evenly.
+@derive(Copy, Eq, Show)
+pub struct Scene { pub classes: u64 = 80, pub height: u64 = 640, pub width: u64 = 640, pub seed: u64 = 0 }
+
+priv const LEVELS: u64 = 5
+priv const FINEST: u64 = 8
+
+pub fn fcos(r: Depth, o: Scene) -> Vec<u8> fails { vein.Error } {
+    if o.classes == 0 || o.height == 0 || o.width == 0 || o.height > MAX_SIDE || o.width > MAX_SIDE { fail vein.Error.BadShape }
+    if o.height % 128 != 0 || o.width % 128 != 0 { fail vein.Error.BadShape }
+    let d = Draft.new(o.height, o.width, 3, o.seed)
+    let s = stages(mut d, "backbone.body.", r)?
+    let maps = pyramid(mut d, [s[1], s[2], s[3]])?
+    let rows: Vec<Value> = []
+    for i in 0..LEVELS { rows.push(head(mut d, maps[i], o.classes)?) }
+    let _ = d.step("join", rows, o.classes + 5)
+    // The average colour of ImageNet fills the border.
+    d.finish("letterbox ${o.height} ${o.width} 124;$IMAGENET")?
+}
+
+/// Five maps of 256 channels at strides 8 to 128: each of the first three adds the coarser one to
+/// its own stage, and two more are made by halving.
+priv fn pyramid(mut d: Draft, s: [Value; 3]) -> [Value; 5] fails { vein.Error } {
+    let c: u64 = 256
+    let flat = [s[0]; 3]
+    for i in 0..3u64 { flat[i] = d.conv_from("backbone.fpn.inner_blocks.$i.0", s[i], c, Kernel { k: 1, bias: true }, spread_in(s[i].channels))? }
+    let out = [flat[2]; 5]
+    let above = flat[2]
+    for back in 0..3u64 {
+        let i = 2 - back
+        if back > 0 {
+            let up = d.act("upsample by=2", above)
+            above = d.add(flat[i], up)
+        }
+        out[i] = d.conv_from("backbone.fpn.layer_blocks.$i.0", above, c, Kernel { k: 3, bias: true }, spread_in(c * 9))?
+    }
+    out[3] = d.conv_from("backbone.fpn.extra_blocks.p6", out[2], c, Kernel { k: 3, stride: 2, bias: true }, spread_in(c * 9))?
+    let six = d.act("relu", out[3])
+    out[4] = d.conv_from("backbone.fpn.extra_blocks.p7", six, c, Kernel { k: 3, stride: 2, bias: true }, spread_in(c * 9))?
+    out
+}
+
+/// Keeps the size of what passes, for `inputs` values per output (Glorot and Bengio, 2010).
+priv fn spread_in(inputs: u64) -> Fill { .Uniform { edge: (3.0 / inputs.to_f32()).sqrt() } }
+
+/// The rows of one map. All maps share these weights.
+priv fn head(mut d: Draft, x: Value, classes: u64) -> Value fails { vein.Error } {
+    let start: Fill = .Normal { spread: 0.01 }
+    let last = Kernel { k: 3, bias: true }
+    let a = tower(mut d, "head.classification_head.conv", x)?
+    let name = "head.classification_head.cls_logits"
+    d.tensor("$name.weight", [classes, x.channels, 3, 3], start)?
+    // Every score starts at 0.01, because almost every cell is background (Lin et al., 2017).
+    d.tensor("$name.bias", [classes], .Const { v: -std.f32.ln(99.0) })?
+    let scores = d.step("conv2d $name.weight $name.bias s=1 p=1", [a], classes)
+    let b = tower(mut d, "head.regression_head.conv", x)?
+    let raw = d.conv_from("head.regression_head.bbox_reg", b, 4, last, start)?
+    let sides = d.act("relu", raw)
+    let middle = d.conv_from("head.regression_head.bbox_ctrness", b, 1, last, start)?
+    let all = d.step("concat", [scores, sides, middle], classes + 5)
+    d.act("tokens", all)
+}
+
+priv fn tower(mut d: Draft, name: str, x: Value) -> Value fails { vein.Error } {
+    let y = x
+    for i in 0..4u64 {
+        let a = d.conv_from("$name.${3 * i}", y, x.channels, Kernel { k: 3, bias: true }, .Normal { spread: 0.01 })?
+        let b = d.group_norm("$name.${3 * i + 1}", a, 32)?
+        y = d.act("relu", b)
+    }
+    y
+}
+
+/// An object in a training picture. Corners are in pixels of the network's input.
+@derive(Copy, Show)
+pub struct Object { pub class: u32, pub area: vein.cv.Box2 }
+
+/// Turns objects into a loss and the output into boxes, for one size of picture.
+///
+///   let f = Fcos.new(net.input(), net.output())?
+///   let loss = f.loss(mut t, net.forward(mut t, x, vars), objects)
+///   f.detect(e.run(1, picture), Limits {}, mut spare, mut found)?
+@derive(Copy, Eq, Show)
+pub struct Fcos {
+    pub classes: u64
+    priv height: u64
+    priv width: u64
+    /// Where in a cell its point lies: 0.5 is the middle, as in the paper. The checkpoints of
+    /// torchvision need 0.
+    pub offset: f32
+}
+
+/// From the sizes of a network that `fcos` made.
+pub fn Fcos.new(input: vein.Shape, output: vein.Shape) -> Fcos fails { vein.Error } {
+    if input.h == 0 || input.w == 0 || input.h % 128 != 0 || input.w % 128 != 0 || output.h != 1 || output.c < 6 { fail vein.Error.BadShape }
+    let f = Fcos { classes: output.c - 5, height: input.h, width: input.w, offset: 0.5 }
+    if f.cells() != output.w { fail vein.Error.BadShape }
+    f
+}
+
+priv fn stride_of(level: u64) -> u64 {
+    let s = FINEST
+    for _ in 0..level { s *= 2 }
+    s
+}
+
+/// How many rows the output has.
+pub fn Fcos.cells(f: Fcos) -> u64 {
+    let n: u64 = 0
+    for i in 0..LEVELS { n += (f.height / stride_of(i)) * (f.width / stride_of(i)) }
+    n
+}
+
+/// The point of a cell, and its map.
+@derive(Copy)
+priv struct Spot { x: f64, y: f64, stride: f64, level: u64 }
+
+priv fn Fcos.spot(f: Fcos, level: u64, k: u64) -> Spot {
+    let s = stride_of(level)
+    let w = f.width / s
+    let at = f.offset.to_f64()
+    Spot { x: ((k % w).to_f64() + at) * s.to_f64(), y: ((k / w).to_f64() + at) * s.to_f64(), stride: s.to_f64(), level }
+}
+
+/// Which object each cell should find, or `NOTHING`. A cell takes an object when its point is
+/// inside the box and within 1.5 strides of the middle, and the furthest side is as far away as
+/// its map is for: 4 to 8 strides, with no lower limit on the finest and no upper one on the
+/// coarsest. Of several, the smallest counts.
+pub fn Fcos.assign(f: Fcos, objects: [Object]) -> Vec<u64> {
+    let out = Vec.with_capacity<u64>(f.cells())
+    for level in 0..LEVELS {
+        for k in 0..(f.height / stride_of(level)) * (f.width / stride_of(level)) {
+            let p = f.spot(level, k)
+            let best = NOTHING
+            let least = std.f64.INFINITY
+            for i in 0..objects.len() {
+                let area = (objects[i].area.x1.to_f64() - objects[i].area.x0.to_f64()) * (objects[i].area.y1.to_f64() - objects[i].area.y0.to_f64())
+                if area < least && takes(p, objects[i].area) { best = i; least = area }
+            }
+            out.push(best)
+        }
+    }
+    out
+}
+
+pub const NOTHING: u64 = std.u64.MAX
+
+/// The distances from a point to the left, top, right and bottom side.
+priv fn sides(p: Spot, b: vein.cv.Box2) -> [f64; 4] { [p.x - b.x0.to_f64(), p.y - b.y0.to_f64(), b.x1.to_f64() - p.x, b.y1.to_f64() - p.y] }
+
+priv fn takes(p: Spot, b: vein.cv.Box2) -> bool {
+    let d = sides(p, b)
+    let far: f64 = 0.0
+    for v in d {
+        if !(v > 0.0) { return false }
+        far = std.f64.max(far, v)
+    }
+    // Half the difference of opposite sides is the distance to the middle.
+    let off = std.f64.max((d[0] - d[2]).abs(), (d[1] - d[3]).abs()) / 2.0
+    off < 1.5 * p.stride && (p.level == 0 || far > 4.0 * p.stride) && (p.level == LEVELS - 1 || far < 8.0 * p.stride)
+}
+
+/// The three parts of the loss, and their sum to call `backward` on.
+@derive(Copy)
+pub struct FcosLoss { pub total: vein.Var, pub class: vein.Var, pub area: vein.Var, pub middle: vein.Var, pub found: u64 }
+
+/// The loss of a batch; `objects` has one list per picture. Focal loss over all cells, then GIoU
+/// and the middle score where there is an object, each divided by the number of those cells.
+pub fn Fcos.loss(f: Fcos, mut t: vein.Tape, out: vein.Var, objects: [Vec<Object>]) -> FcosLoss needs { std.tasks.Tasks } fails { vein.Error } {
+    let cells = f.cells()
+    let k = f.classes
+    let n = objects.len()
+    let s = t.shape(out)
+    if n == 0 || s.len() != n * cells * (k + 5) || s.last() != k + 5 { fail vein.Error.BadShape }
+    let want = Vec.filled<f32>(n * cells * k, 0.0)
+    let where_at: Vec<u32> = []
+    let boxes: Vec<f32> = []
+    let points: Vec<f32> = []
+    let scales: Vec<f32> = []
+    let middles: Vec<f32> = []
+    for i in 0..n {
+        for o in objects[i] { if o.class.to_u64() >= k || !(o.area.x0 < o.area.x1 && o.area.y0 < o.area.y1) { fail vein.Error.BadShape } }
+        let mine = f.assign(objects[i])
+        let row: u64 = 0
+        for level in 0..LEVELS {
+            for c in 0..(f.height / stride_of(level)) * (f.width / stride_of(level)) {
+                let at = row
+                row += 1
+                if mine[at] == NOTHING { continue }
+                let o = objects[i][mine[at]]
+                let p = f.spot(level, c)
+                let d = sides(p, o.area)
+                want[(i * cells + at) * k + o.class.to_u64()] = 1.0
+                where_at.push((i * cells + at).to_u32())
+                for v in [o.area.x0, o.area.y0, o.area.x1, o.area.y1] { boxes.push(v) }
+                for v in [p.x, p.y, p.x, p.y] { points.push(v.to_f32()) }
+                for v in [-p.stride, -p.stride, p.stride, p.stride] { scales.push(v.to_f32()) }
+                let across = std.f64.min(d[0], d[2]) / std.f64.max(d[0], d[2])
+                let down = std.f64.min(d[1], d[3]) / std.f64.max(d[1], d[3])
+                middles.push((across * down).sqrt().to_f32())
+            }
+        }
+    }
+    let rows = t.reshape(out, vein.Dims.of([n * cells, k + 5]))
+    let scores = t.slice(rows, 1, 0, k)
+    let mean = t.loss(scores, want, .Focal { alpha: 0.25, gamma: 2.0 })
+    let found = where_at.len()
+    let class = times(mut t, mean, (n * cells * k).to_f64() / std.num.max(1, found).to_f64())
+    if found == 0 {
+        let none = t.input(vein.Dims.of([]), [0.0f32])
+        return FcosLoss { total: class, class, area: none, middle: none, found }
+    }
+    // The rows of the cells that have an object.
+    let picked = t.embedding(vein.Weight.of(rows), where_at)
+    let four = vein.Dims.of([found, 4])
+    let reach = t.mul(t.reshape(t.slice(picked, 1, k, k + 4), four), t.input(four, move scales))
+    let area = t.box_loss(t.add(reach, t.input(four, move points)), boxes, .Giou)
+    let near = t.slice(picked, 1, k + 4, k + 5)
+    let middle = t.loss(near, middles, .Bce)
+    let both = t.add(area, middle)
+    FcosLoss { total: t.add(class, both), class, area, middle, found }
+}
+
+priv fn times(mut t: vein.Tape, x: vein.Var, by: f64) -> vein.Var needs { std.tasks.Tasks } { t.curve(x, .Affine { scale: by.to_f32(), shift: 0.0 }) }
+
+/// Which detections to keep: scores over `lowest`, at most `before` of each map, those that
+/// overlap a better one of their class by no more than `overlap`, and at most `most` in all.
+@derive(Copy, Eq, Show)
+pub struct Limits { pub lowest: f32 = 0.2, pub overlap: f32 = 0.6, pub before: u64 = 1000, pub most: u64 = 100 }
+
+/// Buffers that `detect` uses again for the next picture.
+pub struct Spare { priv all: vein.cv.Found, priv level: vein.cv.Found, priv order: Vec<u64>, priv keep: Vec<u64> }
+pub fn Spare.new() -> Spare { Spare { all: vein.cv.Found.new(), level: vein.cv.Found.new(), order: [], keep: [] } }
+
+/// Replaces `found` by the detections in one picture's output, best first. A box's score is the
+/// root of its class score times its middle score. One cell may give several classes.
+pub fn Fcos.detect(f: Fcos, out: [f32], o: Limits, mut spare: Spare, mut found: vein.cv.Found) fails { vein.Error } {
+    let wide = f.classes + 5
+    if out.len() != f.cells() * wide { fail vein.Error.BadShape }
+    spare.all.clear()
+    let row: u64 = 0
+    for level in 0..LEVELS {
+        spare.level.clear()
+        for c in 0..(f.height / stride_of(level)) * (f.width / stride_of(level)) {
+            let v = out[row * wide..(row + 1) * wide]
+            row += 1
+            let near = sigmoid(v[f.classes + 4])
+            // No class can lift the score above the root of `near`.
+            if !(near.sqrt() > o.lowest) { continue }
+            for k in 0..f.classes {
+                let score = (sigmoid(v[k]) * near).sqrt()
+                if !(score > o.lowest) { continue }
+                let p = f.spot(level, c)
+                let far = v[f.classes..f.classes + 4]
+                spare.level.boxes.push(vein.cv.Box2 {
+                    x0: inside(p.x - far[0].to_f64() * p.stride, f.width), y0: inside(p.y - far[1].to_f64() * p.stride, f.height),
+                    x1: inside(p.x + far[2].to_f64() * p.stride, f.width), y1: inside(p.y + far[3].to_f64() * p.stride, f.height),
+                })
+                spare.level.scores.push(score)
+                spare.level.classes.push(k.to_u32())
+            }
+        }
+        best_first(spare.level.scores, mut spare.order)
+        for i in 0..std.num.min(o.before, spare.order.len()) { copy(spare.level, spare.order[i], mut spare.all) }
+    }
+    let done: Result<(), vein.cv.Error> = try { vein.cv.nms_by_class(spare.all.boxes, spare.all.scores, spare.all.classes, o.overlap, mut spare.order, mut spare.keep)? }
+    if done is .Err(_) { fail vein.Error.BadShape }
+    found.clear()
+    for i in 0..std.num.min(o.most, spare.keep.len()) { copy(spare.all, spare.keep[i], mut found) }
+}
+
+priv fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + std.f32.exp(-x)) }
+priv fn inside(v: f64, side: u64) -> f32 { std.f64.clamp(v, 0.0, side.to_f64()).to_f32() }
+
+priv fn copy(from: vein.cv.Found, i: u64, mut to: vein.cv.Found) {
+    to.boxes.push(from.boxes[i])
+    to.scores.push(from.scores[i])
+    to.classes.push(from.classes[i])
+}
+
+priv fn best_first(scores: [f32], mut order: Vec<u64>) {
+    order.clear()
+    for i in 0..scores.len() { order.push(i) }
+    std.slice.sort_unstable_by(mut order, { (a: u64, b: u64) -> Ordering =>
+        if scores[a] > scores[b] { .Less } else if scores[a] < scores[b] { .Greater } else { a.cmp(b) }
+    })
+}

@@ -1,0 +1,235 @@
+/// Image classifiers, written from their papers. Tensors have torchvision's names and start as
+/// they do there, so its checkpoints fit (`adopt`). torchvision's dropout is left out.
+namespace vein.models
+
+/// What a classifier is for.
+@derive(Copy, Eq, Show)
+pub struct Classes { pub count: u64 = 1000, pub height: u64 = 224, pub width: u64 = 224, pub seed: u64 = 0 }
+
+priv fn begin(o: Classes) -> Draft { Draft.new(o.height, o.width, 3, o.seed) }
+
+/// The middle of the picture, scaled as ImageNet networks are used: 224 out of 256.
+priv fn finish(mut d: Draft, o: Classes) -> Vec<u8> fails { vein.Error } {
+    let side = std.num.max(o.height, o.width)
+    if o.height == 0 || o.width == 0 || side > MAX_SIDE { fail vein.Error.BadShape }
+    d.finish("resize ${(side * 8 + 3) / 7};crop ${o.height} ${o.width};$IMAGENET")?
+}
+
+priv const IMAGENET: str = "mean 0.485 0.456 0.406;std 0.229 0.224 0.225"
+
+/// A linear layer's usual start in PyTorch, for `inputs` values per output.
+priv fn even(inputs: u64) -> Fill { .Uniform { edge: 1.0 / inputs.to_f32().sqrt() } }
+
+@derive(Copy)
+priv enum After { Nothing, Relu, Relu6, Hardswish }
+
+/// Convolution, batch normalisation and an activation. `slow` moves the running statistics by
+/// 0.01, as MobileNetV3 does.
+@derive(Copy)
+priv struct Unit { k: Kernel, act: After = .Nothing, slow: bool = false }
+priv fn unit(mut d: Draft, conv: str, norm: str, x: Value, out: u64, u: Unit) -> Value fails { vein.Error } {
+    let y = d.conv(conv, x, out, u.k)?
+    let z = d.batch_norm_with(norm, y, if u.slow { "eps=0.001 momentum=0.01" } else { "eps=1e-05" })?
+    match u.act {
+        .Nothing => z,
+        .Relu => d.act("relu", z),
+        .Relu6 => d.act("relu6", z),
+        .Hardswish => d.act("hardswish", z),
+    }
+}
+
+/// Which residual network (He et al., 2016).
+@derive(Copy, Eq, Show)
+pub enum Depth { Resnet18, Resnet50 }
+
+priv fn Depth.blocks(r: Depth) -> [u64; 4] { match r { .Resnet18 => [2, 2, 2, 2], .Resnet50 => [3, 4, 6, 3] } }
+/// How much wider a block's result is than its middle.
+priv fn Depth.wider(r: Depth) -> u64 { match r { .Resnet18 => 1, .Resnet50 => 4 } }
+
+/// Two 3x3 convolutions, or a narrow 3x3 one between two of 1x1, beside a shortcut.
+priv fn residual(mut d: Draft, name: str, x: Value, width: u64, stride: u64, r: Depth) -> Value fails { vein.Error } {
+    let out = width * r.wider()
+    let y = match r {
+        .Resnet18 => {
+            let a = unit(mut d, "$name.conv1", "$name.bn1", x, width, Unit { k: Kernel { k: 3, stride }, act: .Relu })?
+            unit(mut d, "$name.conv2", "$name.bn2", a, out, Unit { k: Kernel { k: 3 } })?
+        }
+        .Resnet50 => {
+            // The stride is in the middle, as in torchvision; the paper has it in the first.
+            let a = unit(mut d, "$name.conv1", "$name.bn1", x, width, Unit { k: Kernel { k: 1 }, act: .Relu })?
+            let b = unit(mut d, "$name.conv2", "$name.bn2", a, width, Unit { k: Kernel { k: 3, stride }, act: .Relu })?
+            unit(mut d, "$name.conv3", "$name.bn3", b, out, Unit { k: Kernel { k: 1 } })?
+        }
+    }
+    let short = if stride > 1 || x.channels != out {
+        unit(mut d, "$name.downsample.0", "$name.downsample.1", x, out, Unit { k: Kernel { k: 1, stride } })?
+    } else { x }
+    let sum = d.add(y, short)
+    d.act("relu", sum)
+}
+
+/// The four stages of a residual network, at strides 4, 8, 16 and 32. `name` goes before each
+/// tensor's name.
+priv fn stages(mut d: Draft, name: str, r: Depth) -> [Value; 4] fails { vein.Error } {
+    let image = d.input()
+    let a = unit(mut d, "${name}conv1", "${name}bn1", image, 64, Unit { k: Kernel { k: 7, stride: 2 }, act: .Relu })?
+    let x = d.act("maxpool k=3 s=2 p=1", a)
+    let out = [x; 4]
+    let width: u64 = 64
+    for i in 0..4u64 {
+        for j in 0..r.blocks()[i] {
+            x = residual(mut d, "${name}layer${i + 1}.$j", x, width, if i > 0 && j == 0 { 2 } else { 1 }, r)?
+        }
+        out[i] = x
+        width *= 2
+    }
+    out
+}
+
+pub fn resnet(r: Depth, o: Classes) -> Vec<u8> fails { vein.Error } {
+    let d = begin(o)
+    let last = stages(mut d, "", r)?[3]
+    let y = d.average(last)
+    let _ = d.linear("fc", y, o.count, even(y.channels))?
+    finish(mut d, o)?
+}
+
+/// MobileNetV2 (Sandler et al., 2018): thin layers joined by shortcuts, wide ones in between.
+pub fn mobilenet_v2(o: Classes) -> Vec<u8> fails { vein.Error } {
+    let d = begin(o)
+    let image = d.input()
+    let x = unit(mut d, "features.0.0", "features.0.1", image, 32, Unit { k: Kernel { k: 3, stride: 2 }, act: .Relu6 })?
+    let at: u64 = 1
+    // The paper's table 2: expansion, channels, repeats, stride of the first.
+    for (wider, out, repeats, stride) in [(1u64, 16u64, 1u64, 1u64), (6, 24, 2, 2), (6, 32, 3, 2), (6, 64, 4, 2), (6, 96, 3, 1), (6, 160, 3, 2), (6, 320, 1, 1)] {
+        for j in 0..repeats {
+            x = inverted(mut d, "features.$at.conv", x, out, wider, if j == 0 { stride } else { 1 })?
+            at += 1
+        }
+    }
+    let y = unit(mut d, "features.$at.0", "features.$at.1", x, 1280, Unit { k: Kernel { k: 1 }, act: .Relu6 })?
+    let z = d.average(y)
+    let _ = d.linear("classifier.1", z, o.count, .Normal { spread: 0.01 })?
+    finish(mut d, o)?
+}
+
+priv fn inverted(mut d: Draft, name: str, x: Value, out: u64, wider: u64, stride: u64) -> Value fails { vein.Error } {
+    let inner = x.channels * wider
+    let (y, at): (Value, u64) = if wider > 1 {
+        (unit(mut d, "$name.0.0", "$name.0.1", x, inner, Unit { k: Kernel { k: 1 }, act: .Relu6 })?, 1)
+    } else { (x, 0) }
+    let z = unit(mut d, "$name.$at.0", "$name.$at.1", y, inner, Unit { k: Kernel { k: 3, stride, groups: inner }, act: .Relu6 })?
+    let thin = unit(mut d, "$name.${at + 1}", "$name.${at + 2}", z, out, Unit { k: Kernel { k: 1 } })?
+    if stride == 1 && x.channels == out { d.add(x, thin) } else { thin }
+}
+
+/// One row of the MobileNetV3 tables.
+@derive(Copy)
+priv struct Bneck { k: u64, inner: u64, out: u64, squeeze: bool, hard: bool, stride: u64 }
+priv fn row(k: u64, inner: u64, out: u64, squeeze: bool, hard: bool, stride: u64) -> Bneck { Bneck { k, inner, out, squeeze, hard, stride } }
+
+/// MobileNetV3 (Howard et al., 2019), the large one or the small one.
+pub fn mobilenet_v3(large: bool, o: Classes) -> Vec<u8> fails { vein.Error } {
+    let rows: Vec<Bneck> = if large {
+        [row(3, 16, 16, false, false, 1), row(3, 64, 24, false, false, 2), row(3, 72, 24, false, false, 1),
+            row(5, 72, 40, true, false, 2), row(5, 120, 40, true, false, 1), row(5, 120, 40, true, false, 1),
+            row(3, 240, 80, false, true, 2), row(3, 200, 80, false, true, 1), row(3, 184, 80, false, true, 1), row(3, 184, 80, false, true, 1),
+            row(3, 480, 112, true, true, 1), row(3, 672, 112, true, true, 1),
+            row(5, 672, 160, true, true, 2), row(5, 960, 160, true, true, 1), row(5, 960, 160, true, true, 1)]
+    } else {
+        [row(3, 16, 16, true, false, 2), row(3, 72, 24, false, false, 2), row(3, 88, 24, false, false, 1),
+            row(5, 96, 40, true, true, 2), row(5, 240, 40, true, true, 1), row(5, 240, 40, true, true, 1),
+            row(5, 120, 48, true, true, 1), row(5, 144, 48, true, true, 1),
+            row(5, 288, 96, true, true, 2), row(5, 576, 96, true, true, 1), row(5, 576, 96, true, true, 1)]
+    }
+    let d = begin(o)
+    let image = d.input()
+    let x = unit(mut d, "features.0.0", "features.0.1", image, 16, Unit { k: Kernel { k: 3, stride: 2 }, act: .Hardswish, slow: true })?
+    for i in 0..rows.len() { x = bneck(mut d, "features.${i + 1}.block", x, rows[i])? }
+    let n = rows.len() + 1
+    let y = unit(mut d, "features.$n.0", "features.$n.1", x, x.channels * 6, Unit { k: Kernel { k: 1 }, act: .Hardswish, slow: true })?
+    let mean = d.average(y)
+    let z = d.linear("classifier.0", mean, if large { 1280 } else { 1024 }, .Normal { spread: 0.01 })?
+    let h = d.act("hardswish", z)
+    let _ = d.linear("classifier.3", h, o.count, .Normal { spread: 0.01 })?
+    finish(mut d, o)?
+}
+
+priv fn bneck(mut d: Draft, name: str, x: Value, r: Bneck) -> Value fails { vein.Error } {
+    let act: After = if r.hard { .Hardswish } else { .Relu }
+    let y = x
+    let at: u64 = 0
+    if r.inner != x.channels {
+        y = unit(mut d, "$name.0.0", "$name.0.1", x, r.inner, Unit { k: Kernel { k: 1 }, act, slow: true })?
+        at += 1
+    }
+    let deep = Kernel { k: r.k, stride: r.stride, groups: r.inner }
+    y = unit(mut d, "$name.$at.0", "$name.$at.1", y, r.inner, Unit { k: deep, act, slow: true })?
+    at += 1
+    if r.squeeze {
+        y = squeeze(mut d, "$name.$at", y, eighths(r.inner / 4))?
+        at += 1
+    }
+    let z = unit(mut d, "$name.$at.0", "$name.$at.1", y, r.out, Unit { k: Kernel { k: 1 }, slow: true })?
+    if r.stride == 1 && x.channels == r.out { d.add(z, x) } else { z }
+}
+
+/// Squeeze and excitation (Hu et al., 2018): one factor per channel, worked out from the means.
+priv fn squeeze(mut d: Draft, name: str, x: Value, narrow: u64) -> Value fails { vein.Error } {
+    let mean = d.average(x)
+    let a = d.conv_from("$name.fc1", mean, narrow, Kernel { k: 1, bias: true }, .Normal { spread: (2.0 / narrow.to_f32()).sqrt() })?
+    let b = d.act("relu", a)
+    let c = d.conv("$name.fc2", b, x.channels, Kernel { k: 1, bias: true })?
+    let by = d.act("hardsigmoid", c)
+    d.step("mul", [x, by], x.channels)
+}
+
+/// The nearest multiple of 8 that is not more than a tenth smaller.
+priv fn eighths(n: u64) -> u64 {
+    let near = std.num.max(8, (n + 4) / 8 * 8)
+    if near * 10 < n * 9 { near + 8 } else { near }
+}
+
+/// The shape of a Vision Transformer (Dosovitskiy et al., 2021). The default is ViT-B/16.
+@derive(Copy, Eq, Show)
+pub struct Vit { pub patch: u64 = 16, pub layers: u64 = 12, pub heads: u64 = 12, pub width: u64 = 768, pub inner: u64 = 3072 }
+
+pub fn vit(v: Vit, o: Classes) -> Vec<u8> fails { vein.Error } {
+    if v.patch == 0 || o.height % v.patch != 0 || o.width % v.patch != 0 || v.heads == 0 || v.width % v.heads != 0 { fail vein.Error.BadShape }
+    if o.height > MAX_SIDE || o.width > MAX_SIDE || v.width > MAX_SIDE || v.inner > MAX_SIDE || v.width == 0 || v.patch > MAX_SIDE { fail vein.Error.BadShape }
+    let d = begin(o)
+    let c = v.width
+    let image = d.input()
+    let inputs = 3.0 * v.patch.to_f32() * v.patch.to_f32()
+    let grid = d.conv_from("conv_proj", image, c, Kernel { k: v.patch, stride: v.patch, pad: false, bias: true }, .Normal { spread: 1.0 / inputs.sqrt() })?
+    let row = d.act("tokens", grid)
+    d.tensor("class_token", [1, 1, c], .Const { v: 0.0 })?
+    let all = d.act("prepend class_token", row)
+    d.tensor("encoder.pos_embedding", [1, (o.height / v.patch) * (o.width / v.patch) + 1, c], .Normal { spread: 0.02 })?
+    let x = d.act("addparam encoder.pos_embedding", all)
+    for i in 0..v.layers { x = encoder(mut d, "encoder.layers.encoder_layer_$i", x, v)? }
+    let y = d.layer_norm("encoder.ln", x)?
+    let first = d.act("take i=0", y)
+    let _ = d.linear("heads.head", first, o.count, .Const { v: 0.0 })?
+    finish(mut d, o)?
+}
+
+/// Attention, then two dense layers, each normalised first and beside a shortcut.
+priv fn encoder(mut d: Draft, name: str, x: Value, v: Vit) -> Value fails { vein.Error } {
+    let c = v.width
+    let a = d.layer_norm("$name.ln_1", x)?
+    // Glorot and Bengio, 2010.
+    d.tensor("$name.self_attention.in_proj_weight", [3 * c, c], .Uniform { edge: (6.0 / (4 * c).to_f32()).sqrt() })?
+    d.tensor("$name.self_attention.in_proj_bias", [3 * c], .Const { v: 0.0 })?
+    d.tensor("$name.self_attention.out_proj.weight", [c, c], even(c))?
+    d.tensor("$name.self_attention.out_proj.bias", [c], .Const { v: 0.0 })?
+    let names = "$name.self_attention.in_proj_weight $name.self_attention.in_proj_bias $name.self_attention.out_proj.weight $name.self_attention.out_proj.bias"
+    let b = d.step("attention $names heads=${v.heads}", [a], c)
+    let mixed = d.add(b, x)
+    let e = d.layer_norm("$name.ln_2", mixed)?
+    let edge = (6.0 / (c + v.inner).to_f32()).sqrt()
+    let f = d.dense("$name.mlp.0", e, v.inner, .Uniform { edge })?
+    let g = d.act("gelu", f)
+    let h = d.dense("$name.mlp.3", g, c, .Uniform { edge })?
+    d.add(mixed, h)
+}

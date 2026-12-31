@@ -1,0 +1,4 @@
+Workspace {
+    toolchain: "0.0.28"
+    members: ["block", "tune", "lib", "vein/core", "vein/io", "vein/cv", "vein/models", "vein/sdk/cabi"]
+}

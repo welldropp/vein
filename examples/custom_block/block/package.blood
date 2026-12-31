@@ -1,0 +1,8 @@
+/// The example block. An outside repository keeps this package and replaces what is in it.
+Package {
+    name: "convnext"
+    src: "."
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "vein" }, Dep { name: "vein.models" }]
+}

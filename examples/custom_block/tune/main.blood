@@ -1,0 +1,99 @@
+/// blood run tune.main -- OUT
+///
+/// Trains a network with the custom block to tell the direction of stripes, then keeps what it
+/// learned and teaches it a new question: how wide are they? Put your own pictures in `draw`.
+namespace tune
+
+priv const SIDE: u64 = 16
+
+/// Pictures, one after another as `[height, width, 1]`, and the class of each.
+pub struct Batch { pub x: Vec<f32>, pub labels: Vec<u32> }
+
+/// What to ask about a picture.
+@derive(Copy, Eq)
+pub enum Question { Direction, Width }
+
+pub fn Question.classes(q: Question) -> u64 { match q { .Direction => 3, .Width => 2 } }
+
+/// Stripes across, down or slanted, narrow or wide, with noise on top.
+pub fn draw(q: Question, n: u64, mut rng: std.rand.Rng) -> Batch {
+    let x = Vec.with_capacity<f32>(n * SIDE * SIDE)
+    let labels: Vec<u32> = []
+    for _ in 0..n {
+        let direction = rng.below(3)
+        let wide = rng.below(2)
+        let turn: f32 = if wide == 1 { 0.7 } else { 1.5 }
+        let start = rng.range_f32(0.0, 6.28)
+        for i in 0..SIDE {
+            for j in 0..SIDE {
+                let along = match direction { 0 => i.to_f32(), 1 => j.to_f32(), _ => (i + j).to_f32() * 0.7071 }
+                x.push(std.f32.sin(along * turn + start) + rng.normal_f32() * 0.5)
+            }
+        }
+        labels.push(if q == .Direction { direction } else { wide }.to_u32())
+    }
+    Batch { x: move x, labels: move labels }
+}
+
+/// Trains whatever isn't frozen. Returns the last loss.
+pub fn train(mut net: vein.Net, q: Question, steps: u64, mut rng: std.rand.Rng) -> f32 needs { std.tasks.Tasks, vein.CustomBlock } {
+    let opt = vein.Optimizer.new(vein.Rule.adamw(0.01))
+    let plan = vein.Schedule { rate: 0.01, warmup: 10, decay: .Cosine { steps, floor: 0.0 } }
+    let last: f32 = 0.0
+    for step in 0..steps {
+        let b = draw(q, 32, mut rng)
+        let t = vein.Tape.new()
+        let vars = net.params.record(mut t)
+        let x = t.input(vein.Dims.of([32, SIDE, SIDE, 1]), b.x.clone())
+        let y = net.forward(mut t, x, vars)
+        let loss = t.cross_entropy(t.flatten(y), b.labels, 0.0)
+        t.backward(loss)
+        net.params.keep_stats(t, vars)
+        let g = vein.Grads.new()
+        g.add(t, vars, 1.0)
+        opt.update(mut net.params, g, plan.at(step))
+        last = t.value(loss)[0]
+    }
+    last
+}
+
+/// The share of new pictures that the network gets right.
+pub fn score(net: vein.Net, q: Question, mut rng: std.rand.Rng) -> f64 needs { std.tasks.Tasks, vein.CustomBlock } {
+    let n: u64 = 256
+    let b = draw(q, n, mut rng)
+    let e = vein.Infer.new(net.to_model())
+    let out = e.run(n, b.x)
+    let classes = q.classes()
+    let right: u64 = 0
+    for i in 0..n {
+        let best: u64 = 0
+        for k in 0..classes { if out[i * classes + k] > out[i * classes + best] { best = k } }
+        if best == b.labels[i].to_u64() { right += 1 }
+    }
+    right.to_f64() / n.to_f64()
+}
+
+/// Keeps the first layer as it is. The blocks and a new last layer learn the new question.
+pub fn teach(mut net: vein.Net, q: Question, mut rng: std.rand.Rng) needs { vein.CustomBlock } fails { vein.Error } {
+    let _ = net.freeze("")
+    let _ = net.unfreeze("blocks.")
+    net.new_head(q.classes(), mut rng)?
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, vein.Error } {
+    let args = std.os.args()
+    if args.len() != 1 {
+        std.sys.Stdio.write_out("usage: tune OUT\n")?
+        return
+    }
+    provide { std.tasks.PoolTasks, convnext.ConvNext } {
+        let rng = std.rand.seeded(1)
+        let net = vein.Net.load(convnext.network(SIDE, SIDE, 1, 3)?)?
+        let first = train(mut net, .Direction, 200, mut rng)
+        std.sys.Stdio.write_out("direction: loss $first, right ${score(net, .Direction, mut rng)}\n")?
+        teach(mut net, .Width, mut rng)?
+        let second = train(mut net, .Width, 100, mut rng)
+        std.sys.Stdio.write_out("width: loss $second, right ${score(net, .Width, mut rng)}\n")?
+        std.sys.Fs.write(args[0], net.to_bytes(.F32)?)?
+    }
+}

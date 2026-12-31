@@ -10,7 +10,7 @@ Every test also passes on GitHub's Linux machines, except the two that need down
 
 | Works | Proof |
 |---|---|
-| Vein's 553 Blood tests: image codecs (471), vision, engines, model reader, custom block gradients | `blood test` (also runs Heme's own) |
+| Vein's 565 Blood tests: image codecs (471), vision, engines, model reader, reference networks, custom block gradients | `blood test` (also runs Heme's own) |
 | Gradients of the MNIST network within 1e-5 of PyTorch | `pytest tests/python/test_gradients.py` |
 | MNIST after two epochs of training: 98.38% (97.90% after one), about 12,000 images per second | `app/`, run by hand with the dataset |
 | ResNet-18 and MobileNetV2 with **pretrained weights** on 100 COCO photos: every top class as PyTorch. Largest difference, relative to the largest output: 1.6e-5 with the core engine, 2.3e-5 with Heme | `python tools/fetch_pretrained.py`, then `pytest tests/python/test_pretrained.py` |
@@ -18,7 +18,7 @@ Every test also passes on GitHub's Linux machines, except the two that need down
 | The exporter refuses what Vein can't reproduce; 3,000 damaged network descriptions are refused or run, and none traps | same |
 | F16 and BF16 files; 300 damaged model files are refused without a trap; `vein.h` agrees with the compiler's header | `pytest tests/python/test_bridge.py` |
 | Both engines within 1e-5 of PyTorch | `pytest tests/python/test_engines.py` |
-| WebAssembly module, 435,973 bytes, same answers in Node.js | `pytest tests/python/test_wasm.py` |
+| WebAssembly module, 439,923 bytes, same answers in Node.js | `pytest tests/python/test_wasm.py` |
 
 ## Training and fine-tuning
 
@@ -31,6 +31,19 @@ Every test also passes on GitHub's Linux machines, except the two that need down
 | A run resumed from a `.vein` file writes the same bytes as an uninterrupted one | same, `blood test core/train` |
 | `f16` storage while training, with loss scaling, and `f16` files | same |
 | Settings such as strides and padding of any size are refused or run, and none traps | `blood test core/train` |
+
+## Reference networks and your own blocks
+
+"One step" means: the same starting weights, one SGD step, and the loss before and after it within 1e-4 of PyTorch in `f64`. PyTorch's own `f32` must pass the same limit in each test. The weights come from a few steps of PyTorch training, because fresh ones make even PyTorch's `f32` and `f64` differ by more.
+
+| Works | Proof |
+|---|---|
+| ResNet-18 and 50, MobileNetV2 and V3, ViT-B/16 written in Blood: one step agrees; names, shapes and initial values as torchvision, and the same description as the exporter writes for torchvision's network | `pytest tests/python/test_models.py` |
+| FCOS, a detector without anchor boxes, on ResNet-18 and 50: one step agrees in all three parts of the loss; the same boxes and classes as torchvision, scores within 1e-5 | same |
+| FCOS on both engines and in ONNX Runtime within 1e-4 of PyTorch, relative to the largest output | same |
+| Turning outputs into boxes allocates nothing once its buffers have grown | `blood test models` |
+| The ConvNeXt block in `examples/custom_block`: every gradient equals a measured slope, and one step agrees with torchvision's block | `blood test examples/custom_block`, `pytest tests/python/test_models.py` |
+| A repository outside this one, made with the commands in `examples/custom_block/README.md`, tests, trains and ships its own block without editing Vein; PyTorch loads the result with the same outputs, within 1e-5 | `pytest tests/python/test_custom_block.py` |
 
 ## Model files
 
@@ -64,7 +77,8 @@ Sizes include 1x1, 1xN, Nx1 and odd ones; contents are random, extreme and flat.
 
 - macOS, Windows, arm64, browsers and any GPU.
 - Speed of the filters outside the edge pipeline, and speed on arm64.
-- mAP of a real detector. The scores are compared on made-up boxes; reference detectors come with M4.
+- mAP of a trained detector. FCOS agrees with torchvision after short training on made-up pictures, but it hasn't run with pretrained weights or on COCO: the download was blocked where these checks ran.
+- Training a reference network from scratch to a published accuracy.
 
 ## Known limits
 
@@ -80,5 +94,7 @@ Sizes include 1x1, 1xN, Nx1 and odd ones; contents are random, extreme and flat.
 - Training runs on the CPU only, and from Blood only. Python and C load and run the results.
 - ONNX transformers from other programs are refused, and so is ConvNeXt from PyTorch's newer exporter. Quantised GGUF tensors are refused.
 - The browser module reads safetensors and `.vein`, not GGUF or ONNX.
-- A model has one input and one output. A detector with several outputs must join them first.
+- A model has one input and one output. A detector with several outputs must join them first, as `vein.models.fcos` does.
+- `vein.models.fcos` takes pictures whose sides are multiples of 128.
+- Custom blocks can't be exported to ONNX and run on the core engine only.
 - `VEIN_E_HANDLE` doesn't distinguish a freed model from a busy one.

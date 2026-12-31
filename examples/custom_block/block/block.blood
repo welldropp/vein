@@ -1,0 +1,63 @@
+/// The residual block of ConvNeXt (Liu et al., 2022): a 7x7 convolution of each channel by itself,
+/// layer normalisation, two dense layers with a GELU in between, one trained factor per channel,
+/// and a shortcut around it all.
+///
+/// Nothing here computes a gradient. The block is made of tape operations, which know theirs.
+namespace convnext
+
+/// The number after `custom` in the network's description.
+pub const BLOCK: u32 = 1
+
+/// Provide this layer wherever a network with the block is loaded, trained or run.
+pub layer ConvNext: vein.CustomBlock needs { std.tasks.Tasks } {
+    /// Files are not to be trusted: whatever `forward` relies on is checked here. A parameter's
+    /// last dimension is `c`; the others are multiplied into `w`.
+    fn shape(id: u32, input: vein.Shape, params: [vein.Shape]) -> Option<vein.Shape> {
+        if id != BLOCK || params.len() != 9 { return .None }
+        let c = input.c
+        // conv: [c, 1, 7, 7]; norm: [c]; wide: [4c, c]; thin: [c, 4c]; scale: [c, 1, 1].
+        let want: [(u64, u64); 9] = [(c * 7, 7), (1, c), (1, c), (1, c), (4 * c, c), (1, 4 * c), (c, 4 * c), (1, c), (c, 1)]
+        for i in 0..9u64 { if (params[i].w, params[i].c) != want[i] { return .None } }
+        .Some(input)
+    }
+
+    /// `x` is `[n, h, w, c]`. Parameters come in PyTorch's order of numbers.
+    fn forward(_id: u32, mut t: vein.Tape, x: vein.Var, params: [vein.Var]) -> vein.Var {
+        let c = t.shape(x).at(3)
+        // Vein's kernels are [h, w, in, out] and its matrices [in, out].
+        let kernel = t.permute(t.reshape(params[0], vein.Dims.of([c, 1, 7, 7])), [2, 3, 1, 0])
+        let y = t.conv(x, vein.Weight.of(kernel), vein.Weight.of(params[1]), vein.Conv { groups: c, ..vein.Conv.same(7) })
+        let z = t.layer_norm(y, vein.Weight.of(params[2]), vein.Weight.of(params[3]), 1.0e-6)
+        let wide = t.curve(matrix(mut t, z, params[4], params[5]), .Gelu)
+        let thin = matrix(mut t, wide, params[6], params[7])
+        let scaled = t.mul(thin, t.reshape(params[8], vein.Dims.of([c])))
+        t.add(x, scaled)
+    }
+}
+
+priv fn matrix(mut t: vein.Tape, x: vein.Var, w: vein.Var, b: vein.Var) -> vein.Var needs { std.tasks.Tasks } {
+    let turned = t.permute(w, [1, 0])
+    t.linear(x, vein.Weight.of(turned), vein.Weight.of(b))
+}
+
+/// Adds a block to a network, with the paper's initial values and torchvision's names, so that
+/// PyTorch can load the file.
+pub fn add(mut d: vein.models.Draft, name: str, x: vein.models.Value) -> vein.models.Value fails { vein.Error } {
+    let c = x.channels
+    let weight: vein.models.Fill = .Normal { spread: 0.02 }
+    let zero: vein.models.Fill = .Const { v: 0.0 }
+    d.tensor("$name.block.0.weight", [c, 1, 7, 7], weight)?
+    d.tensor("$name.block.0.bias", [c], zero)?
+    d.tensor("$name.block.2.weight", [c], .Const { v: 1.0 })?
+    d.tensor("$name.block.2.bias", [c], zero)?
+    d.tensor("$name.block.3.weight", [4 * c, c], weight)?
+    d.tensor("$name.block.3.bias", [4 * c], zero)?
+    d.tensor("$name.block.5.weight", [c, 4 * c], weight)?
+    d.tensor("$name.block.5.bias", [c], zero)?
+    d.tensor("$name.layer_scale", [c, 1, 1], .Const { v: 0.000001 })?
+    let names: Vec<str> = []
+    for part in ["block.0.weight", "block.0.bias", "block.2.weight", "block.2.bias", "block.3.weight", "block.3.bias", "block.5.weight", "block.5.bias", "layer_scale"] {
+        names.push("$name.$part")
+    }
+    d.step("custom $BLOCK ${std.text.join(names, " ")}", [x], c)
+}

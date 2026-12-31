@@ -302,9 +302,14 @@ priv fn schedules(mut r: Report) fails { vein.io.Error } {
 
 pub fn main() needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, vein.io.Error, vein.Error } {
     let args = std.os.args()
-    provide { std.tasks.PoolTasks, vein.NoCustom } {
+    provide { std.tasks.PoolTasks, convnext.ConvNext } {
         if args[0] == "convert" { return convert(args)? }
         if args[0] == "fuzz" { return fuzz(args)? }
+        if args[0] == "model" { return new_model(args)? }
+        if args[0] == "adopt" { return adopt_weights(args)? }
+        if args[0] == "spot" { return spot(args)? }
+        if args[0] == "find" { return find(args)? }
+        if args[0] == "learn" { return learn(args)? }
         if args.len() > 1 { return whole_networks(args)? }
         let r = Report { file: vein.io.Writer.new(), rng: std.rand.seeded(23) }
         convolutions(mut r)?

@@ -1,0 +1,157 @@
+namespace vein.models
+
+priv fn small(classes: u64) -> vein.Net needs { vein.CustomBlock } fails { vein.Error } {
+    let d = Draft.new(8, 8, 2, 7)
+    let x = d.conv("stem", d.input(), 6, Kernel { k: 3 })?
+    let y = d.act("relu", d.batch_norm("norm", x)?)
+    // A second step with the same tensor.
+    let z = d.conv("again", y, 6, Kernel { k: 1, bias: true })?
+    let u = d.conv("again", z, 6, Kernel { k: 1, bias: true })?
+    let both = d.add(y, u)
+    let _ = d.linear("head", d.average(both), classes, .Normal { spread: 0.1 })?
+    vein.Net.load(d.finish("")?)?
+}
+
+test "a described network loads, and shares a tensor that is named twice" {
+    provide { vein.NoCustom } {
+        let net = small(3)?
+        assert net.output() == (vein.Shape { n: 1, h: 1, w: 1, c: 3 })
+        assert net.params.items.len() == 9
+        assert net.params.find("again.weight") is .Some(_)
+        let same = small(3)?
+        for i in 0..9u64 { assert net.params.items[i].data == same.params.items[i].data }
+    }
+}
+
+test "what does not fit is refused" {
+    provide { vein.NoCustom } {
+        let d = Draft.new(8, 8, 2, 7)
+        let x = d.conv("a", d.input(), 4, Kernel { k: 3 })?
+        assert (try { d.conv("a", x, 4, Kernel { k: 3 })? }) is .Err(.BadShape)
+        assert (try { d.conv("b", x, 4, Kernel { k: 3, groups: 3 })? }) is .Err(.BadShape)
+        assert (try { d.conv("c", x, 4, Kernel { k: 0 })? }) is .Err(.BadShape)
+        assert (try { d.conv("d", x, 0, Kernel { k: 1 })? }) is .Err(.BadShape)
+        assert (try { d.conv("e", x, std.u64.MAX, Kernel { k: 1 })? }) is .Err(.BadShape)
+        assert (try { d.tensor("f", [1 << 20, 1 << 20], .Const { v: 0.0 })? }) is .Err(.BadShape)
+        let nothing = Draft.new(8, 8, 2, 7)
+        assert (try { nothing.finish("")? }) is .Err(.BadGraph)
+        for o in [Classes { height: 0 }, Classes { count: 0 }, Classes { width: std.u64.MAX }] {
+            assert (try { resnet(.Resnet18, o)? }) is .Err(.BadShape)
+        }
+        for v in [Vit { patch: 0 }, Vit { patch: 15 }, Vit { heads: 0 }, Vit { heads: 7 }, Vit { width: 0 }] { assert (try { vit(v, Classes {})? }) is .Err(.BadShape) }
+        for o in [Scene { classes: 0 }, Scene { height: 200 }, Scene { width: 0 }] { assert (try { fcos(.Resnet18, o)? }) is .Err(.BadShape) }
+    }
+}
+
+test "adopt takes every tensor of a checkpoint, or none" {
+    provide { vein.NoCustom } {
+        let model = small(3)?.to_bytes(.F32)?
+        let w = vein.io.Writer.new()
+        for e in vein.io.parse(model)?.entries {
+            let n: u64 = 1
+            for s in e.shape { n *= s }
+            w.add_f32(e.name, e.shape, Vec.filled<f32>(n, 0.5))?
+        }
+        w.add_f32("not used", [1], [9.0f32])?
+        let net = vein.Net.load(adopt(model, w.finish())?)?
+        for p in net.params.items { for v in p.data { assert v == 0.5 } }
+        assert net.params.items.len() == 9
+        let other = small(4)?.to_bytes(.F32)?
+        assert (try { adopt(model, other)? }) is .Err(.BadShape)
+        assert (try { adopt(model, vein.io.Writer.new().finish())? }) is .Err(.MissingTensor)
+        assert (try { adopt(model, [1u8, 2, 3])? }) is .Err(.BadWeights)
+    }
+}
+
+priv fn scene() -> Fcos fails { vein.Error } {
+    // 16 * 32 + 8 * 16 + 4 * 8 + 2 * 4 + 1 * 2 cells.
+    let f = Fcos.new(vein.Shape { n: 1, h: 128, w: 256, c: 3 }, vein.Shape { n: 1, h: 1, w: 682, c: 8 })?
+    assert f.cells() == 682 && f.classes == 3
+    f
+}
+
+priv fn box(x0: f32, y0: f32, x1: f32, y1: f32) -> vein.cv.Box2 { vein.cv.Box2 { x0, y0, x1, y1 } }
+
+test "cells take the smallest object around them, on the map for its size" {
+    let f = scene()?
+    let big = Object { class: 0, area: box(0.0, 0.0, 200.0, 128.0) }
+    let small = Object { class: 1, area: box(10.0, 10.0, 40.0, 40.0) }
+    let mine = f.assign([big, small])
+    let count = [0u64; 2]
+    for i in 0..mine.len() {
+        if mine[i] == NOTHING { continue }
+        count[mine[i]] += 1
+        // The small one belongs to the finest map, the big one to those of stride 16 and 32.
+        if mine[i] == 1 { assert i < 512 } else { assert i >= 512 && i < 672 }
+    }
+    assert count[0] > 0 && count[1] > 0
+    // The point (28, 28) of the finest map.
+    assert mine[3 * 32 + 3] == 1
+    for v in f.assign([]) { assert v == NOTHING }
+}
+
+/// An output with one confident cell per entry: row, class, score before the sigmoid.
+priv fn output(f: Fcos, cells: [(u64, u64, f32)]) -> Vec<f32> {
+    let out = Vec.filled<f32>(f.cells() * (f.classes + 5), -9.0)
+    for (row, class, score) in cells {
+        let at = row * (f.classes + 5)
+        out[at + class] = score
+        for k in 0..4u64 { out[at + f.classes + k] = 1.5 }
+        out[at + f.classes + 4] = 9.0
+    }
+    out
+}
+
+test "detections come best first, without doubles, inside the picture" {
+    let f = scene()?
+    // Neighbours on the finest map: one object. The same place with another class: a second one.
+    let out = output(f, [(100, 0, 2.0), (101, 0, 3.0), (101, 2, 1.0), (0, 1, 4.0)])
+    let (spare, found) = (Spare.new(), vein.cv.Found.new())
+    f.detect(out, Limits { overlap: 0.4 }, mut spare, mut found)?
+    assert found.classes == [1u32, 0, 2]
+    assert found.scores[0] > found.scores[1] && found.scores[1] > found.scores[2]
+    // Row 101 is column 5 of row 3: its middle is at (44, 28), with 12 pixels to each side.
+    let b = found.boxes[1]
+    assert b.x0 == 32.0 && b.y0 == 16.0 && b.x1 == 56.0 && b.y1 == 40.0
+    assert found.boxes[0].x0 == 0.0 && found.boxes[0].x1 == 16.0
+    f.detect(out, Limits { most: 1 }, mut spare, mut found)?
+    assert found.classes == [1u32]
+    f.detect(out, Limits { lowest: 0.995 }, mut spare, mut found)?
+    assert found.boxes.len() == 0
+    assert (try { f.detect(out[1..], Limits {}, mut spare, mut found)? }) is .Err(.BadShape)
+}
+
+test "detecting allocates nothing once the buffers have grown" {
+    let f = scene()?
+    let cells: Vec<(u64, u64, f32)> = []
+    for i in 0..300u64 { cells.push((i * 2, i % 3, 1.0 + (i % 17).to_f32() * 0.1)) }
+    let (many, few) = (output(f, cells), output(f, [(5, 1, 2.0)]))
+    let (spare, found) = (Spare.new(), vein.cv.Found.new())
+    for _ in 0..3 { f.detect(many, Limits {}, mut spare, mut found)?; f.detect(few, Limits {}, mut spare, mut found)? }
+    let before = std.perf.heap_allocs()
+    for _ in 0..5 { f.detect(many, Limits {}, mut spare, mut found)?; f.detect(few, Limits {}, mut spare, mut found)? }
+    assert std.perf.heap_allocs() == before
+    f.detect(many, Limits {}, mut spare, mut found)?
+    let (new, clean) = (Spare.new(), vein.cv.Found.new())
+    f.detect(many, Limits {}, mut new, mut clean)?
+    assert clean.scores.len() > 20 && clean.scores == found.scores && clean.classes == found.classes
+}
+
+test "the loss of a picture without objects is the background's alone" {
+    provide { std.tasks.PoolTasks } {
+        let f = scene()?
+        let t = vein.Tape.new()
+        let y = t.leaf(vein.Dims.of([1, 1, 682, 8]), output(f, [(100, 0, 2.0)]))
+        let none: Vec<Object> = []
+        let loss = f.loss(mut t, y, [none])?
+        assert loss.found == 0 && t.value(loss.total)[0] > 0.0 && t.value(loss.area)[0] == 0.0
+        t.backward(loss.total)
+        let g = t.grad(y)
+        assert g[800] > 0.0 && g[800 + 3] == 0.0
+        let one = Object { class: 0, area: box(30.0, 14.0, 58.0, 42.0) }
+        assert f.loss(mut t, y, [[one]])?.found > 0
+        assert (try { f.loss(mut t, y, [[Object { class: 3, ..one }]])? }) is .Err(.BadShape)
+        assert (try { f.loss(mut t, y, [[Object { class: 0, area: box(5.0, 5.0, 5.0, 9.0) }]])? }) is .Err(.BadShape)
+        assert (try { f.loss(mut t, y, [[one], [one]])? }) is .Err(.BadShape)
+    }
+}
