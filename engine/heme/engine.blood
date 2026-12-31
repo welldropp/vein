@@ -2,8 +2,30 @@
 /// `[kh, kw, in, out]` kernels), so weights loaded by `vein.Model.load` are used as they are.
 namespace vein.heme
 
+/// Heme v0.3.0 traps when a grouped convolution unfolds to more columns than this:
+/// images * output pixels * kernel values (`transpose_32x32_buffered` in `tensor/layout.blood`).
+priv const MAX_COLUMNS: u64 = 1_000_000
+
 /// A network compiled for one batch size. Heme graphs have fixed shapes and reuse their buffers.
-pub struct Engine { priv g: heme.Graph, priv x: heme.Node, priv out: heme.Node, priv shape: [u64; 4] }
+/// A batch beyond Heme's limits runs in equal slices, collected in `joined`.
+pub struct Engine {
+    priv g: heme.Graph, priv x: heme.Node, priv out: heme.Node, priv shape: [u64; 4],
+    priv slices: u64, priv joined: Vec<f32>,
+}
+
+/// The largest equal slice of a batch of `n` that Heme can run, or 0 if one image is too large.
+priv fn slice_of(net: vein.Model, n: u64) -> u64 {
+    let most = n
+    for i in 0..net.layers.len() {
+        if net.layers[i] is .Conv2d { win, groups, .. } {
+            if groups == 1 { continue }
+            let o = net.sizes[i + 1]
+            most = std.num.min(most, MAX_COLUMNS / std.num.max(1, o.h * o.w * win.kh * win.kw))
+        }
+    }
+    while most > 0 && n % most != 0 { most -= 1 }
+    most
+}
 
 priv fn act(mut g: heme.Graph, f: vein.Act, x: heme.Node) -> heme.Node fails { heme.Error } {
     match f {
@@ -27,11 +49,13 @@ priv fn window(w: vein.Window) -> heme.Window {
 }
 
 /// Builds the graph, or returns `None` for a network this engine leaves to `vein.Infer`: one with
-/// custom blocks, which record tape operations, or with padded average pooling, where the two
-/// libraries count the border differently.
-pub fn Engine.new(net: vein.Model, n: u64) -> Option<Engine> fails { heme.Error } {
+/// custom blocks, which record tape operations, with padded average pooling, where the two
+/// libraries count the border differently, or with images too large for Heme.
+pub fn Engine.new(net: vein.Model, batch: u64) -> Option<Engine> fails { heme.Error } {
     let g = heme.Graph.new()
     let s0 = net.input()
+    let n = slice_of(net, batch)
+    if n == 0 { return .None }
     let shape: [u64; 4] = [n, s0.h, s0.w, s0.c]
     let x = g.data(heme.Tensor.zeros(shape)?)
     let values: Vec<heme.Node> = [x]
@@ -138,7 +162,7 @@ pub fn Engine.new(net: vein.Model, n: u64) -> Option<Engine> fails { heme.Error 
         }
         values.push(y)
     }
-    .Some(Engine { g: move g, x, out: values[values.len() - 1], shape })
+    .Some(Engine { g: move g, x, out: values[values.len() - 1], shape, slices: batch / n, joined: [] })
 }
 
 /// `x * w + b` for a `[rows, in]` matrix.
@@ -168,7 +192,18 @@ priv fn norm(mut g: heme.Graph, net: vein.Model, x: heme.Node, square: heme.Node
 
 /// Runs one batch of exactly the size given to `new`; the result is borrowed until the next run.
 pub fn Engine.run(mut e: Engine, x: [f32]) -> [f32] from { e } needs { std.tasks.Tasks } fails { heme.Error } {
-    e.g.assign(e.x, heme.Tensor.new(e.shape, x)?)?
-    e.g.forward_parallel()?
-    e.g.read(e.out)?.data()
+    if e.slices == 1 {
+        e.g.assign(e.x, heme.Tensor.new(e.shape, x)?)?
+        e.g.forward_parallel()?
+        return e.g.read(e.out)?.data()
+    }
+    let size = e.shape[0] * e.shape[1] * e.shape[2] * e.shape[3]
+    if x.len() != size * e.slices { fail heme.Error.SizeMismatch { expected: size * e.slices, actual: x.len() } }
+    e.joined.clear()
+    for i in 0..e.slices {
+        e.g.assign(e.x, heme.Tensor.new(e.shape, x[i * size..(i + 1) * size])?)?
+        e.g.forward_parallel()?
+        for v in e.g.read(e.out)?.data() { e.joined.push(v) }
+    }
+    e.joined.view_of()
 }

@@ -59,3 +59,26 @@ test "padded average pooling is left to the core engine" {
         assert Engine.new(m, 1)? is .None
     }
 }
+
+/// A depthwise convolution on 113x113 pixels.
+priv fn wide() -> vein.Model needs { vein.CustomBlock } fails { vein.Error } {
+    let m = vein.Model.new(vein.Shape { n: 1, h: 113, w: 113, c: 64 })
+    let w = m.param(9, 64, noise(576, 1))
+    let b = m.param(1, 64, noise(64, 2))
+    m.push(.Conv2d { win: vein.Window { kh: 3, kw: 3, ph: 1, pw: 1 }, groups: 64, w, b }, [0])?
+    m.push(.AdaptiveAvg { h: 1, w: 1 }, [1])?
+    m
+}
+
+test "a batch too large for Heme's depthwise convolution is run in slices" {
+    provide { std.tasks.PoolTasks, vein.NoCustom } {
+        // 9 images x 113 x 113 pixels x 9 kernel values is more than a million.
+        let x = noise(9 * 113 * 113 * 64, 3)
+        let core = vein.Infer.new(wide()?)
+        let .Some(e) = Engine.new(wide()?, 9)? else { assert false; return }
+        let want = core.run(9, x).to_vec()
+        let got = e.run(x)?.to_vec()
+        assert got.len() == 576 && want.len() == 576
+        for i in 0..576 { assert (got[i] - want[i]).abs() < 1.0e-5 }
+    }
+}
