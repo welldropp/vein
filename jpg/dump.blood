@@ -1,0 +1,12 @@
+namespace jpg.dump
+
+/// Writes `<n>.rgba` (decoded) and `<n>.224` (bilinear 224x224) for each JPEG named on the command line.
+pub fn main() needs { std.sys.Fs, std.sys.Env } fails { std.sys.IoError, image.Error } {
+    let args = std.os.args()
+    for i in 0..args.len() {
+        let img = image.decode(std.sys.Fs.read(args[i])?, image.Caps.default())?
+        std.sys.Fs.write("$i.rgba", img.pixels)?
+        let small = image.resample(img, 224, 224, .Bilinear)?
+        std.sys.Fs.write("$i.224", small.pixels)?
+    }
+}

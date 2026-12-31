@@ -1,0 +1,33 @@
+namespace vis.steps
+
+/// Times each part of one training step, averaged over `reps`.
+pub fn main() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    provide { std.tasks.PoolTasks } {
+        let net = vis.Net.new(7)
+        let opt = vis.Adam {}
+        let reps: u64 = 60
+        let x = Vec.filled<f32>(64 * 784, 0.5)
+        let labels = Vec.filled<u8>(64, 3)
+        let f: u64 = 0
+        let b: u64 = 0
+        let o: u64 = 0
+        let h0 = std.perf.heap_allocs()
+        let y0 = std.perf.heap_bytes()
+        for _ in 0..reps {
+            let t = vis.Tape.new()
+            let t0 = std.perf.now_ns()
+            let i = t.leaf(vis.Shape { n: 64, h: 28, w: 28, c: 1 }, x.clone())
+            let (logits, vars) = net.forward(mut t, i)
+            let loss = t.cross_entropy(logits, labels)
+            let t1 = std.perf.now_ns()
+            t.backward(loss)
+            let t2 = std.perf.now_ns()
+            opt.update(mut net, t, vars)
+            f += t1 - t0
+            b += t2 - t1
+            o += std.perf.now_ns() - t2
+        }
+        let k = 1.0e6 * reps.to_f64()
+        std.sys.Stdio.write_out("forward_ms=${f.to_f64() / k} backward_ms=${b.to_f64() / k} adam_ms=${o.to_f64() / k} main_thread_allocs_per_step=${(std.perf.heap_allocs() - h0) / reps} MB_per_step=${(std.perf.heap_bytes() - y0) / reps / 1000000}\n")?
+    }
+}

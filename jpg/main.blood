@@ -1,0 +1,20 @@
+namespace jpg
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, image.Error } {
+    for path in std.os.args() {
+        let data = std.sys.Fs.read(path)?
+        let best: u64 = std.u64.MAX
+        let resized: u64 = std.u64.MAX
+        let w: u32 = 0
+        for _ in 0..40 {
+            let t = std.perf.now_ns()
+            let img = image.decode(data, image.Caps.default())?
+            best = std.num.min(best, std.perf.now_ns() - t)
+            let u = std.perf.now_ns()
+            let small = image.resample(img, 224, 224, .Bilinear)?
+            resized = std.num.min(resized, std.perf.now_ns() - u)
+            w = small.w
+        }
+        std.sys.Stdio.write_out("blood $path decode_ms=${best.to_f64() / 1.0e6} resize224_ms=${resized.to_f64() / 1.0e6} w=$w\n")?
+    }
+}

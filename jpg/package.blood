@@ -1,0 +1,1 @@
+Package { name: "jpg", entry: "jpg.main", deps: [Dep { name: "image" }] }

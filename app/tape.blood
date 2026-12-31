@@ -1,0 +1,224 @@
+/// A reverse-mode autograd tape over NHWC `f32` tensors. Blood has no trait objects and no stored
+/// capturing closures, so each recorded step is one variant of the closed `Op` enum.
+namespace vis
+
+@derive(Copy, Eq, Show)
+pub struct Shape { pub n: u64, pub h: u64, pub w: u64, pub c: u64 }
+
+pub fn Shape.len(s: Shape) -> u64 { s.n * s.h * s.w * s.c }
+
+/// A tensor recorded on one `Tape`.
+@derive(Copy)
+pub struct Var { priv at: u64 }
+
+pub enum Op {
+    Leaf,
+    Conv { x: Var, w: Var, b: Var, k: u64, patches: Vec<f32> },
+    Relu { x: Var },
+    Pool { x: Var, pick: Vec<u64> },
+    Dense { x: Var, w: Var, b: Var },
+    CrossEntropy { x: Var, labels: Vec<u8>, probs: Vec<f32> },
+}
+
+pub struct Tape {
+    priv shapes: Vec<Shape>
+    priv values: Vec<Vec<f32>>
+    priv grads: Vec<Vec<f32>>
+    priv ops: Vec<Op>
+}
+
+pub fn Tape.new() -> Tape { Tape { shapes: [], values: [], grads: [], ops: [] } }
+
+pub fn Tape.shape(t: Tape, v: Var) -> Shape { t.shapes[v.at] }
+pub fn Tape.value(t: Tape, v: Var) -> [f32] { t.values[v.at].view_of() }
+pub fn Tape.grad(t: Tape, v: Var) -> [f32] { t.grads[v.at].view_of() }
+
+priv fn Tape.record(mut t: Tape, shape: Shape, move value: Vec<f32>, move op: Op) -> Var {
+    t.shapes.push(shape)
+    t.values.push(move value)
+    t.grads.push([])
+    t.ops.push(move op)
+    Var { at: t.ops.len() - 1 }
+}
+
+/// An input or parameter.
+pub fn Tape.leaf(mut t: Tape, shape: Shape, move value: Vec<f32>) -> Var requires value.len() == shape.len() {
+    t.record(shape, move value, .Leaf)
+}
+
+/// Same-padded `k x k` convolution, stride 1. `w` is `k*k*c_in x c_out`, `b` is `c_out`.
+pub fn Tape.conv(mut t: Tape, x: Var, w: Var, b: Var, k: u64) -> Var needs { std.tasks.Tasks } {
+    let s = t.shapes[x.at]
+    let out_c = t.shapes[b.at].c
+    let rows = s.n * s.h * s.w
+    let cols = k * k * s.c
+    let patches = Vec.filled<f32>(rows * cols, 0.0)
+    im2row(t.values[x.at], s, k, mut patches)
+    let out = Vec.filled<f32>(rows * out_c, 0.0)
+    gemm(false, rows, out_c, cols, patches, t.values[w.at], mut out)
+    add_bias(t.values[b.at], mut out)
+    t.record(Shape { c: out_c, ..s }, move out, .Conv { x, w, b, k, patches: move patches })
+}
+
+pub fn Tape.relu(mut t: Tape, x: Var) -> Var {
+    let out = t.values[x.at].clone()
+    for v in mut out { if v < 0.0 { v = 0.0 } }
+    t.record(t.shapes[x.at], move out, .Relu { x })
+}
+
+/// 2x2 max pooling, stride 2.
+pub fn Tape.pool(mut t: Tape, x: Var) -> Var {
+    let s = t.shapes[x.at]
+    let d = Shape { h: s.h / 2, w: s.w / 2, ..s }
+    let out = Vec.with_capacity<f32>(d.len())
+    let pick = Vec.with_capacity<u64>(d.len())
+    let src: [f32] = t.values[x.at].view_of()
+    for n in 0..d.n { for y in 0..d.h { for z in 0..d.w { for c in 0..d.c {
+        let best = ((n * s.h + 2 * y) * s.w + 2 * z) * s.c + c
+        for at in [best + s.c, best + s.w * s.c, best + (s.w + 1) * s.c] {
+            if src[at] > src[best] { best = at }
+        }
+        out.push(src[best])
+        pick.push(best)
+    } } } }
+    t.record(d, move out, .Pool { x, pick: move pick })
+}
+
+/// Fully connected layer over each flattened sample.
+pub fn Tape.dense(mut t: Tape, x: Var, w: Var, b: Var) -> Var needs { std.tasks.Tasks } {
+    let s = t.shapes[x.at]
+    let out_c = t.shapes[b.at].c
+    let out = Vec.filled<f32>(s.n * out_c, 0.0)
+    gemm(false, s.n, out_c, s.h * s.w * s.c, t.values[x.at], t.values[w.at], mut out)
+    add_bias(t.values[b.at], mut out)
+    t.record(Shape { n: s.n, h: 1, w: 1, c: out_c }, move out, .Dense { x, w, b })
+}
+
+/// Mean softmax cross-entropy.
+pub fn Tape.cross_entropy(mut t: Tape, x: Var, labels: [u8]) -> Var {
+    let s = t.shapes[x.at]
+    let probs = t.values[x.at].clone()
+    let loss: f64 = 0.0
+    for n in 0..s.n {
+        let at = n * s.c
+        let top = std.f32.NEG_INFINITY
+        for c in 0..s.c { top = std.f32.max(top, probs[at + c]) }
+        let sum: f32 = 0.0
+        for c in 0..s.c {
+            let e = std.f32.exp(probs[at + c] - top)
+            probs[at + c] = e
+            sum += e
+        }
+        for c in 0..s.c { probs[at + c] = probs[at + c] / sum }
+        loss -= std.f32.ln(std.f32.max(probs[at + labels[n].to_u64()], 1.0e-30)).to_f64()
+    }
+    let mean = (loss / s.n.to_f64()).to_f32()
+    t.record(Shape { n: 1, h: 1, w: 1, c: 1 }, [mean], .CrossEntropy { x, labels: labels.to_vec(), probs: move probs })
+}
+
+/// Fills `grad` for every tensor that `loss` depends on.
+pub fn Tape.backward(mut t: Tape, loss: Var) needs { std.tasks.Tasks } {
+    for i in 0..t.shapes.len() { t.grads[i] = Vec.filled<f32>(t.shapes[i].len(), 0.0) }
+    t.grads[loss.at][0] = 1.0
+    for back in 0..loss.at + 1 {
+        let i = loss.at - back
+        let g = std.mem.take(mut t.grads[i])
+        match t.ops[i] {
+            .Leaf => {}
+            .Conv { x, w, b, k, patches } => {
+                let s = t.shapes[x.at]
+                let out_c = t.shapes[b.at].c
+                let rows = s.n * s.h * s.w
+                let cols = k * k * s.c
+                gemm(true, cols, out_c, rows, patches, g, mut t.grads[w.at])
+                sum_bias(g, mut t.grads[b.at])
+                let flipped = transpose(t.values[w.at], cols, out_c)
+                let d = Vec.filled<f32>(rows * cols, 0.0)
+                gemm(false, rows, cols, out_c, g, flipped, mut d)
+                row2im(d, s, k, mut t.grads[x.at])
+            }
+            .Relu { x } => {
+                let src: [f32] = t.values[x.at].view_of()
+                for j in 0..g.len() { if src[j] > 0.0 { t.grads[x.at][j] += g[j] } }
+            }
+            .Pool { x, pick } => { for j in 0..g.len() { t.grads[x.at][pick[j]] += g[j] } }
+            .Dense { x, w, b } => {
+                let s = t.shapes[x.at]
+                let out_c = t.shapes[b.at].c
+                let cols = s.h * s.w * s.c
+                gemm(true, cols, out_c, s.n, t.values[x.at], g, mut t.grads[w.at])
+                sum_bias(g, mut t.grads[b.at])
+                gemm(false, s.n, cols, out_c, g, transpose(t.values[w.at], cols, out_c), mut t.grads[x.at])
+            }
+            .CrossEntropy { x, labels, probs } => {
+                let s = t.shapes[x.at]
+                let scale = g[0] / s.n.to_f32()
+                for n in 0..s.n { for c in 0..s.c {
+                    let hit: f32 = if labels[n].to_u64() == c { 1.0 } else { 0.0 }
+                    t.grads[x.at][n * s.c + c] += scale * (probs[n * s.c + c] - hit)
+                } }
+            }
+        }
+        t.grads[i] = move g
+    }
+}
+
+priv fn transpose(a: [f32], rows: u64, cols: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(rows * cols, 0.0)
+    for i in 0..rows { for j in 0..cols { out[j * rows + i] = a[i * cols + j] } }
+    out
+}
+
+priv fn add_bias(b: [f32], mut out: [f32]) {
+    let c = b.len()
+    for r in 0..out.len() / c { for j in 0..c { out[r * c + j] += b[j] } }
+}
+
+priv fn sum_bias(g: [f32], mut out: [f32]) {
+    let c = out.len()
+    for r in 0..g.len() / c { for j in 0..c { out[j] += g[r * c + j] } }
+}
+
+/// Copies the `k x k` neighbourhood of every pixel into one row; pixels outside the image are 0.
+priv fn im2row(x: [f32], s: Shape, k: u64, mut out: [f32]) needs { std.tasks.Tasks } {
+    let half = k / 2
+    let cols = k * k * s.c
+    std.tasks.par_for_chunks_mut<f32>(mut out, s.h * s.w * cols, { n: u64, mut part: [f32] => {
+        let base = n * s.h * s.w * s.c
+        for y in 0..s.h { for z in 0..s.w { for dy in 0..k {
+            let row = y + dy
+            if row >= half && row - half < s.h {
+                for dx in 0..k {
+                    let col = z + dx
+                    if col >= half && col - half < s.w {
+                        let src = base + ((row - half) * s.w + col - half) * s.c
+                        let dst = (y * s.w + z) * cols + (dy * k + dx) * s.c
+                        for c in 0..s.c { part[dst + c] = x[src + c] }
+                    }
+                }
+            }
+        } } }
+    } })
+}
+
+/// The adjoint of `im2row`: adds every patch entry back onto the pixel it was copied from.
+priv fn row2im(d: [f32], s: Shape, k: u64, mut out: [f32]) needs { std.tasks.Tasks } {
+    let half = k / 2
+    let cols = k * k * s.c
+    std.tasks.par_for_chunks_mut<f32>(mut out, s.h * s.w * s.c, { n: u64, mut part: [f32] => {
+        let base = n * s.h * s.w * cols
+        for y in 0..s.h { for z in 0..s.w { for dy in 0..k {
+            let row = y + dy
+            if row >= half && row - half < s.h {
+                for dx in 0..k {
+                    let col = z + dx
+                    if col >= half && col - half < s.w {
+                        let dst = ((row - half) * s.w + col - half) * s.c
+                        let src = base + (y * s.w + z) * cols + (dy * k + dx) * s.c
+                        for c in 0..s.c { part[dst + c] += d[src + c] }
+                    }
+                }
+            }
+        } } }
+    } })
+}

@@ -1,0 +1,163 @@
+/// Packed 6x16 FMA matrix multiply, split over rows with `std.tasks`.
+namespace vis
+
+priv const MR: u64 = 6
+priv const NR: u64 = 16
+priv const KC: u64 = 256
+priv const MC: u64 = 96
+
+/// Work below this many multiply-adds stays on the calling thread: waking the pool costs more.
+priv const SPLIT: u64 = 200000
+
+/// `c += op(a) * b` for row-major `op(a): m x k`, `b: k x n`, `c: m x n`. `flip` transposes `a`.
+pub fn gemm(flip: bool, m: u64, n: u64, k: u64, a: [f32], b: [f32], mut c: [f32]) needs { std.tasks.Tasks } {
+    if m == 0 || n == 0 || k == 0 { return }
+    if m * n * k < SPLIT {
+        slabs(flip, m, n, k, 0, k, a, b, mut c)
+        return
+    }
+    // A small result summed over a long `k` (weight gradients): give each task its own `k` range
+    // and result, then add the results up.
+    if m * n <= 4096 && k >= 4 * KC {
+        let parts: u64 = 16
+        let sums = Vec.filled<f32>(parts * m * n, 0.0)
+        std.tasks.par_for_chunks_mut<f32>(mut sums, m * n, { g: u64, mut part: [f32] => {
+            slabs(flip, m, n, k, k * g / parts, k * (g + 1) / parts, a, b, mut part)
+        } })
+        for g in 0..parts { for i in 0..m * n { c[i] += sums[g * m * n + i] } }
+        return
+    }
+    let panels = (n + NR - 1) / NR
+    let packed = Vec.filled<f32>(panels * NR * KC, 0.0)
+    let p0: u64 = 0
+    while p0 < k {
+        let kc = if k - p0 < KC { k - p0 } else { KC }
+        pack_b(b, n, p0, kc, mut packed)
+        let bp: [f32] = packed.view_of()
+        // Give each worker a few row blocks; blocks stay a multiple of MR.
+        let rows = block_rows(m)
+        std.tasks.par_for_chunks_mut<f32>(mut c, rows * n, { g: u64, mut part: [f32] => {
+            gemm_rows(flip, m, g * rows, part.len() / n, n, k, p0, kc, a, bp, mut part)
+        } })
+        p0 += kc
+    }
+}
+
+/// The part of the product summed over `from..to` of `k`, on the calling thread.
+priv fn slabs(flip: bool, m: u64, n: u64, k: u64, from: u64, to: u64, a: [f32], b: [f32], mut c: [f32]) {
+    let packed = Vec.filled<f32>((n + NR - 1) / NR * NR * KC, 0.0)
+    let p0 = from
+    while p0 < to {
+        let kc = if to - p0 < KC { to - p0 } else { KC }
+        pack_b(b, n, p0, kc, mut packed)
+        gemm_rows(flip, m, 0, m, n, k, p0, kc, a, packed.view_of(), mut c)
+        p0 += kc
+    }
+}
+
+priv fn block_rows(m: u64) -> u64 {
+    if m <= MR { return m }
+    let r = if m < MC * 4 { ((m / 8) / MR) * MR } else { std.num.max(MC, m / 16 / MR * MR) }
+    if r < MR { MR } else { r }
+}
+
+priv fn pack_b(b: [f32], n: u64, p0: u64, kc: u64, mut out: [f32]) {
+    let j: u64 = 0
+    let at: u64 = 0
+    while j < n {
+        let w = if n - j < NR { n - j } else { NR }
+        for p in 0..kc {
+            let row = (p0 + p) * n + j
+            for x in 0..w { out[at + x] = b[row + x] }
+            for x in w..NR { out[at + x] = 0.0 }
+            at += NR
+        }
+        j += NR
+    }
+}
+
+/// Runs `rows` rows starting at `i0` for one `kc` slab; `c` holds just those rows.
+priv fn gemm_rows(flip: bool, m: u64, i0: u64, rows: u64, n: u64, k: u64, p0: u64, kc: u64, a: [f32], bp: [f32], mut c: [f32]) {
+    let ap: [f32; 1536] = [0.0; 1536]
+    let i: u64 = 0
+    while i < rows {
+        let h = if rows - i < MR { rows - i } else { MR }
+        for p in 0..kc {
+            for r in 0..h {
+                let row = i0 + i + r
+                ap[p * MR + r] = if flip { a[(p0 + p) * m + row] } else { a[row * k + p0 + p] }
+            }
+            for r in h..MR { ap[p * MR + r] = 0.0 }
+        }
+        let j: u64 = 0
+        let panel: u64 = 0
+        while j < n {
+            let w = if n - j < NR { n - j } else { NR }
+            if h == MR && w == NR {
+                kernel(kc, ap[0..kc * MR], bp[panel..panel + kc * NR], mut c, i * n + j, n)
+            } else {
+                let t: [f32; 96] = [0.0; 96]
+                kernel(kc, ap[0..kc * MR], bp[panel..panel + kc * NR], mut t, 0, NR)
+                for r in 0..h { for x in 0..w { c[(i + r) * n + j + x] += t[r * NR + x] } }
+            }
+            j += NR
+            panel += kc * NR
+        }
+        i += MR
+    }
+}
+
+@inline(always)
+priv fn load(x: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(x, at) }
+
+@inline(always)
+priv fn bump(mut c: [f32], at: u64, x: simd<f32, 8>, y: simd<f32, 8>) {
+    std.simd.f32x8.store_slice(load(c, at) + x, mut c, at)
+    std.simd.f32x8.store_slice(load(c, at + 8) + y, mut c, at + 8)
+}
+
+@inline(never)
+@overflow(wrap)
+priv fn kernel(kc: u64, a: [f32], b: [f32], mut c: [f32], at: u64, ldc: u64) {
+    let z = std.simd.f32x8.splat(0.0)
+    let x0 = z
+    let y0 = z
+    let x1 = z
+    let y1 = z
+    let x2 = z
+    let y2 = z
+    let x3 = z
+    let y3 = z
+    let x4 = z
+    let y4 = z
+    let x5 = z
+    let y5 = z
+    for p in 0..kc {
+        let b0 = load(b, p * 16)
+        let b1 = load(b, p * 16 + 8)
+        let v0 = std.simd.f32x8.splat(a[p * 6 + 0])
+        x0 = std.simd.f32x8.fma(v0, b0, x0)
+        y0 = std.simd.f32x8.fma(v0, b1, y0)
+        let v1 = std.simd.f32x8.splat(a[p * 6 + 1])
+        x1 = std.simd.f32x8.fma(v1, b0, x1)
+        y1 = std.simd.f32x8.fma(v1, b1, y1)
+        let v2 = std.simd.f32x8.splat(a[p * 6 + 2])
+        x2 = std.simd.f32x8.fma(v2, b0, x2)
+        y2 = std.simd.f32x8.fma(v2, b1, y2)
+        let v3 = std.simd.f32x8.splat(a[p * 6 + 3])
+        x3 = std.simd.f32x8.fma(v3, b0, x3)
+        y3 = std.simd.f32x8.fma(v3, b1, y3)
+        let v4 = std.simd.f32x8.splat(a[p * 6 + 4])
+        x4 = std.simd.f32x8.fma(v4, b0, x4)
+        y4 = std.simd.f32x8.fma(v4, b1, y4)
+        let v5 = std.simd.f32x8.splat(a[p * 6 + 5])
+        x5 = std.simd.f32x8.fma(v5, b0, x5)
+        y5 = std.simd.f32x8.fma(v5, b1, y5)
+    }
+    bump(mut c, at + 0 * ldc, x0, y0)
+    bump(mut c, at + 1 * ldc, x1, y1)
+    bump(mut c, at + 2 * ldc, x2, y2)
+    bump(mut c, at + 3 * ldc, x3, y3)
+    bump(mut c, at + 4 * ldc, x4, y4)
+    bump(mut c, at + 5 * ldc, x5, y5)
+}

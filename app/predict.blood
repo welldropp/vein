@@ -1,0 +1,30 @@
+namespace vis.predict
+
+pub fn classify(weights: [u8], gray: [u8]) -> u64 needs { std.tasks.Tasks } {
+    let net = vis.Net.from_bytes(weights)
+    let t = vis.Tape.new()
+    let x = t.leaf(vis.Shape { n: 1, h: 28, w: 28, c: 1 }, vis.batch(gray, [0]))
+    let (logits, _) = net.forward(mut t, x)
+    vis.argmax(t.value(logits))
+}
+
+pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.IoError, image.Error } {
+    provide { std.tasks.PoolTasks } {
+        let args = std.os.args()
+        let weights = std.sys.Fs.read(args[0])?
+        for path in args[1..] {
+            let full = image.decode(std.sys.Fs.read(path)?, image.Caps.default())?
+            let small = image.resample(full, 28, 28, .Bilinear)?
+            let gray: Vec<u8> = []
+            for i in 0..784 { gray.push(small.pixels[i * 4]) }
+            std.sys.Stdio.write_out("$path -> ${classify(weights, gray)}\n")?
+        }
+    }
+}
+
+/// Classifies one 28x28 grayscale image; returns the digit, or -1 on bad sizes.
+@export("vis_classify")
+pub fn vis_classify(weights: [u8], gray: [u8]) -> i32 {
+    if weights.len() != vis.Net.BYTES || gray.len() != 784 { return -1 }
+    provide { std.tasks.PoolTasks } { classify(weights, gray).to_i32() }
+}
