@@ -1,0 +1,94 @@
+/// Reads image files for a network. `Loader` keeps its buffers, so give each thread its own.
+namespace vein.photo
+
+pub fn from_image(e: image.Error) -> Error {
+    match e {
+        .Malformed => .Damaged,
+        .Unsupported => .Unsupported,
+        .PixelLimit { .. } => .TooLarge,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Error { Damaged, Unsupported, TooLarge, BadSteps, BadBoxes }
+
+priv fn from_cv(e: vein.cv.Error) -> Error { if e == .BadSteps { .BadSteps } else { .TooLarge } }
+
+/// Decodes PNG, JPEG, GIF, WebP, BMP, QOI, PPM, TGA or TIFF to RGBA.
+pub fn decode(file: [u8]) -> image.Image fails { Error } { image.decode(file, image.Caps.default()) catch { e => fail from_image(e) } }
+
+/// Which random changes a picture may get in training.
+@derive(Copy, Eq, Show)
+pub struct Vary {
+    pub flip: bool = false
+    /// A part of at least half the picture's area, up to a third wider or taller in shape.
+    pub crop: bool = false
+    /// Brightness, contrast and saturation by up to 30%.
+    pub colour: bool = false
+}
+
+pub struct Loader { priv steps: vein.cv.Preprocess, priv want: vein.Shape, priv scene: vein.cv.Scene, priv augment: vein.cv.Augment }
+
+/// `steps` as in `vein.pre`, for a network with the input `want`.
+pub fn Loader.new(steps: str, want: vein.Shape) -> Loader fails { Error } {
+    if steps.len() == 0 { fail Error.BadSteps }
+    let p = vein.cv.Preprocess.parse(steps) catch { _ => fail Error.BadSteps }
+    Loader { steps: move p, want, scene: vein.cv.Scene.new(), augment: vein.cv.Augment.new() }
+}
+
+/// Decodes `file`, varies it as `seed` decides, and writes the network's input to `out`. `boxes`
+/// go in as pixels of the file and come out as pixels of the input. A box that a crop leaves less
+/// than 30% of comes out with no area.
+pub fn Loader.load(mut l: Loader, file: [u8], vary: Vary, seed: u64, mut boxes: [vein.cv.Box2], mut out: [f32]) fails { Error } {
+    let picture = decode(file)?
+    let (w, h) = (picture.w.to_u64(), picture.h.to_u64())
+    let place = if vary == (Vary {}) {
+        l.steps.run(picture.pixels, w, h, 4, l.want.w, l.want.h, l.want.c, mut out) catch { e => fail from_cv(e) }
+    } else {
+        l.start(picture.pixels, w, h, boxes)?
+        l.vary(vary, seed) catch { e => fail from_cv(e) }
+        for b in mut boxes { b = NONE }
+        for i in 0..l.scene.boxes.len() { boxes[l.scene.classes[i].to_u64()] = l.scene.boxes[i] }
+        l.steps.run(l.scene.image.data, l.scene.image.w, l.scene.image.h, 3, l.want.w, l.want.h, l.want.c, mut out) catch { e => fail from_cv(e) }
+    }
+    let (right, down) = (l.want.w.to_f32(), l.want.h.to_f32())
+    for b in mut boxes {
+        if b.area() == 0.0 { b = NONE; continue }
+        // A crop in `steps` may cut some off.
+        let x = place.place(b)
+        b = vein.cv.Box2 { x0: std.f32.clamp(x.x0, 0.0, right), y0: std.f32.clamp(x.y0, 0.0, down), x1: std.f32.clamp(x.x1, 0.0, right), y1: std.f32.clamp(x.y1, 0.0, down) }
+    }
+}
+
+priv const NONE: vein.cv.Box2 = vein.cv.Box2 { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+
+/// Puts the picture and its boxes into the scene, each box numbered by its place.
+priv fn Loader.start(mut l: Loader, rgba: [u8], w: u64, h: u64, boxes: [vein.cv.Box2]) fails { Error } {
+    l.scene.image.fit(w, h, 3) catch { e => fail from_cv(e) }
+    for i in 0..w * h { for k in 0..3 { l.scene.image.data[i * 3 + k] = rgba[i * 4 + k] } }
+    l.scene.boxes.clear()
+    l.scene.classes.clear()
+    l.scene.weights.clear()
+    for i in 0..boxes.len() {
+        let b = boxes[i]
+        if !(b.x0.is_finite() && b.y0.is_finite() && b.x1.is_finite() && b.y1.is_finite() && b.x0 <= b.x1 && b.y0 <= b.y1) { fail Error.BadBoxes }
+        if b.area() > 0.0 { l.scene.add(b, i.to_u32()) }
+    }
+}
+
+priv fn Loader.vary(mut l: Loader, how: Vary, seed: u64) fails { vein.cv.Error } {
+    let rng = std.rand.seeded(seed)
+    if how.crop {
+        let (w, h) = (l.scene.image.w, l.scene.image.h)
+        let part = std.f64.sqrt(0.5 + 0.5 * rng.unit())
+        let shape = std.f64.sqrt(std.f64.exp((rng.unit() * 2.0 - 1.0) * std.f64.ln(4.0 / 3.0)))
+        let cw = std.num.clamp((w.to_f64() * part * shape + 0.5).to_u64(), 1, w)
+        let ch = std.num.clamp((h.to_f64() * part / shape + 0.5).to_u64(), 1, h)
+        let (x, y) = (rng.below(w - cw + 1), rng.below(h - ch + 1))
+        l.augment.crop(mut l.scene, x.to_i64(), y.to_i64(), cw, ch, 0, 0.3)?
+    }
+    if how.flip && rng.below(2) == 1 { l.scene.flip()? }
+    if how.colour {
+        l.scene.colour(vein.cv.Colour { brightness: rng.range_f32(0.7, 1.3), contrast: rng.range_f32(0.7, 1.3), saturation: rng.range_f32(0.7, 1.3) })?
+    }
+}

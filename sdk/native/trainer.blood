@@ -1,0 +1,69 @@
+/// Training exports. In `libvein` only.
+namespace vein.native
+
+/// A caller's text, unless it isn't UTF-8.
+priv fn text(s: std.ffi.CStr) -> Option<str> { try { s.to_str()? } }
+
+@export("vein_trainer_open")
+pub fn c_trainer_open(file: [u8], recipe: vein.cabi.VeinRecipe, mut trainer: u64) -> i32 {
+    provide { vein.NoCustom } { vein.cabi.trainer_open(file, recipe, mut trainer) }
+}
+
+@export("vein_trainer_shape")
+pub fn c_trainer_shape(trainer: u64, mut dims: [u32], mut steps: u64) -> i32 { vein.cabi.trainer_shape(trainer, mut dims, mut steps) }
+
+@export("vein_trainer_set_trained")
+pub fn c_trainer_set_trained(trainer: u64, prefix: std.ffi.CStr, on: u32, mut changed: u32) -> i32 {
+    changed = 0
+    let .Some(p) = text(prefix) else { return vein.cabi.E_ARGUMENT }
+    vein.cabi.trainer_set_trained(trainer, p, on, mut changed)
+}
+
+@export("vein_trainer_new_head")
+pub fn c_trainer_new_head(trainer: u64, classes: u32, seed: u64) -> i32 {
+    provide { vein.NoCustom } { vein.cabi.trainer_new_head(trainer, classes, seed) }
+}
+
+@export("vein_trainer_add_lora")
+pub fn c_trainer_add_lora(trainer: u64, prefix: std.ffi.CStr, rank: u32, alpha: f32, seed: u64, mut changed: u32) -> i32 {
+    changed = 0
+    let .Some(p) = text(prefix) else { return vein.cabi.E_ARGUMENT }
+    vein.cabi.trainer_add_lora(trainer, p, rank, alpha, seed, mut changed)
+}
+
+@export("vein_trainer_set_note")
+pub fn c_trainer_set_note(trainer: u64, which: u32, note: std.ffi.CStr) -> i32 {
+    let .Some(n) = text(note) else { return vein.cabi.E_ARGUMENT }
+    vein.cabi.trainer_note(trainer, which, n)
+}
+
+@export("vein_trainer_learn_classes")
+pub fn c_trainer_learn_classes(trainer: u64, input: [f32], labels: [u32], rate: f32, mut loss: f32) -> i32 {
+    provide { std.tasks.PoolTasks, vein.NoCustom } { vein.cabi.trainer_learn_classes(trainer, input, labels, rate, mut loss) }
+}
+
+@export("vein_trainer_learn_objects")
+pub fn c_trainer_learn_objects(trainer: u64, input: [f32], batch: u32, objects: [vein.cabi.VeinObject], rate: f32, mut loss: f32) -> i32 {
+    provide { std.tasks.PoolTasks, vein.NoCustom } { vein.cabi.trainer_learn_objects(trainer, input, batch, objects, rate, mut loss) }
+}
+
+@export("vein_trainer_export")
+pub fn c_trainer_export(trainer: u64, kind: u32, mut file: [u8], mut size: u64) -> i32 { vein.cabi.trainer_export(trainer, kind, mut file, mut size) }
+
+@export("vein_trainer_model")
+pub fn c_trainer_model(trainer: u64, mut model: u64) -> i32 { vein.cabi.trainer_model(trainer, mut model) }
+
+@export("vein_trainer_free")
+pub fn c_trainer_free(trainer: u64) -> i32 { vein.cabi.trainer_free(trainer) }
+
+@export("vein_file_convert")
+pub fn c_file_convert(file: [u8], kind: u32, mut out: [u8], mut size: u64) -> i32 {
+    provide { vein.NoCustom } { vein.cabi.convert(file, kind, mut out, mut size) }
+}
+
+@export("vein_file_reference")
+pub fn c_file_reference(name: std.ffi.CStr, classes: u32, height: u32, width: u32, seed: u64, mut out: [u8], mut size: u64) -> i32 {
+    size = 0
+    let .Some(n) = text(name) else { return vein.cabi.E_ARGUMENT }
+    vein.cabi.reference(n, classes, height, width, seed, mut out, mut size)
+}

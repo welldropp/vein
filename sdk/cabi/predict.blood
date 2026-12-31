@@ -1,0 +1,90 @@
+/// A picture in, an answer out.
+namespace vein.cabi
+
+/// `VeinItem` in C.
+@repr(C) @derive(Copy)
+pub struct VeinItem {
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+    pub score: f32
+    pub class_id: u32
+    pub track: u64
+}
+
+/// A video: the model it uses and buffers that every frame uses again.
+priv struct Video { model: u64, view: vein.models.Viewer }
+
+pub fn cv_status(e: vein.cv.Error) -> i32 {
+    match e { .BadSteps => E_GRAPH, .BadFile => E_IMAGE, .BadSize | .BadBuffer => E_ARGUMENT }
+}
+
+/// What prepares and reads pictures for a model. An error is one about its notes.
+pub fn viewer(made: Option<About>, follow: bool) -> Result<vein.models.Viewer, i32> {
+    let .Some(a) = made else { return .Err(E_HANDLE) }
+    let v: Result<vein.models.Viewer, vein.Error> = try { vein.models.Viewer.new(a.input, a.outputs[0], a.notes, follow)? }
+    match move v { .Ok(v) => .Ok(move v), .Err(e) => .Err(status(e)) }
+}
+
+/// Copies the best answers that fit.
+pub fn hand_over(items: [vein.models.Item], mut out: [VeinItem], mut count: u32) {
+    let n = std.num.min(items.len(), out.len())
+    for i in 0..n {
+        let a = items[i]
+        out[i] = VeinItem { x0: a.area.x0, y0: a.area.y0, x1: a.area.x1, y1: a.area.y1, score: a.score, class_id: a.class, track: a.track }
+    }
+    count = n.to_u32()
+}
+
+/// Whether the caller's picture is one. `run` checks its size once more.
+pub fn picture(pixels: [u8], w: u32, h: u32, channels: u32) -> bool {
+    (channels == 3 || channels == 4) && w > 0 && h > 0 && w <= 32768 && h <= 32768 && pixels.len() == w.to_u64() * h.to_u64() * channels.to_u64()
+}
+
+/// Runs a prepared picture through the core engine and reads the answer.
+pub fn look(model: u64, mut v: vein.models.Viewer, lowest: f32) -> i32 needs { std.tasks.Tasks, vein.CustomBlock } {
+    // Taken out, not borrowed, so that the output needn't be copied.
+    let .Some(m) = std.hot.try_box_take<vein.Infer>(model) else { return E_HANDLE }
+    let done: Result<(), vein.Error> = try { v.read(m.run(1, v.input), lowest)? }
+    let _ = std.hot.try_box_put<vein.Infer>(model, move m)
+    match done { .Ok(_) => OK, .Err(e) => status(e) }
+}
+
+pub fn video_open(made: Option<About>, model: u64, follow: u32, mut video: u64) -> i32 {
+    video = 0
+    if follow > 1 { return E_ARGUMENT }
+    let view = match move viewer(made, follow == 1) { .Ok(v) => move v, .Err(e) => { return e } }
+    match std.hot.try_box_new_shared<Video>(Video { model, view: move view }) {
+        .Ok(h) => { video = h; OK }
+        .Err(_) => E_LIMIT,
+    }
+}
+
+/// `run` puts one prepared picture through the model of the video.
+@inline
+pub fn video_next(video: u64, pixels: [u8], w: u32, h: u32, channels: u32, lowest: f32, mut out: [VeinItem], mut count: u32, run: |u64, mut vein.models.Viewer, f32| -> i32) -> i32 {
+    count = 0
+    if !picture(pixels, w, h, channels) { return E_ARGUMENT }
+    let .Some(v) = std.hot.try_box_take<Video>(video) else { return E_HANDLE }
+    let ready: Result<(), vein.cv.Error> = try { v.view.prepare(pixels, w.to_u64(), h.to_u64(), channels.to_u64())? }
+    let done = match ready { .Ok(_) => run(v.model, mut v.view, lowest), .Err(e) => cv_status(e) }
+    if done == OK { hand_over(v.view.items, mut out, mut count) }
+    let _ = std.hot.try_box_put<Video>(video, move v)
+    done
+}
+
+pub fn video_free(video: u64) -> i32 { if std.hot.try_box_drop<Video>(video) { OK } else { E_HANDLE } }
+
+/// One picture, with buffers of its own.
+@inline
+pub fn predict(made: Option<About>, model: u64, pixels: [u8], w: u32, h: u32, channels: u32, lowest: f32, mut out: [VeinItem], mut count: u32, run: |u64, mut vein.models.Viewer, f32| -> i32) -> i32 {
+    count = 0
+    if !picture(pixels, w, h, channels) { return E_ARGUMENT }
+    let v = match move viewer(made, false) { .Ok(v) => move v, .Err(e) => { return e } }
+    let ready: Result<(), vein.cv.Error> = try { v.prepare(pixels, w.to_u64(), h.to_u64(), channels.to_u64())? }
+    if ready is .Err(e) { return cv_status(e) }
+    let done = run(model, mut v, lowest)
+    if done == OK { hand_over(v.items, mut out, mut count) }
+    done
+}

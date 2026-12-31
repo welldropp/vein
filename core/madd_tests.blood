@@ -1,0 +1,17 @@
+namespace vein
+
+test "the WebAssembly kernel computes what the other one does" {
+    let rng = std.rand.seeded(8)
+    for kc in [1u64, 7, 64] {
+        let a: Vec<f32> = []
+        let b: Vec<f32> = []
+        for _ in 0..kc * 6 { a.push(rng.normal_f32()) }
+        for _ in 0..kc * 16 { b.push(rng.normal_f32()) }
+        let one = Vec.filled<f32>(6 * 20, 0.5)
+        let two = one.clone()
+        kernel(kc, a, b, mut one, 0, 20)
+        plain_kernel(kc, a, b, mut two, 0, 20)
+        for i in 0..one.len() { assert (one[i] - two[i]).abs() < 1.0e-5 && (i % 20 < 16 || two[i] == 0.5) }
+        assert one[0] != 0.5
+    }
+}

@@ -1,0 +1,8 @@
+/// `vein.cli`: the `vein` program. It uses the packages directly, not the C interface.
+Package {
+    name: "vein.cli"
+    src: "."
+    entry: "vein.cli.main"
+    test_caps: [.Fs]
+    deps: [Dep { name: "vein", caps: [.Scheduler] }, Dep { name: "vein.cv" }, Dep { name: "vein.models", caps: [.Scheduler] }, Dep { name: "vein.photo" }]
+}

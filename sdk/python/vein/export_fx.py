@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import operator
 import os
+import tempfile
 from dataclasses import dataclass
 from typing import Any, Union
 
@@ -63,6 +64,13 @@ class _Run(torch.fx.Interpreter):
         # Shapes only: an in-place operation may change the tensor later.
         self.seen[n] = tuple(out.shape) if isinstance(out, torch.Tensor) else out
         return out
+
+
+def _leaves(v) -> list:
+    """The values in nested lists, tuples and dictionaries, in order."""
+    if isinstance(v, dict):
+        v = list(v.values())
+    return [x for part in v for x in _leaves(part)] if isinstance(v, (list, tuple)) else [v]
 
 
 def _pair(v) -> tuple:
@@ -136,11 +144,17 @@ class _Writer:
                 if out is not None:
                     self.values[node] = out
                     self.in_place(node, out)
-        v = self.tensor(last, output)
-        if v.kind in ("flat", "turned"):
-            self.fail(last, "the output is a flattened image; return the image itself")
-        if v.at != len(self.steps) or v.at == 0:
-            self.fail(last, "the output must be the last layer's result")
+        outs = []
+        for o in _leaves(output):
+            v = self.tensor(last, o)
+            if v.kind in ("flat", "turned"):
+                self.fail(last, "an output is a flattened image; return the image itself")
+            if v.at == 0 or v.at in outs:
+                self.fail(last, "an output is the input itself, or is returned twice")
+            outs.append(v.at)
+        if not outs:
+            self.fail(last, "the model returns nothing")
+        self.outputs = "" if outs == [len(self.steps)] else " ".join(f"@{at}" for at in outs)
         return ";".join(self.steps)
 
     def in_place(self, node, out) -> None:
@@ -447,8 +461,8 @@ class _Writer:
         return self.add(f"attention {self.names(n, 'in_proj_weight', 'in_proj_bias', 'out_proj.weight', 'out_proj.bias')} heads={m.num_heads}", x, kind="tokens")
 
 
-def trace(model: nn.Module, input_shape: tuple[int, int, int]) -> str:
-    """The ``vein.graph`` text for a model in evaluation mode."""
+def trace(model: nn.Module, input_shape: tuple[int, int, int]) -> "tuple[str, str]":
+    """The ``vein.graph`` and ``vein.outputs`` texts for a model in evaluation mode."""
     batch = 3  # an unusual size, so a reshape that mixes images is noticed
     try:
         gm = torch.fx.symbolic_trace(model)
@@ -460,7 +474,8 @@ def trace(model: nn.Module, input_shape: tuple[int, int, int]) -> str:
     run = _Run(gm)
     with torch.no_grad():
         run.run(torch.zeros(batch, *input_shape, dtype=first.dtype, device=first.device))
-    return _Writer(gm, run.seen, batch).run()
+    writer = _Writer(gm, run.seen, batch)
+    return writer.run(), writer.outputs
 
 
 def export_model(
@@ -470,6 +485,8 @@ def export_model(
     *,
     dtype: "torch.dtype | None" = None,
     preprocess: "str | None" = None,
+    postprocess: "str | None" = None,
+    labels: "list[str] | None" = None,
 ) -> None:
     """Writes ``model`` to a safetensors file that Vein can run.
 
@@ -477,7 +494,9 @@ def export_model(
     or ``torch.bfloat16`` for a file half the size; Vein widens it to float32 when loading.
     ``preprocess`` holds the steps that turn a picture into the input, such as
     ``"resize 256;crop 224 224;mean 0.485 0.456 0.406;std 0.229 0.224 0.225"``; ``Model.prepare``
-    runs them. docs/FORMAT.md lists them all.
+    runs them. ``postprocess`` says what the outputs mean, such as ``"classify"``, for
+    ``Model.predict``. docs/FORMAT.md lists both. ``labels`` are the names of the classes. A model
+    may return several tensors, in tuples, lists or dictionaries.
     """
     from safetensors.torch import save_file
 
@@ -487,7 +506,7 @@ def export_model(
     was_training = model.training
     model.eval()
     try:
-        graph = trace(model, input_shape)
+        graph, outputs = trace(model, input_shape)
     finally:
         model.train(was_training)
     c, h, w = input_shape
@@ -499,4 +518,24 @@ def export_model(
     metadata = {"vein.input": f"{h} {w} {c}", "vein.graph": graph}
     if preprocess is not None:
         metadata["vein.pre"] = preprocess
+    if outputs:
+        metadata["vein.outputs"] = outputs
+    if postprocess is not None:
+        metadata["vein.post"] = postprocess
+    if labels is not None:
+        if any("\n" in name for name in labels):
+            raise ExportError("a label may not contain a line break")
+        metadata["vein.labels"] = "\n".join(labels)
     save_file(tensors, os.fspath(path), metadata=metadata)
+
+
+def export(model: nn.Module, input_shape: tuple[int, int, int], path: Union[str, os.PathLike],
+           kind: "str | None" = None, **notes) -> None:
+    """``export_model`` for any kind of file: f32, f16, onnx, gguf or vein. Without ``kind``, the
+    ending of ``path`` decides. ``notes`` are the other arguments of ``export_model``."""
+    from .train import convert
+
+    with tempfile.TemporaryDirectory() as folder:
+        plain = os.path.join(folder, "model.safetensors")
+        export_model(model, input_shape, plain, **notes)
+        convert(plain, path, kind)

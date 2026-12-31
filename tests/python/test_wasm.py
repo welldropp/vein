@@ -1,12 +1,11 @@
 """The WebAssembly build must give PyTorch's answers and stay under its size limit."""
 import json
-import shutil
 import subprocess
 
 import numpy as np
 import pytest
 import torch
-from conftest import ROOT, blood
+from conftest import ROOT
 from vein import export_model
 from test_bridge import cnn
 
@@ -25,10 +24,7 @@ console.log(JSON.stringify({ out: [...last], status }));
 """
 
 
-@pytest.mark.skipif(not (shutil.which("node") and shutil.which("wasm-ld")), reason="needs node and wasm-ld")
-def test_wasm(tmp_path):
-    wasm = tmp_path / "vein.wasm"
-    blood("vein.wasm", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", wasm)
+def test_wasm(wasm, tmp_path):
     assert wasm.stat().st_size < LIMIT
     torch.manual_seed(3)
     model, x = cnn(), torch.randn(3, 1, 28, 28)

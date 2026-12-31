@@ -26,7 +26,7 @@ pub fn fcos(r: Depth, o: Scene) -> Vec<u8> fails { vein.Error } {
     for i in 0..LEVELS { rows.push(head(mut d, maps[i], o.classes)?) }
     let _ = d.step("join", rows, o.classes + 5)
     // The average colour of ImageNet fills the border.
-    d.finish("letterbox ${o.height} ${o.width} 124;$IMAGENET")?
+    d.finish("letterbox ${o.height} ${o.width} 124;$IMAGENET", "fcos")?
 }
 
 /// Five maps of 256 channels at strides 8 to 128: each of the first three adds the coarser one to
@@ -126,7 +126,7 @@ pub fn Fcos.cells(f: Fcos) -> u64 {
 @derive(Copy)
 priv struct Spot { x: f64, y: f64, stride: f64, level: u64 }
 
-priv fn Fcos.spot(f: Fcos, level: u64, k: u64) -> Spot {
+priv fn spot_of(f: Fcos, level: u64, k: u64) -> Spot {
     let s = stride_of(level)
     let w = f.width / s
     let at = f.offset.to_f64()
@@ -141,7 +141,7 @@ pub fn Fcos.assign(f: Fcos, objects: [Object]) -> Vec<u64> {
     let out = Vec.with_capacity<u64>(f.cells())
     for level in 0..LEVELS {
         for k in 0..(f.height / stride_of(level)) * (f.width / stride_of(level)) {
-            let p = f.spot(level, k)
+            let p = spot_of(f, level, k)
             let best = NOTHING
             let least = std.f64.INFINITY
             for i in 0..objects.len() {
@@ -199,7 +199,7 @@ pub fn Fcos.loss(f: Fcos, mut t: vein.Tape, out: vein.Var, objects: [Vec<Object>
                 row += 1
                 if mine[at] == NOTHING { continue }
                 let o = objects[i][mine[at]]
-                let p = f.spot(level, c)
+                let p = spot_of(f, level, c)
                 let d = sides(p, o.area)
                 want[(i * cells + at) * k + o.class.to_u64()] = 1.0
                 where_at.push((i * cells + at).to_u32())
@@ -261,7 +261,7 @@ pub fn Fcos.detect(f: Fcos, out: [f32], o: Limits, mut spare: Spare, mut found: 
             for k in 0..f.classes {
                 let score = (sigmoid(v[k]) * near).sqrt()
                 if !(score > o.lowest) { continue }
-                let p = f.spot(level, c)
+                let p = spot_of(f, level, c)
                 let far = v[f.classes..f.classes + 4]
                 spare.level.boxes.push(vein.cv.Box2 {
                     x0: inside(p.x - far[0].to_f64() * p.stride, f.width), y0: inside(p.y - far[1].to_f64() * p.stride, f.height),

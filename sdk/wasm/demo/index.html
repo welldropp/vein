@@ -1,0 +1,35 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: MIT -->
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<!-- Nothing may leave the page: it can only load files from the server it came from. -->
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; worker-src 'self'; connect-src 'self'; style-src 'unsafe-inline'; img-src 'self' blob:; media-src 'self' blob:">
+<title>Vein in the browser</title>
+<style>
+  :root { color-scheme: light dark; --line: color-mix(in srgb, currentColor 25%, transparent); }
+  body { font: 16px/1.5 system-ui, sans-serif; margin: 0 auto; max-width: 60rem; padding: 1rem; }
+  h1 { font-size: 1.4rem; margin: 0 0 .25rem; }
+  p { margin: .25rem 0 1rem; }
+  form { display: flex; flex-wrap: wrap; gap: .75rem 1.25rem; align-items: end; margin-bottom: 1rem; }
+  label { display: grid; gap: .25rem; }
+  button, input { font: inherit; }
+  button { padding: .4rem 1rem; min-height: 2.75rem; }
+  #view { display: block; width: 100%; background: #111; border-radius: .5rem; aspect-ratio: 4 / 3; object-fit: contain; }
+  #state { min-height: 1.5em; }
+  ul { list-style: none; margin: 0; padding: 0; }
+  li { display: flex; justify-content: space-between; border-bottom: 1px solid var(--line); padding: .25rem 0; }
+</style>
+<h1>Vein in the browser</h1>
+<p>The model runs in this page. Pictures from your camera are not sent anywhere.</p>
+<form id="form">
+  <label>Model file (.safetensors or .vein) <input id="model" type="file" accept=".safetensors,.vein"></label>
+  <label>Lowest score <input id="lowest" type="range" min="0.05" max="0.95" step="0.05" value="0.5"></label>
+  <button id="camera" type="button" disabled>Start camera</button>
+  <label>Or a photo <input id="photo" type="file" accept="image/*" disabled></label>
+</form>
+<p id="state" role="status">Choose a model file.</p>
+<canvas id="view" width="640" height="480" aria-label="Picture with the objects found"></canvas>
+<ul id="answers"></ul>
+<script type="module" src="page.mjs"></script>
+</html>

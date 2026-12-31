@@ -1,6 +1,6 @@
 # Model file format
 
-A Vein model is an ordinary safetensors file with two metadata entries, and an optional third. Tensors keep PyTorch's names and layout, so the file also loads with `load_state_dict`. `export_model` writes these files; you can write one by hand.
+A Vein model is an ordinary safetensors file with two metadata entries, and four optional ones. Tensors keep PyTorch's names and layout, so the file also loads with `load_state_dict`. `export_model` writes these files; you can write one by hand.
 
 ```text
 vein.input = "224 224 3"
@@ -8,7 +8,7 @@ vein.graph = "conv2d a.weight a.bias s=2 p=3;batchnorm b.weight b.bias b.running
 ```
 
 - `vein.input` is height, width and channels.
-- Steps in `vein.graph` are separated by `;`. The last step's result is the output.
+- Steps in `vein.graph` are separated by `;`. The last step's result is the output, unless `vein.outputs` names others, such as `"@4 @2"`. The first one named is what a plain run returns.
 - A step is an operation, then tensor names, then `key=value` settings, then `@N` for each value it reads.
 - `@0` is the input image and `@N` is the result of step N, counting from 1. Without `@`, a step reads the step before it.
 - `-` stands for a missing bias (zeros) or a missing scale (ones).
@@ -58,9 +58,19 @@ The browser module reads only the first two, which keeps it small. In Blood, cal
 
 **GGUF** holds the same tensors and the same metadata. Tensors have at most 4 dimensions and names of at most 63 bytes. Quantised tensors are refused.
 
-**ONNX** files take `[n, 3, h, w]` like PyTorch, for any `n`, and pass `onnx.checker`. Weights are `F32`, unused integer tensors are left out, and `vein.pre` is kept as metadata. An output of token rows is `[n, channels, 1, tokens]`. Networks with custom blocks or unmerged adapters are refused.
+**ONNX** files take `[n, 3, h, w]` like PyTorch, for any `n`, and pass `onnx.checker`. Weights are `F32`, unused integer tensors are left out, and the other `vein.` entries are kept as metadata. An output of token rows is `[n, channels, 1, tokens]`. Networks with custom blocks or unmerged adapters are refused.
 
-Reading ONNX covers ordinary image networks with one input of fixed size and one output: convolution, batch and layer normalisation, activations, pooling, resizing by whole numbers, joining, adding, scaling, and fully connected layers. Any other operator, or a setting Vein can't reproduce, is an error. Transformers are read only from files that Vein wrote.
+Reading ONNX covers ordinary image networks with one input of fixed size, and one or more outputs: convolution, batch and layer normalisation, activations, pooling, resizing by whole numbers, joining, adding, scaling, and fully connected layers. Any other operator, or a setting Vein can't reproduce, is an error. Transformers are read only from files that Vein wrote.
+
+## Reading the answer
+
+`vein.post` says what the first output means, and `vein.labels` holds the names of the classes, one on each line. With `vein.pre` they let `predict` go from a picture to an answer in every language.
+
+| `vein.post` | Meaning |
+|---|---|
+| `classify`, or nothing | One number per class; a softmax turns them into scores |
+| `scores` | One number per class that already is a score |
+| `fcos` | Rows of class scores, four distances and a centre score, as `vein.models.fcos` gives them. Settings: `lowest=` score, `overlap=` for removing doubles, `before=` and `most=` for how many boxes go in and come out, `offset=` of the points |
 
 ## Preparing pictures
 

@@ -1,0 +1,145 @@
+/// Training in steps: a batch in, its loss out.
+///
+///   let r = Trainer.open(file, Recipe {})?
+///   let _ = r.net.freeze("")
+///   r.net.new_head(3, mut rng)?
+///   let loss = r.learn_classes(batch, labels, 0.001)?
+///   let file = r.export(.F32)?
+namespace vein.models
+
+/// How to train. The learning rate goes with each step; `vein.Schedule` works one out.
+@derive(Copy, Eq, Show)
+pub struct Recipe {
+    pub rule: vein.Rule = vein.Rule.adamw(0.01)
+    /// Above 0, exports hold a running average of the weights that keeps this share each step.
+    pub average: f32 = 0.0
+    /// Above 0, longer gradients are shortened to this length.
+    pub clip: f32 = 0.0
+    /// Takes this share of the certainty out of the labels.
+    pub smoothing: f32 = 0.0
+}
+
+pub struct Trainer {
+    pub net: vein.Net
+    pub state: vein.State
+    pub recipe: Recipe
+    priv grads: vein.Grads
+}
+
+/// The kinds of file `export` and `convert` write.
+@derive(Copy, Eq, Show)
+pub enum FileKind { F32, F16, Onnx, Gguf, Sealed, Run }
+
+/// Reads a network to train. A file from `export(.Run)` goes on where it stopped, with its own
+/// rule and average.
+pub fn Trainer.open(file: [u8], recipe: Recipe) -> Trainer needs { vein.CustomBlock } fails { vein.Error } {
+    if !(recipe.average >= 0.0 && recipe.average < 1.0) || !(recipe.clip >= 0.0) || !(recipe.smoothing >= 0.0 && recipe.smoothing < 1.0) { fail vein.Error.Unsupported }
+    let plain = vein.to_plain(file)?
+    let grads = vein.Grads.new()
+    if open(plain)?.metadata("vein.roles") is .Some(_) {
+        let (net, state) = vein.Net.resume(plain)?
+        return Trainer { net: move net, state: move state, recipe, grads: move grads }
+    }
+    Trainer { net: vein.Net.load(plain)?, state: vein.State.new(recipe.rule, recipe.average), recipe, grads: move grads }
+}
+
+/// How many steps this run has taken, those of the file it went on from included.
+pub fn Trainer.steps(r: Trainer) -> u64 { r.state.optimizer.steps() }
+
+/// One step on `labels.len()` prepared pictures for a classifier. Returns the loss from before the
+/// step. If it isn't finite, nothing changes.
+pub fn Trainer.learn_classes(mut r: Trainer, x: [f32], labels: [u32], rate: f32) -> f32 needs { std.tasks.Tasks, vein.CustomBlock } fails { vein.Error } {
+    let o = r.net.output()
+    if o.h * o.w != 1 { fail vein.Error.BadShape }
+    for c in labels { if c.to_u64() >= o.c { fail vein.Error.BadShape } }
+    let t = vein.Tape.new()
+    let vars = r.net.params.record(mut t)
+    let y = r.forward(mut t, x, labels.len(), vars)?
+    let loss = t.cross_entropy(t.flatten(y), labels, r.recipe.smoothing)
+    r.finish(mut t, loss, vars, rate)
+}
+
+/// One step for the detector. `objects` has a list for each picture.
+pub fn Trainer.learn_objects(mut r: Trainer, x: [f32], objects: [Vec<Object>], rate: f32) -> f32 needs { std.tasks.Tasks, vein.CustomBlock } fails { vein.Error } {
+    let f = Fcos.new(r.net.input(), r.net.output())?
+    let t = vein.Tape.new()
+    let vars = r.net.params.record(mut t)
+    let y = r.forward(mut t, x, objects.len(), vars)?
+    let loss = f.loss(mut t, y, objects)?
+    r.finish(mut t, loss.total, vars, rate)
+}
+
+priv fn Trainer.forward(r: Trainer, mut t: vein.Tape, x: [f32], n: u64, vars: [vein.Var]) -> vein.Var needs { std.tasks.Tasks, vein.CustomBlock } fails { vein.Error } {
+    let s = r.net.input()
+    // Divided, so that a large count can't overflow.
+    if n < r.net.least_batch() || x.len() % n != 0 || x.len() / n != s.len() { fail vein.Error.BadShape }
+    let input = t.input(vein.Dims.of([n, s.h, s.w, s.c]), x.to_vec())
+    r.net.forward(mut t, input, vars)
+}
+
+priv fn Trainer.finish(mut r: Trainer, mut t: vein.Tape, loss: vein.Var, vars: [vein.Var], rate: f32) -> f32 needs { std.tasks.Tasks } {
+    let value = t.value(loss)[0]
+    if !value.is_finite() { return value }
+    t.backward(loss)
+    r.grads.clear()
+    r.grads.add(t, vars, 1.0)
+    if !r.grads.norm().is_finite() { return std.f32.NAN }
+    r.net.params.keep_stats(t, vars)
+    if r.recipe.clip > 0.0 { let _ = r.grads.clip(r.recipe.clip) }
+    r.state.optimizer.update(mut r.net.params, r.grads, rate)
+    if r.state.average.decay() > 0.0 { r.state.average.update(r.net.params) }
+    value
+}
+
+/// Runs `f` with the averaged weights in place, if there are any.
+priv fn Trainer.with_average<T>(mut r: Trainer, f: |vein.Net| -> T) -> T {
+    if r.state.average.decay() == 0.0 { return f(r.net) }
+    let mean = r.state.average.params(r.net.params)
+    std.mem.swap(mut r.net.params, mut mean)
+    let out = f(r.net)
+    std.mem.swap(mut r.net.params, mut mean)
+    out
+}
+
+/// The network as it is now, ready for `vein.Infer.new`.
+pub fn Trainer.model(mut r: Trainer) -> vein.Model { r.with_average(|n: vein.Net| -> vein.Model { n.to_model() }) }
+
+/// The network as a file, or with `.Run` the whole training run.
+pub fn Trainer.export(mut r: Trainer, kind: FileKind) -> Vec<u8> fails { vein.Error } {
+    if kind == .Run { return r.net.save(r.state)? }
+    let store: vein.Store = if kind == .F16 { .F16 } else { .F32 }
+    let made = r.with_average(|n: vein.Net| -> Result<Vec<u8>, vein.Error> { try { n.to_bytes(store)? } })
+    match move made { .Ok(v) => packed(move v, kind)?, .Err(e) => fail e }
+}
+
+priv fn packed(move file: Vec<u8>, kind: FileKind) -> Vec<u8> fails { vein.Error } {
+    match kind {
+        .Onnx => vein.to_onnx(file)?,
+        .Gguf => { vein.io.safetensors_to_gguf(file) catch { _ => fail vein.Error.Unsupported } }
+        .Sealed => vein.io.seal(file),
+        .F32 | .F16 | .Run => file,
+    }
+}
+
+/// Any model file as one of another kind. `.Run` is not possible, since there is no run.
+pub fn convert(file: [u8], kind: FileKind) -> Vec<u8> needs { vein.CustomBlock } fails { vein.Error } {
+    if kind == .Run { fail vein.Error.Unsupported }
+    let net = vein.Net.load(vein.to_plain(file)?)?
+    packed(net.to_bytes(if kind == .F16 { .F16 } else { .F32 })?, kind)?
+}
+
+/// A reference network by name, with fresh weights.
+pub fn by_name(name: str, o: Classes) -> Vec<u8> fails { vein.Error } {
+    let scene = Scene { classes: o.count, height: o.height, width: o.width, seed: o.seed }
+    match name {
+        "resnet18" => resnet(.Resnet18, o)?,
+        "resnet50" => resnet(.Resnet50, o)?,
+        "mobilenet_v2" => mobilenet_v2(o)?,
+        "mobilenet_v3_small" => mobilenet_v3(false, o)?,
+        "mobilenet_v3_large" => mobilenet_v3(true, o)?,
+        "vit_b_16" => vit(Vit {}, o)?,
+        "fcos_resnet18" => fcos(.Resnet18, scene)?,
+        "fcos_resnet50" => fcos(.Resnet50, scene)?,
+        _ => fail vein.Error.Unsupported,
+    }
+}

@@ -128,11 +128,13 @@ pub struct Tracker {
     /// Detections in a row before a track is reported, and frames it may go unseen.
     pub min_hits: u32, pub max_missed: u32,
     pub tracks: Vec<Track>,
+    /// For each box of the last frame, the number of its track once that is sure, or 0.
+    pub ids: Vec<u64>,
     priv next: u64, priv cost: Vec<f64>, priv pairs: Assign, priv used: Vec<bool>,
 }
 
 pub fn Tracker.new() -> Tracker {
-    Tracker { threshold: 0.3, min_hits: 3, max_missed: 5, tracks: [], next: 1, cost: [], pairs: Assign.new(), used: [] }
+    Tracker { threshold: 0.3, min_hits: 3, max_missed: 5, tracks: [], ids: [], next: 1, cost: [], pairs: Assign.new(), used: [] }
 }
 
 priv fn measure(b: Box2) -> [f64; 4] {
@@ -164,7 +166,8 @@ pub fn Tracker.next(mut t: Tracker, boxes: [Box2], classes: [u32]) fails { Error
     }
     t.pairs.run(t.cost, rows, columns)?
     t.used.clear()
-    for _ in boxes { t.used.push(false) }
+    t.ids.clear()
+    for _ in boxes { t.used.push(false); t.ids.push(0) }
     for track in mut t.tracks { track.missed += 1 }
     for r in 0..rows {
         let .Some(c) = t.pairs.column[r] else { continue }
@@ -176,6 +179,7 @@ pub fn Tracker.next(mut t: Tracker, boxes: [Box2], classes: [u32]) fails { Error
         t.tracks[i].missed = 0
         if t.tracks[i].hits >= t.min_hits { t.tracks[i].sure = true }
         t.used[j] = true
+        if t.tracks[i].sure { t.ids[j] = t.tracks[i].id }
     }
     // A track not yet sure is dropped at its first miss.
     let kept: u64 = 0
@@ -193,6 +197,7 @@ pub fn Tracker.next(mut t: Tracker, boxes: [Box2], classes: [u32]) fails { Error
         let state = [Kalman.new(0.0, 0.0, 0.0); 4]
         for k in 0..4 { state[k] = Kalman.new(m[k], MEASURED * scale(m, k), START * scale(m, k)) }
         t.tracks.push(Track { id: t.next, class: classes[j], hits: 1, missed: 0, sure: t.min_hits <= 1, state })
+        if t.min_hits <= 1 { t.ids[j] = t.next }
         t.next += 1
     }
 }

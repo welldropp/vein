@@ -10,5 +10,5 @@ pub fn network(height: u64, width: u64, channels: u64, classes: u64) -> Vec<u8> 
     let z = add(mut d, "blocks.1", y)?
     let mean = d.average(z)
     let _ = d.linear("head", mean, classes, .Normal { spread: 0.02 })?
-    d.finish("")?
+    d.finish("", "")?
 }

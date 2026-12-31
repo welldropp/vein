@@ -65,14 +65,15 @@ vein/
 │   ├── include/vein.h                     versioned C99 interface         ✓
 │   ├── cabi/                              logic shared by both exports    ✓
 │   ├── native/                            libvein export list             ✓
+│   ├── photo/                             picture file to input           ✓
 │   ├── wasm/                              vein.wasm exports, vein.mjs     ✓
-│   ├── python/vein/                       bridge, export_fx, hub          ✓
-│   ├── wasm/demo/                         camera detector page            M5
-│   └── cli/                               the vein command                M5
+│   ├── wasm/demo/                         camera detector page            ✓
+│   ├── python/                            package, training, wheels       ✓
+│   └── cli/                               the vein command                ✓
 ├── app/                                   MNIST example and gradient dump ✓
 ├── jpg/                                   JPEG speed test                 ✓
-├── models/                                reference networks, FCOS      ✓
-├── examples/                              custom_block ✓, c/ (M5)
+├── models/                                reference networks, trainer    ✓
+├── examples/                              custom_block, c/                ✓
 ├── tests/python/                          PyTorch, OpenCV, C, WebAssembly ✓
 ├── tools/probe/  tools/parity/            let tests call Blood directly    ✓
 ├── .github/workflows/ci.yml               every test on each push          ✓
@@ -86,7 +87,7 @@ vein/
 ## How the parts connect
 
 ```text
-PyTorch on GPU ── export_sequential ──► model.safetensors ◄── also loads in PyTorch
+PyTorch on GPU ── vein.export ────────► model.safetensors ◄── also loads in PyTorch
                                               │
              core/load ◄── io/safetensors ────┘
                  │
@@ -96,8 +97,8 @@ PyTorch on GPU ── export_sequential ──► model.safetensors ◄── al
                  │
              sdk/cabi
             ┌────┴─────────┐
-       sdk/native       sdk/wasm
-      C and Python   browser and Node.js
+       sdk/native       sdk/wasm            sdk/cli uses the packages
+      C and Python   browser and Node.js    above it directly
 ```
 
 ## The model file

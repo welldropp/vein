@@ -381,7 +381,8 @@ priv fn sketch(mut s: Sketch, i: u64) -> (str, Order) fails { Error } {
 
 /// Turns a model file, such as `Net.to_bytes` returns, into ONNX. The input `input` is
 /// `[n, c, h, w]` for any batch size. The output `output` is `[n, c]` if it is one pixel large and
-/// `[n, c, h, w]` otherwise. `vein.pre` goes along as metadata. All weights are stored as `f32`.
+/// `[n, c, h, w]` otherwise; more outputs are called `output_1` and so on. The notes go along as
+/// metadata. All weights are stored as `f32`.
 pub fn to_onnx(file: [u8]) -> Vec<u8> fails { Error } {
     let bytes = vein.io.unseal(file) catch { _ => fail Error.BadWeights }
     let st = vein.io.parse(bytes) catch { _ => fail Error.BadWeights }
@@ -389,9 +390,9 @@ pub fn to_onnx(file: [u8]) -> Vec<u8> fails { Error } {
     let graph = text_of(st, "vein.graph")?
     let l = provide { NoCustom } { open(bytes, move st)? }
     let input = l.m.input()
-    let output = l.m.output()
+    let outs = l.m.returns()
+    let about = l.m.about()
     let count = l.m.params.len()
-    let pre = l.m.pre.clone()
     let s = Sketch { w: vein.io.OnnxWriter.new(), l: move l, names: [["input", "", ""]], written: Vec.filled<bool>(count, false), count: 0 }
     for i in 0..s.l.m.layers.len() {
         let (name, o) = sketch(mut s, i)?
@@ -399,14 +400,19 @@ pub fn to_onnx(file: [u8]) -> Vec<u8> fails { Error } {
         names[slot(o)] = name
         s.names.push(move names)
     }
-    let flat = output.h == 1 && output.w == 1
-    let last = take(mut s, s.l.m.layers.len(), if flat { .Flat } else { .First })
-    s.w.node("Identity", [last], ["output"], [], [])
+    let ends: Vec<(str, Vec<u64>)> = []
+    for i in 0..outs.len() {
+        let size = s.l.m.sizes[outs[i]]
+        let flat = size.h == 1 && size.w == 1
+        let last = take(mut s, outs[i], if flat { .Flat } else { .First })
+        let name = if i == 0 { "output" } else { "output_$i" }
+        s.w.node("Identity", [last], [name.clone()], [], [])
+        ends.push((name, if flat { [0, size.c] } else { [0, size.c, size.h, size.w] }))
+    }
     s.w.end("input", [0, input.c, input.h, input.w], false)
-    let shape: Vec<u64> = if flat { [0, output.c] } else { [0, output.c, output.h, output.w] }
-    s.w.end("output", shape, true)
+    for (name, shape) in ends { s.w.end(name, shape, true) }
     s.w.metadata("vein.input", "${input.h} ${input.w} ${input.c}")
     s.w.metadata("vein.graph", graph)
-    if pre.len() > 0 { s.w.metadata("vein.pre", pre) }
+    for (key, text) in about { s.w.metadata(key, text) }
     s.w.finish() catch { _ => fail Error.Unsupported }
 }

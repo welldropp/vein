@@ -119,6 +119,7 @@ priv fn bump(mut c: [f32], at: u64, x: simd<f32, 8>, y: simd<f32, 8>) {
 @inline(never)
 @overflow(wrap)
 priv fn kernel(kc: u64, a: [f32], b: [f32], mut c: [f32], at: u64, ldc: u64) {
+    if std.os.target() is .Wasm { return plain_kernel(kc, a, b, mut c, at, ldc) }
     let z = std.simd.f32x8.splat(0.0)
     let x0 = z
     let y0 = z

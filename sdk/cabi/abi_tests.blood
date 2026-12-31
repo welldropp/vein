@@ -1,0 +1,81 @@
+namespace vein.cabi
+
+priv const BLANK: VeinItem = VeinItem { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0, score: 0.0, class_id: 0, track: 0 }
+priv const PLAIN: VeinRecipe = VeinRecipe { rule: 1, decay: 0.0, momentum: 0.0, average: 0.0, clip: 0.0, smoothing: 0.0 }
+
+priv fn small() -> Vec<u8> fails { vein.Error } {
+    let d = vein.models.Draft.new(32, 32, 3, 1)
+    let x = d.act("relu", d.batch_norm("n", d.conv("a", d.input(), 8, vein.models.Kernel { k: 3, stride: 2 })?)?)
+    let y = d.act("relu6", d.conv("b", x, 8, vein.models.Kernel { k: 3, groups: 8, bias: true })?)
+    let _ = d.linear("head", d.average(d.conv("c", y, 16, vein.models.Kernel { k: 1, bias: true })?), 3, .Normal { spread: 0.2 })?
+    d.finish("resize 32 32;mean 0.5;std 0.5", "classify")?
+}
+
+priv fn next(video: u64, pixels: [u8], mut out: [VeinItem], mut count: u32) -> i32 needs { std.tasks.Tasks, vein.CustomBlock } {
+    video_next(video, pixels, 60, 40, 3, -1.0, mut out, mut count, |m: u64, mut v: vein.models.Viewer, s: f32| -> i32 { look(m, mut v, s) })
+}
+
+test "a video uses its memory again" {
+    provide { std.tasks.PoolTasks, vein.NoCustom } {
+        let model: u64 = 0
+        let video: u64 = 0
+        assert model_load(small()?, mut model) == OK && video_open(about(model), model, 0, mut video) == OK
+        let pixels = Vec.filled<u8>(60 * 40 * 3, 90)
+        let out: [VeinItem; 3] = [BLANK; 3]
+        let count: u32 = 0
+        for _ in 0..3u64 { assert next(video, pixels, mut out, mut count) == OK && count == 3 }
+        let before = std.perf.heap_allocs()
+        for _ in 0..10u64 { let _ = next(video, pixels, mut out, mut count) }
+        let after = std.perf.heap_allocs()
+        assert after - before == 0
+    }
+}
+
+test "every call checks its handle, its sizes and its buffers" {
+    provide { std.tasks.PoolTasks, vein.NoCustom } {
+        let model: u64 = 0
+        let video: u64 = 0
+        let trainer: u64 = 0
+        let wrong: u64 = 0
+        let file = small()?
+        assert model_load(file, mut model) == OK && video_open(about(model), model, 1, mut video) == OK && trainer_open(file, PLAIN, mut trainer) == OK
+        let pixels = Vec.filled<u8>(60 * 40 * 3, 90)
+        let out: [VeinItem; 3] = [BLANK; 3]
+        let count: u32 = 0
+        // One kind of handle is not another.
+        assert next(model, pixels, mut out, mut count) == E_HANDLE && next(0, pixels, mut out, mut count) == E_HANDLE
+        assert model_free(video) == E_HANDLE && trainer_free(model) == E_HANDLE && video_free(trainer) == E_HANDLE
+        assert next(video, pixels[1..], mut out, mut count) == E_ARGUMENT
+        assert next(video, pixels, mut out[0..2], mut count) == OK && count == 2 && out[0].score >= out[1].score
+        assert video_open(about(model), model, 2, mut wrong) == E_ARGUMENT
+        let dims: [u32; 6] = [0; 6]
+        assert output_shape(about(model), 0, mut count, mut dims) == OK && count == 1 && dims[2] == 3
+        assert output_shape(about(model), 1, mut count, mut dims) == E_ARGUMENT && output_shape(.None, 0, mut count, mut dims) == E_HANDLE
+        let text: [u8; 8] = [0; 8]
+        let size: u64 = 0
+        assert note(about(model), 2, mut text, mut size) == OK && size == 8 && text[0] == 99
+        assert note(about(model), 1, mut text, mut size) == E_BUFFER && size > 8 && note(about(model), 4, mut text, mut size) == E_ARGUMENT
+        let loss: f32 = 0.0
+        let x = Vec.filled<f32>(32 * 32 * 3, 0.1)
+        assert trainer_learn_classes(trainer, x, [1], 0.01, mut loss) == OK && loss > 0.0
+        assert trainer_learn_classes(trainer, x, [3], 0.01, mut loss) == E_ARGUMENT && trainer_learn_classes(trainer, x, [], 0.01, mut loss) == E_ARGUMENT
+        assert trainer_learn_classes(trainer, x, [1], std.f32.NAN, mut loss) == E_ARGUMENT
+        assert trainer_learn_objects(trainer, x, 1, [VeinObject { x0: 0.0, y0: 0.0, x1: 1.0, y1: 1.0, class_id: 0, image: 1 }], 0.01, mut loss) == E_ARGUMENT
+        let changed: u32 = 0
+        assert trainer_set_trained(trainer, "a.", 0, mut changed) == OK && changed == 1
+        assert trainer_new_head(trainer, 5, 1) == OK && trainer_note(trainer, 3, "a\nb") == OK && trainer_note(trainer, 0, "") == E_ARGUMENT
+        let steps: u64 = 0
+        assert trainer_shape(trainer, mut dims, mut steps) == OK && dims[5] == 5 && steps == 1
+        let none: [u8; 0] = []
+        assert trainer_export(trainer, 1, mut none, mut size) == E_BUFFER
+        let room = Vec.filled<u8>(size, 0)
+        assert trainer_export(trainer, 1, mut room, mut size) == OK && trainer_export(trainer, 9, mut room, mut size) == E_ARGUMENT
+        let other: u64 = 0
+        assert model_load(room, mut other) == OK && model_shape(other, mut dims) == OK && dims[5] == 5
+        for bad in [VeinRecipe { rule: 0, ..PLAIN }, VeinRecipe { average: 1.0, ..PLAIN }, VeinRecipe { decay: -1.0, ..PLAIN }, VeinRecipe { clip: std.f32.NAN, ..PLAIN }] {
+            assert trainer_open(file, bad, mut other) == E_ARGUMENT && other == 0
+        }
+        // A video outlives its model without harm.
+        assert model_free(model) == OK && next(video, pixels, mut out, mut count) == E_HANDLE
+    }
+}

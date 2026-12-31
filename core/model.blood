@@ -92,14 +92,55 @@ pub struct Model {
     pub reads: Vec<Vec<u64>>
     pub shapes: Vec<Shape>
     pub params: Vec<Vec<f32>>
-    /// How to prepare a picture (`vein.pre`), for `vein.cv.Preprocess.parse`. May be empty.
-    pub pre: str
+    /// The values the network returns. Empty means the last layer's result alone.
+    pub outs: Vec<u64>
+    pub notes: Notes
 }
 
-pub fn Model.new(input: Shape) -> Model { Model { sizes: [input], layers: [], reads: [], shapes: [], params: [], pre: "" } }
+/// What a model file says about using the network. Each may be empty.
+@derive(Eq, Show)
+pub struct Notes {
+    /// `vein.pre`: how to prepare a picture, for `vein.cv.Preprocess.parse`.
+    pub pre: str = ""
+    /// `vein.post`: what the outputs mean, for `vein.task`.
+    pub post: str = ""
+    /// `vein.labels`: the names of the classes, one per line.
+    pub labels: str = ""
+}
+
+pub fn Model.new(input: Shape) -> Model { Model { sizes: [input], layers: [], reads: [], shapes: [], params: [], outs: [], notes: Notes {} } }
 
 pub fn Model.input(m: Model) -> Shape { m.sizes[0] }
-pub fn Model.output(m: Model) -> Shape { m.sizes[m.sizes.len() - 1] }
+/// The first output, and for most networks the only one.
+pub fn Model.output(m: Model) -> Shape { m.sizes[m.returns()[0]] }
+/// The numbers of the values the network returns; never empty.
+pub fn Model.returns(m: Model) -> Vec<u64> { if m.outs.is_empty() { [m.sizes.len() - 1] } else { m.outs.clone() } }
+
+/// Makes the network return these values, in this order.
+pub fn Model.set_returns(mut m: Model, outs: [u64]) fails { Error } {
+    if outs.len() == 0 || outs.len() > MAX_OUTPUTS { fail Error.BadGraph }
+    for i in 0..outs.len() {
+        if outs[i] == 0 || outs[i] >= m.sizes.len() { fail Error.BadGraph }
+        for k in 0..i { if outs[k] == outs[i] { fail Error.BadGraph } }
+    }
+    m.outs = outs.to_vec()
+}
+
+pub const MAX_OUTPUTS: u64 = 16
+
+/// The optional metadata entries that this network needs, besides `vein.input` and `vein.graph`.
+pub fn Model.about(m: Model) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if m.outs.len() > 0 {
+        let names: Vec<str> = []
+        for r in m.outs { names.push("@$r") }
+        out.push(("vein.outputs", std.text.join(names, " ")))
+    }
+    if m.notes.pre.len() > 0 { out.push(("vein.pre", m.notes.pre.clone())) }
+    if m.notes.post.len() > 0 { out.push(("vein.post", m.notes.post.clone())) }
+    if m.notes.labels.len() > 0 { out.push(("vein.labels", m.notes.labels.clone())) }
+    out
+}
 
 /// Stores a parameter and returns its index.
 pub fn Model.param(mut m: Model, rows: u64, cols: u64, move data: Vec<f32>) -> u64 requires data.len() == rows * cols {
@@ -283,6 +324,7 @@ pub fn Model.fold(mut m: Model) {
     let uses = m.uses()
     let readers = Vec.filled<u64>(m.sizes.len(), 0)
     for rs in m.reads { for r in rs { readers[r] += 1 } }
+    for r in m.returns() { readers[r] += 1 }
     // Where each old value lives after the merge.
     let moved: Vec<u64> = [0]
     let old = std.mem.replace(mut m.layers, [])
@@ -313,4 +355,5 @@ pub fn Model.fold(mut m: Model) {
         m.layers.push(move layer)
         moved.push(m.layers.len())
     }
+    for i in 0..m.outs.len() { m.outs[i] = moved[m.outs[i]] }
 }

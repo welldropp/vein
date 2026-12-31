@@ -86,6 +86,7 @@ test "freezing, adapters and a new head train only what they should" {
         // A new adapter changes nothing yet.
         assert close_to(answer(net, x), first)
         net.new_head(3, mut rng)?
+        assert net.add_lora("head", Lora { rank: 2 }, mut rng)? == 0
         assert net.output().c == 3 && answer(net, x).len() == 12
         let s = State.new(Rule.adamw(0.0), 0.9)
         let before: Vec<Vec<f32>> = []

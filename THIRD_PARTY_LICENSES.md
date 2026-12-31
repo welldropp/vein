@@ -45,6 +45,8 @@ Blood `pkg/blas` 0.0.28 (MIT, 2026 Anomaly) is fetched the same way, but Heme li
 | gguf | tests | MIT |
 | OpenCV (headless), torchvision | tests | Apache-2.0 with bundled parts, BSD-3-Clause |
 | pycocotools | tests | BSD-2-Clause |
+| setuptools, wheel | building the Python wheel | MIT |
+| Playwright and the Chromium it downloads | the test of the browser demo | Apache-2.0; BSD-3-Clause with bundled parts |
 
 The default PyTorch wheel for Linux also installs NVIDIA's proprietary CUDA libraries. Vein never links or ships them.
 

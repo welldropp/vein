@@ -228,8 +228,26 @@ priv fn depthwise_rows(q: Geometry, x: [f32], w: [f32], y0: u64, y1: u64, mut ou
     } }
 }
 
+/// Up to this many output pixels, an image alone gives the kernel too little to add up.
+priv const FEW: u64 = 400
+
+/// The gradient of the weights in one product over the pixels of all images.
+priv fn batch_weight_grad(q: Geometry, x: [f32], g: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    let cols = patch_len(q)
+    let pixels = q.oh * q.ow
+    let each = q.h * q.w * q.c
+    let patches = Vec.filled<f32>(q.n * pixels * cols, 0.0)
+    std.tasks.par_for_chunks_mut<f32>(mut patches, pixels * cols, { i: u64, mut part: [f32] => {
+        unfold(q, x[i * each..(i + 1) * each], 0, 0, q.oh, mut part)
+    } })
+    let out = Vec.filled<f32>(cols * q.oc, 0.0)
+    gemm(true, cols, q.oc, q.n * pixels, patches, g, mut out)
+    out
+}
+
 /// The gradient of the weights, for output gradient `g`.
 priv fn conv_weight_grad(q: Geometry, x: [f32], g: [f32]) -> Vec<f32> needs { std.tasks.Tasks } {
+    if q.groups == 1 && q.oh * q.ow <= FEW { return batch_weight_grad(q, x, g) }
     let size = q.kh * q.kw * group_in(q) * q.oc
     let lines = q.n * q.oh
     // Every part sums its own share, then the shares are added in order.

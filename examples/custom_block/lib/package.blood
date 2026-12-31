@@ -3,6 +3,6 @@ Package {
     name: "convnext.lib"
     src: "."
     caps: [.Scheduler]
-    deps: [Dep { name: "vein", caps: [.Scheduler] }, Dep { name: "vein.cabi", caps: [.Scheduler] }, Dep { name: "convnext", caps: [.Scheduler] }]
+    deps: [Dep { name: "vein", caps: [.Scheduler] }, Dep { name: "vein.cabi", caps: [.Scheduler] }, Dep { name: "vein.models", caps: [.Scheduler] }, Dep { name: "convnext", caps: [.Scheduler] }]
     ffi: Ffi { symbols: ["vein_*"] }
 }

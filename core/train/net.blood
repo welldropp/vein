@@ -23,6 +23,8 @@ pub struct Net {
     priv forms: Vec<Form>
     priv graph: str
     priv adapters: Vec<Adapter>
+    /// The weight that `new_head` made.
+    priv head: Option<u64> = .None
     /// Tensors in the file that the graph doesn't use.
     priv extra: Vec<Extra>
 }
@@ -101,8 +103,9 @@ priv fn buffers(net: Net) -> Vec<u64> {
 
 pub fn Net.input(net: Net) -> Shape { net.plan.input() }
 pub fn Net.output(net: Net) -> Shape { net.plan.output() }
-/// `vein.pre`: how to prepare a picture.
-pub fn Net.pre(net: Net) -> str { net.plan.pre.clone() }
+/// What the file says about using the network. `set_notes` changes it.
+pub fn Net.notes(net: Net) -> Notes { net.plan.notes.clone() }
+pub fn Net.set_notes(mut net: Net, move notes: Notes) { net.plan.notes = move notes }
 
 /// Stops training every parameter whose name starts with `prefix`, and returns how many there are.
 /// Frozen batch normalisation uses its running statistics and leaves them alone.
@@ -144,7 +147,7 @@ pub fn Net.add_lora(mut net: Net, prefix: str, o: Lora, mut rng: std.rand.Rng) -
         let at = net.spots[w]
         let name = net.params.items[at].name.clone()
         let taken = for a in net.adapters { if a.target == at { break true } } else { false }
-        if taken || !name.starts_with(prefix) { continue }
+        if taken || net.head == .Some(at) || !name.starts_with(prefix) { continue }
         let s = net.plan.shapes[w]
         // PyTorch's PEFT starts `a` like a linear layer and `b` at zero.
         let edge = 1.0 / s.w.to_f32().sqrt()
@@ -182,7 +185,8 @@ pub fn Net.new_head(mut net: Net, classes: u64, mut rng: std.rand.Rng) needs { C
     for a in net.adapters { if a.target == at { fail Error.Unsupported } }
     // The rest of the network must fit the new size.
     let next = Model.new(net.plan.input())
-    next.pre = net.plan.pre.clone()
+    next.notes = net.plan.notes.clone()
+    next.outs = net.plan.outs.clone()
     next.shapes = net.plan.shapes.clone()
     next.shapes[w].c = classes
     next.shapes[b].c = classes
@@ -204,11 +208,32 @@ pub fn Net.new_head(mut net: Net, classes: u64, mut rng: std.rand.Rng) needs { C
         net.params.items[k].role = .Trained
         net.forms[k] = .Plain { shape: [classes] }
     }
+    net.head = .Some(at)
     net.plan = move next
 }
 
-/// Records the network on `t`. `x` is `[n, h, w, c]` and `vars` comes from `params.record`.
+/// The fewest images a training step takes: two if a batch norm that moves its statistics sees one
+/// pixel for each image, because one value has no spread. PyTorch refuses that too.
+pub fn Net.least_batch(net: Net) -> u64 {
+    for i in 0..net.plan.layers.len() {
+        let .BatchNorm { mean, .. } = net.plan.layers[i] else { continue }
+        let s = net.plan.sizes[i + 1]
+        if s.h * s.w == 1 && net.params.items[net.spots[mean]].role != .Frozen { return 2 }
+    }
+    1
+}
+
+/// Records the network on `t`. `x` is `[n, h, w, c]` and `vars` comes from `params.record`. Returns
+/// the first output.
 pub fn Net.forward(net: Net, mut t: Tape, x: Var, vars: [Var]) -> Var needs { std.tasks.Tasks, CustomBlock }
+    requires suits(net.plan.sizes[0], t.shape(x)) && vars.len() == net.params.items.len()
+{
+    let all = net.forward_all(mut t, x, vars)
+    all[0]
+}
+
+/// `forward` with every output.
+pub fn Net.forward_all(net: Net, mut t: Tape, x: Var, vars: [Var]) -> Vec<Var> needs { std.tasks.Tasks, CustomBlock }
     requires suits(net.plan.sizes[0], t.shape(x)) && vars.len() == net.params.items.len()
 {
     let w = net.params.weights(vars)
@@ -257,7 +282,8 @@ priv fn Net.is_adapter(net: Net, at: u64) -> bool {
 /// A copy for inference, with adapters merged.
 pub fn Net.to_model(net: Net) -> Model {
     let m = Model.new(net.plan.input())
-    m.pre = net.plan.pre.clone()
+    m.notes = net.plan.notes.clone()
+    m.outs = net.plan.outs.clone()
     m.sizes = net.plan.sizes.clone()
     m.reads = net.plan.reads.clone()
     m.layers = net.plan.layers.clone()
@@ -284,7 +310,7 @@ priv fn Net.describe(net: Net, mut w: vein.io.Writer) {
     let s = net.plan.input()
     w.metadata("vein.input", "${s.h} ${s.w} ${s.c}")
     w.metadata("vein.graph", net.graph)
-    if net.plan.pre.len() > 0 { w.metadata("vein.pre", net.plan.pre) }
+    for (key, text) in net.plan.about() { w.metadata(key, text) }
 }
 
 /// The trained network as a model file with adapters merged. PyTorch's `load_state_dict` reads it.

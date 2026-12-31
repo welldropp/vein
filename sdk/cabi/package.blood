@@ -3,5 +3,6 @@ Package {
     name: "vein.cabi"
     src: "."
     caps: []
-    deps: [Dep { name: "vein" }]
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "vein" }, Dep { name: "vein.cv" }, Dep { name: "vein.models" }]
 }

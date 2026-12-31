@@ -1,5 +1,6 @@
 """A repository outside this one ships its own block, by the steps in `examples/custom_block/README.md`."""
 import ctypes as ct
+import json
 import re
 import shutil
 import subprocess
@@ -12,6 +13,13 @@ from safetensors.torch import load_file
 from test_models import ConvNext
 
 EXAMPLE = ROOT / "examples/custom_block"
+SCRIPT = """
+import { readFileSync } from "node:fs";
+import { instantiate } from "./vein/sdk/wasm/vein.mjs";
+const net = (await instantiate(readFileSync("myblock.wasm"))).load(readFileSync("tuned.safetensors"));
+const x = new Float32Array(new Uint8Array(readFileSync("x")).buffer);
+console.log(JSON.stringify({ shape: net.outputShape, out: [...net.run(x, 3)] }));
+"""
 
 
 def run(cwd, *args):
@@ -77,6 +85,17 @@ def test_an_outside_repository_ships_its_own_block(outside):
     assert c.vein_model_run(handle, at(pixels), size(pixels.size), ct.c_uint32(3), at(got), size(got.size)) == 1
     assert c.vein_model_free(handle) == 1
     assert np.abs(want).max() > 1 and np.abs(got - want).max() < 1e-5
+
+    # The browser module gives them too.
+    if shutil.which("node") and shutil.which("wasm-ld"):
+        run(mine, "blood", "build", "myblock.lib", "--opt", "s", "--target", "wasm32-unknown-unknown", "--emit", "cdylib", "-o", "myblock.wasm")
+        assert (mine / "myblock.wasm").stat().st_size < 500_000
+        pixels.tofile(mine / "x")
+        (mine / "t.mjs").write_text(SCRIPT)
+        said = json.loads(run(mine, "node", "t.mjs"))
+        assert said["shape"] == [1, 1, 2] and np.abs(np.reshape(said["out"], (3, 2)) - want).max() < 1e-5
+        for f in ("x", "t.mjs"):
+            (mine / f).unlink()
 
     # Vein itself wasn't edited, and doesn't know the block.
     assert run(mine / "vein", "git", "status", "--porcelain") == ""

@@ -31,6 +31,14 @@ pub fn Placement.unplace(p: Placement, b: Box2) -> Box2 {
     }
 }
 
+/// The way there: from the picture to the input.
+pub fn Placement.place(p: Placement, b: Box2) -> Box2 {
+    Box2 {
+        x0: (b.x0.to_f64() * p.scale_x + p.left).to_f32(), y0: (b.y0.to_f64() * p.scale_y + p.top).to_f32(),
+        x1: (b.x1.to_f64() * p.scale_x + p.left).to_f32(), y1: (b.y1.to_f64() * p.scale_y + p.top).to_f32(),
+    }
+}
+
 pub struct Preprocess {
     priv steps: Vec<Step>, priv bgr: bool, priv mean: [f32; 3], priv spread: [f32; 3],
     priv resizer: Resizer, priv a: Frame, priv b: Frame,

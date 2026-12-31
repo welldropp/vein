@@ -1,0 +1,136 @@
+/// The `vein` program: reading, training, checking, converting and timing models.
+namespace vein.cli
+
+/// Why a command stopped, in words for the person who typed it.
+pub struct Stop { pub why: str }
+
+/// How `train` and `finetune` go about it.
+@derive(cli.Command)
+pub struct Plan {
+    @cli.Command(help: "Folder of the pictures, when the data is a COCO file", default: "")
+    images: str,
+    @cli.Command(help: "Passes over the data", default: "10")
+    epochs: u64,
+    @cli.Command(short: "b", help: "Pictures in each step", default: "16")
+    batch: u64,
+    @cli.Command(short: "r", help: "Highest learning rate; it warms up and then falls to 0", default: "0.001")
+    rate: f32,
+    @cli.Command(help: "Random changes: flip, crop, colour, with commas between", default: "")
+    vary: str,
+    @cli.Command(help: "Keep a running average of the weights with this share, such as 0.999", default: "0")
+    average: f32,
+    @cli.Command(help: "Shorten gradients longer than this; 0 leaves them", default: "0")
+    clip: f32,
+    @cli.Command(help: "Use SGD with momentum 0.9 instead of AdamW")
+    sgd: bool,
+    @cli.Command(help: "Same seed, same result", default: "0")
+    seed: u64,
+    @cli.Command(help: "Save the whole run here after each pass, and go on from it if it exists", default: "")
+    run: str,
+}
+
+@derive(cli.Command)
+@cli.Command(name: "vein", version: "0.1.0", about: "Computer vision models: look inside, use, train, check, convert and time them", after_help: "DATA is a folder with one folder of pictures for each class, or a COCO JSON file with --images.")
+pub enum Verb {
+    @cli.Command(help: "Say what a model file holds")
+    Info {
+        @cli.Command(positional: true, help: "Model file: safetensors, onnx, gguf or vein")
+        model: str,
+    },
+    @cli.Command(help: "Classify pictures or find objects in them")
+    Predict {
+        @cli.Command(positional: true, help: "Model file")
+        model: str,
+        @cli.Command(positional: true, help: "Pictures")
+        photos: Vec<str>,
+        @cli.Command(help: "Leave out answers below this score; by default the model decides", default: "-1")
+        min_score: f32,
+        @cli.Command(help: "Most answers for each picture", default: "100")
+        limit: u64,
+        @cli.Command(help: "One line of JSON for each picture")
+        json: bool,
+    },
+    @cli.Command(help: "Train a new network")
+    Train {
+        @cli.Command(positional: true, help: "Folder or COCO file")
+        data: str,
+        @cli.Command(positional: true, help: "Model file to write; its ending picks the kind")
+        out: str,
+        @cli.Command(short: "n", help: "resnet18, resnet50, mobilenet_v2, mobilenet_v3_small, mobilenet_v3_large, vit_b_16, fcos_resnet18 or fcos_resnet50", default: "resnet18")
+        net: str,
+        @cli.Command(short: "s", help: "Height and width of the network's input", default: "224")
+        size: u64,
+        plan: Plan,
+    },
+    @cli.Command(help: "Teach a trained model new classes, or train a detector further")
+    Finetune {
+        @cli.Command(positional: true, help: "Model file to start from")
+        model: str,
+        @cli.Command(positional: true, help: "Folder or COCO file")
+        data: str,
+        @cli.Command(positional: true, help: "Model file to write; its ending picks the kind")
+        out: str,
+        @cli.Command(help: "Train every layer, not only the new last one")
+        all: bool,
+        @cli.Command(help: "Train small matrices of this rank beside every layer", default: "0")
+        lora: u64,
+        plan: Plan,
+    },
+    @cli.Command(help: "Score a model: top-1 and top-5, or COCO average precision")
+    Eval {
+        @cli.Command(positional: true, help: "Model file")
+        model: str,
+        @cli.Command(positional: true, help: "Folder or COCO file")
+        data: str,
+        @cli.Command(help: "Folder of the pictures, when the data is a COCO file", default: "")
+        images: str,
+        @cli.Command(help: "Leave out objects below this score; by default the model decides", default: "-1")
+        min_score: f32,
+    },
+    @cli.Command(help: "Write a model as another kind of file")
+    Export {
+        @cli.Command(positional: true, help: "Model file")
+        model: str,
+        @cli.Command(positional: true, help: "File to write")
+        out: str,
+        @cli.Command(short: "k", help: "f32, f16, onnx, gguf or vein; by default the ending decides", default: "")
+        kind: str,
+    },
+    @cli.Command(help: "Time a model on this computer")
+    Bench {
+        @cli.Command(positional: true, help: "Model file")
+        model: str,
+        @cli.Command(help: "How long to measure", default: "5")
+        seconds: u64,
+        @cli.Command(short: "b", help: "Pictures in each run", default: "1")
+        batch: u64,
+    },
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs } {
+    let verb = cli.parse<Verb>(std.os.args()) catch { u => return cli.report(u) }
+    provide { std.tasks.PoolTasks, vein.NoCustom } {
+        try { obey(verb)?; 0 } catch {
+            std.sys.IoError { path, .. } => { complain(if path.len() > 0 { "can't open or write $path" } else { "can't write the answer" }); 1 }
+            Stop { why } => { complain(why); 1 }
+        }
+    }
+}
+
+priv fn complain(why: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("vein: $why")
+}
+
+pub fn say(line: str) needs { std.sys.Stdio } fails { std.sys.IoError } { std.sys.Stdio.write_out("$line\n")? }
+
+priv fn obey(v: Verb) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, vein.CustomBlock } fails { std.sys.IoError, Stop } {
+    match v {
+        .Info { model } => info(model)?,
+        .Predict { model, photos, min_score, limit, json } => predict(model, photos, min_score, limit, json)?,
+        .Train { data, out, net, size, plan } => train(data, out, net, size, plan)?,
+        .Finetune { model, data, out, all, lora, plan } => finetune(model, data, out, all, lora, plan)?,
+        .Eval { model, data, images, min_score } => score(model, data, images, min_score)?,
+        .Export { model, out, kind } => export(model, out, kind)?,
+        .Bench { model, seconds, batch } => bench(model, seconds, batch)?,
+    }
+}

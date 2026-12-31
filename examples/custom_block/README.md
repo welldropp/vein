@@ -40,9 +40,9 @@ Parameters arrive with PyTorch's order of numbers, as matrices: the last dimensi
 
 ```sh
 blood build convnext.lib --emit cdylib -o build/libconvnext.so
-blood build convnext.lib --target wasm32-unknown-unknown --emit cdylib -o build/convnext.wasm
+blood build convnext.lib --opt s --target wasm32-unknown-unknown --emit cdylib -o build/convnext.wasm
 ```
 
-Both have the functions `vein_abi_version`, `vein_model_load`, `vein_model_shape`, `vein_model_run` and `vein_model_free`. The WebAssembly module works with `vein/sdk/wasm/vein.mjs`.
+Both have the functions that `vein.wasm` has: loading and running a model, `vein_model_predict` and videos. The WebAssembly module works with `vein/sdk/wasm/vein.mjs`, demo page included. `--opt s` keeps it below 500 KB; without it, some networks run faster.
 
 Custom blocks run on Vein's own engine, not on Heme, and are not exported to ONNX.

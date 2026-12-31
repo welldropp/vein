@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "vein-cv"
-version = "0.0.1"
-description = "Run PyTorch-trained vision models in libvein"
+version = "0.1.0"
+description = "Run and train vision models with libvein"
 requires-python = ">=3.9"
 license = "MIT"
 dependencies = ["numpy>=1.22"]
@@ -16,6 +16,3 @@ test = ["torch>=2.0", "safetensors>=0.4", "pillow", "pytest"]
 
 [tool.setuptools]
 packages = ["vein"]
-
-[tool.setuptools.package-data]
-vein = ["*.so", "*.dylib", "*.dll"]

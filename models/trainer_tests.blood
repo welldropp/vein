@@ -1,0 +1,66 @@
+namespace vein.models
+
+/// Two classes that differ in which half is bright.
+priv fn halves(n: u64, mut rng: std.rand.Rng) -> (Vec<f32>, Vec<u32>) {
+    let x: Vec<f32> = []
+    let labels: Vec<u32> = []
+    for _ in 0..n {
+        let c = rng.below(2)
+        for y in 0..8u64 { for _ in 0..16u64 { x.push(rng.normal_f32() * 0.3 + if (y < 4) == (c == 0) { 1.0 } else { 0.0 }) } }
+        labels.push(c.to_u32())
+    }
+    (move x, move labels)
+}
+
+test "a trainer learns, goes on from its own file to the same bits, and exports what runs the same" {
+    provide { std.tasks.PoolTasks, vein.NoCustom } {
+        let rng = std.rand.seeded(3)
+        let file = small(2)?.to_bytes(.F32)?
+        let r = Trainer.open(file, Recipe { average: 0.5, clip: 1.0 })?
+        let first: f32 = 0.0
+        let last: f32 = 0.0
+        for i in 0..40u64 {
+            let (x, labels) = halves(8, mut rng)
+            last = r.learn_classes(x, labels, 0.02)?
+            if i == 0 { first = last }
+        }
+        assert r.steps() == 40 && first > 0.3 && last < first / 3.0
+        let again = Trainer.open(r.export(.Run)?, Recipe {})?
+        assert again.steps() == 40
+        again.recipe.clip = 1.0
+        let (x, labels) = halves(8, mut rng)
+        assert r.learn_classes(x, labels, 0.02)? == again.learn_classes(x, labels, 0.02)?
+        for i in 0..r.net.params.items.len() { assert r.net.params.items[i].data == again.net.params.items[i].data }
+        // Exports hold the average, not the last step.
+        let e = vein.Infer.new(r.model())
+        let want = e.run(8, x).to_vec()
+        for kind in [FileKind.F32, FileKind.Sealed, FileKind.Onnx, FileKind.Gguf] {
+            let other = vein.Infer.new(vein.Model.load(vein.to_plain(r.export(kind)?)?)?)
+            let got = other.run(8, x)
+            for i in 0..want.len() { assert (got[i] - want[i]).abs() < 1.0e-5 }
+        }
+        assert r.export(.F32)? != r.net.to_bytes(.F32)?
+        assert r.export(.F16)?.len() < r.export(.F32)?.len()
+    }
+}
+
+test "wrong batches and recipes are errors, and a loss that isn't a number changes nothing" {
+    provide { std.tasks.PoolTasks, vein.NoCustom } {
+        let file = small(2)?.to_bytes(.F32)?
+        for bad in [Recipe { average: 1.0 }, Recipe { average: -0.1 }, Recipe { clip: -1.0 }, Recipe { smoothing: 1.0 }] {
+            assert (try { Trainer.open(file, bad)? }) is .Err(.Unsupported)
+        }
+        let r = Trainer.open(file, Recipe {})?
+        let x = Vec.filled<f32>(128, 0.5)
+        assert (try { r.learn_classes(x, [2], 0.1)? }) is .Err(.BadShape)
+        assert (try { r.learn_classes(x, [0, 1], 0.1)? }) is .Err(.BadShape)
+        assert (try { r.learn_classes(x, [], 0.1)? }) is .Err(.BadShape)
+        assert (try { r.learn_objects(x, [[]], 0.1)? }) is .Err(.BadShape)
+        x[0] = std.f32.NAN
+        assert !r.learn_classes(x, [0], 0.1)?.is_finite()
+        assert r.steps() == 0 && r.export(.F32)? == file
+        assert (try { convert(file, .Run)? }) is .Err(.Unsupported)
+        assert convert(file, .F32)? == file
+        assert (try { by_name("yolo", Classes {})? }) is .Err(.Unsupported)
+    }
+}

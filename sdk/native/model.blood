@@ -99,3 +99,58 @@ pub fn c_model_run(model: u64, input: [f32], batch: u32, mut output: [f32]) -> i
 pub fn c_model_free(model: u64) -> i32 {
     if std.hot.try_box_drop<HemeModel>(model) { vein.cabi.OK } else { vein.cabi.model_free(model) }
 }
+
+/// What the model file says, whichever engine runs it.
+priv fn about(model: u64) -> Option<vein.cabi.About> {
+    let heme = std.hot.try_with_box<HemeModel, vein.cabi.About>(model, |m: HemeModel| -> vein.cabi.About {
+        vein.cabi.About { input: m.net.input(), outputs: [m.net.output()], notes: m.net.notes.clone() }
+    })
+    if heme is .Some(_) { heme } else { vein.cabi.about(model) }
+}
+
+@export("vein_model_output_shape")
+pub fn c_output_shape(model: u64, index: u32, mut count: u32, mut dims: [u32]) -> i32 { vein.cabi.output_shape(about(model), index, mut count, mut dims) }
+
+/// The Heme engine runs only networks with one output, which `vein_model_run` has returned already.
+@export("vein_model_output")
+pub fn c_model_output(model: u64, index: u32, mut output: [f32]) -> i32 {
+    if std.hot.try_with_box<HemeModel, u64>(model, |m: HemeModel| -> u64 { m.batch }) is .Some(_) { return vein.cabi.E_ARGUMENT }
+    vein.cabi.output(model, index, mut output)
+}
+
+@export("vein_model_note")
+pub fn c_model_note(model: u64, which: u32, mut text: [u8], mut size: u64) -> i32 { vein.cabi.note(about(model), which, mut text, mut size) }
+
+/// Runs one prepared picture on the engine of the model.
+priv fn look(model: u64, mut v: vein.models.Viewer, lowest: f32) -> i32 needs { std.tasks.Tasks, vein.CustomBlock } {
+    let got = std.hot.try_with_box_mut<HemeModel, Result<Vec<f32>, i32>>(model, |mut m: HemeModel| -> Result<Vec<f32>, i32> { run(mut m, v.input, 1, std.u64.MAX) })
+    match move got {
+        .None => vein.cabi.look(model, mut v, lowest),
+        .Some(.Err(e)) => e,
+        .Some(.Ok(out)) => {
+            let done: Result<(), vein.Error> = try { v.read(out, lowest)? }
+            match done { .Ok(_) => vein.cabi.OK, .Err(e) => vein.cabi.status(e) }
+        }
+    }
+}
+
+/// `pixels` are RGB or RGBA, row by row without gaps.
+@export("vein_model_predict")
+pub fn c_model_predict(model: u64, pixels: [u8], width: u32, height: u32, channels: u32, min_score: f32, mut items: [vein.cabi.VeinItem], mut count: u32) -> i32 {
+    provide { std.tasks.PoolTasks, vein.NoCustom } {
+        vein.cabi.predict(about(model), model, pixels, width, height, channels, min_score, mut items, mut count, |m: u64, mut v: vein.models.Viewer, s: f32| -> i32 { look(m, mut v, s) })
+    }
+}
+
+@export("vein_video_open")
+pub fn c_video_open(model: u64, follow: u32, mut video: u64) -> i32 { vein.cabi.video_open(about(model), model, follow, mut video) }
+
+@export("vein_video_next")
+pub fn c_video_next(video: u64, pixels: [u8], width: u32, height: u32, channels: u32, min_score: f32, mut items: [vein.cabi.VeinItem], mut count: u32) -> i32 {
+    provide { std.tasks.PoolTasks, vein.NoCustom } {
+        vein.cabi.video_next(video, pixels, width, height, channels, min_score, mut items, mut count, |m: u64, mut v: vein.models.Viewer, s: f32| -> i32 { look(m, mut v, s) })
+    }
+}
+
+@export("vein_video_free")
+pub fn c_video_free(video: u64) -> i32 { vein.cabi.video_free(video) }

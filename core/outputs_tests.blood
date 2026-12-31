@@ -1,0 +1,75 @@
+namespace vein
+
+priv fn noise(n: u64, mut r: std.rand.Rng) -> Vec<f32> {
+    let v: Vec<f32> = []
+    for _ in 0..n { v.push(r.normal_f32() * 0.4 + 0.1) }
+    v
+}
+
+/// A convolution with a batch norm that `fold` merges, read by an activation and returned as well.
+priv fn branches(outputs: str) -> Vec<u8> fails { vein.io.Error } {
+    let rng = std.rand.seeded(4)
+    let w = vein.io.Writer.new()
+    w.add_f32("a.weight", [3, 2, 3, 3], noise(54, mut rng))?
+    for name in ["b.weight", "b.bias", "b.running_mean", "b.running_var"] {
+        let v = noise(3, mut rng)
+        for x in mut v { x = x.abs() + 0.2 }
+        w.add_f32(name, [3], v)?
+    }
+    w.metadata("vein.input", "6 5 2")
+    w.metadata("vein.graph", "conv2d a.weight - p=1;batchnorm b.weight b.bias b.running_mean b.running_var;relu;maxpool k=2 s=2")
+    if outputs.len() > 0 { w.metadata("vein.outputs", outputs) }
+    w.metadata("vein.post", "classify")
+    w.metadata("vein.labels", "cat\ndog")
+    w.finish()
+}
+
+test "a network returns the values the file names, in every way it can run" {
+    provide { std.tasks.PoolTasks, NoCustom } {
+        let file = branches("@4 @2 @1")?
+        let x = noise(2 * 60, mut std.rand.seeded(5))
+        let e = Infer.new(Model.load(file)?)
+        assert e.outputs.len() == 3 && e.output == (Shape { n: 1, h: 3, w: 2, c: 3 }) && e.outputs[1] == e.outputs[2]
+        assert e.notes.post == "classify" && e.notes.labels == "cat\ndog"
+        let first = e.run(2, x).to_vec()
+        assert first == e.out(0) && e.out(1).len() == 2 * 90
+        // Each output alone, as the first one of its own network.
+        for i in 0..3u64 {
+            let alone = Infer.new(Model.load(branches(["@4", "@2", "@1"][i])?)?)
+            let got = alone.run(2, x)
+            for k in 0..got.len() { assert (got[k] - e.out(i)[k]).abs() < 1.0e-6 }
+        }
+        // The last one is the default.
+        let plain = Infer.new(Model.load(branches("")?)?)
+        let same = plain.run(2, x)
+        for k in 0..first.len() { assert (same[k] - first[k]).abs() < 1.0e-6 }
+        // Training sees the same values, and what it writes still has them.
+        let net = Net.load(file)?
+        net.freeze("")
+        let t = Tape.inference()
+        let vars = net.params.record(mut t)
+        let input = t.input(Dims.of([2, 6, 5, 2]), x.clone())
+        let all = net.forward_all(mut t, input, vars)
+        assert all.len() == 3
+        for i in 0..3u64 { for k in 0..e.out(i).len() { assert (t.value(all[i])[k] - e.out(i)[k]).abs() < 1.0e-5 } }
+        let onnx = to_onnx(net.to_bytes(.F32)?)?
+        let others = [Model.load(net.to_bytes(.F32)?)?, net.to_model(), Model.load(from_onnx(onnx)?)?]
+        for other in move others {
+            let o = Infer.new(move other)
+            assert o.outputs.len() == 3 && o.notes == e.notes
+            let _ = o.run(2, x)
+            for i in 0..3u64 { for k in 0..e.out(i).len() { assert (o.out(i)[k] - e.out(i)[k]).abs() < 1.0e-5 } }
+        }
+    }
+}
+
+test "a wrong list of outputs is an error" {
+    provide { NoCustom } {
+        let long: Vec<str> = []
+        for _ in 0..MAX_OUTPUTS + 1 { long.push("@1") }
+        for bad in ["@0", "@5", "@1 @1", "1", "@", "@x", "@99999999999999999999", std.text.join(long, " ")] {
+            let file = branches(bad)?
+            assert (try { Model.load(file)? }) is .Err(.BadGraph)
+        }
+    }
+}

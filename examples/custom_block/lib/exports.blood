@@ -1,4 +1,5 @@
-/// The model functions of `vein.h`, with the custom block. Works with `sdk/wasm/vein.mjs` too.
+/// The functions of `vein.h` for running models, with the custom block. The same as in
+/// `sdk/wasm/exports.blood`, so `sdk/wasm/vein.mjs` works with this library.
 namespace convnext.lib
 
 @export("vein_abi_version")
@@ -20,3 +21,33 @@ pub fn c_model_run(model: u64, input: [f32], batch: u32, mut output: [f32]) -> i
 
 @export("vein_model_free")
 pub fn c_model_free(model: u64) -> i32 { vein.cabi.model_free(model) }
+
+@export("vein_model_output_shape")
+pub fn c_output_shape(model: u64, index: u32, mut count: u32, mut dims: [u32]) -> i32 { vein.cabi.output_shape(vein.cabi.about(model), index, mut count, mut dims) }
+
+@export("vein_model_output")
+pub fn c_model_output(model: u64, index: u32, mut output: [f32]) -> i32 { vein.cabi.output(model, index, mut output) }
+
+@export("vein_model_note")
+pub fn c_model_note(model: u64, which: u32, mut text: [u8], mut size: u64) -> i32 { vein.cabi.note(vein.cabi.about(model), which, mut text, mut size) }
+
+/// `pixels` are RGB or RGBA, row by row without gaps.
+@export("vein_model_predict")
+pub fn c_model_predict(model: u64, pixels: [u8], width: u32, height: u32, channels: u32, min_score: f32, mut items: [vein.cabi.VeinItem], mut count: u32) -> i32 {
+    provide { std.tasks.PoolTasks, convnext.ConvNext } {
+        vein.cabi.predict(vein.cabi.about(model), model, pixels, width, height, channels, min_score, mut items, mut count, |m: u64, mut v: vein.models.Viewer, s: f32| -> i32 { vein.cabi.look(m, mut v, s) })
+    }
+}
+
+@export("vein_video_open")
+pub fn c_video_open(model: u64, follow: u32, mut video: u64) -> i32 { vein.cabi.video_open(vein.cabi.about(model), model, follow, mut video) }
+
+@export("vein_video_next")
+pub fn c_video_next(video: u64, pixels: [u8], width: u32, height: u32, channels: u32, min_score: f32, mut items: [vein.cabi.VeinItem], mut count: u32) -> i32 {
+    provide { std.tasks.PoolTasks, convnext.ConvNext } {
+        vein.cabi.video_next(video, pixels, width, height, channels, min_score, mut items, mut count, |m: u64, mut v: vein.models.Viewer, s: f32| -> i32 { vein.cabi.look(m, mut v, s) })
+    }
+}
+
+@export("vein_video_free")
+pub fn c_video_free(video: u64) -> i32 { vein.cabi.video_free(video) }

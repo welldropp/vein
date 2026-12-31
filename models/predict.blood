@@ -1,0 +1,143 @@
+/// From a network's output to an answer: what is in the picture, and where. `vein.post` in the model
+/// file says how to read the output:
+///
+///   classify                 one score per class, turned into shares that add up to 1
+///   scores                   one score per class, as it is
+///   fcos lowest=0.2 overlap=0.6 before=1000 most=100 offset=0.5
+///                            the detector of `fcos`; every setting may be left out
+///
+/// Without it, an output of one pixel means `classify`.
+namespace vein.models
+
+/// One thing in a picture, in the picture's own pixels. For a classifier `area` is all of it.
+@derive(Copy, Show)
+pub struct Item {
+    pub area: vein.cv.Box2
+    pub score: f32
+    pub class: u32
+    /// The same number for the same object from frame to frame, or 0 while it isn't followed.
+    pub track: u64
+}
+
+@derive(Copy)
+priv enum Reading { Shares, Scores, Boxes { f: Fcos, limits: Limits } }
+
+/// Everything between a picture and its answer except the network, with buffers that are used
+/// again. After the first few pictures it allocates nothing.
+///
+///   v.prepare(pixels, w, h, 3)?
+///   v.read(e.run(1, v.input), -1.0)?
+///   for item in v.items { ... }
+pub struct Viewer {
+    /// The prepared picture.
+    pub input: Vec<f32>
+    /// The answer, best first.
+    pub items: Vec<Item>
+    priv shape: vein.Shape
+    priv out: u64
+    priv reading: Reading
+    priv steps: vein.cv.Preprocess
+    priv place: vein.cv.Placement
+    priv w: u64
+    priv h: u64
+    priv spare: Spare
+    priv found: vein.cv.Found
+    priv order: Vec<u64>
+    priv follow: bool
+    priv tracker: vein.cv.Tracker
+}
+
+priv fn read_post(text: str, input: vein.Shape, output: vein.Shape) -> Reading fails { vein.Error } {
+    let words = std.text.split_whitespace(text)
+    let flat = output.h == 1 && output.w == 1
+    if words.len() == 0 { if flat { return .Shares }; fail vein.Error.Unsupported }
+    if words[0] == "fcos" {
+        let f = Fcos.new(input, output)?
+        let o = Limits {}
+        for i in 1..words.len() {
+            let parts = std.text.split(words[i], "=")
+            if parts.len() != 2 { fail vein.Error.BadGraph }
+            let v = std.num.parse_f32(parts[1]) catch { _ => fail vein.Error.BadGraph }
+            if !(v >= 0.0 && v <= 100000.0) { fail vein.Error.BadGraph }
+            match parts[0] {
+                "lowest" => { o = Limits { lowest: v, ..o } }
+                "overlap" => { o = Limits { overlap: v, ..o } }
+                "before" => { o = Limits { before: v.to_u64(), ..o } }
+                "most" => { o = Limits { most: v.to_u64(), ..o } }
+                "offset" => { f.offset = v }
+                _ => fail vein.Error.BadGraph,
+            }
+        }
+        return Reading.Boxes { f, limits: o }
+    }
+    if words.len() != 1 || !flat { fail vein.Error.BadGraph }
+    match words[0] { "classify" => .Shares, "scores" => .Scores, _ => fail vein.Error.BadGraph }
+}
+
+/// `follow` numbers the objects of a video.
+pub fn Viewer.new(input: vein.Shape, output: vein.Shape, notes: vein.Notes, follow: bool) -> Viewer fails { vein.Error } {
+    // Without the steps nobody knows what the network was trained on.
+    if notes.pre.len() == 0 { fail vein.Error.BadGraph }
+    let steps = vein.cv.Preprocess.parse(notes.pre) catch { _ => fail vein.Error.BadGraph }
+    Viewer {
+        input: Vec.filled<f32>(input.len(), 0.0), items: [], shape: input, out: output.len(),
+        reading: read_post(notes.post, input, output)?, steps: move steps,
+        place: vein.cv.Placement { scale_x: 1.0, scale_y: 1.0, left: 0.0, top: 0.0 }, w: 0, h: 0,
+        spare: Spare.new(), found: vein.cv.Found.new(), order: [],
+        follow, tracker: vein.cv.Tracker.new(),
+    }
+}
+
+/// Fills `input` with a picture of `c` channels, 3 (RGB) or 4 (RGBA, whose alpha is ignored).
+pub fn Viewer.prepare(mut v: Viewer, pixels: [u8], w: u64, h: u64, c: u64) fails { vein.cv.Error } {
+    v.place = v.steps.run(pixels, w, h, c, v.shape.w, v.shape.h, v.shape.c, mut v.input)?
+    v.w = w
+    v.h = h
+}
+
+/// Turns the network's first output for `input` into `items`. Scores must be over `lowest`; below 0
+/// it means what the model file says.
+pub fn Viewer.read(mut v: Viewer, out: [f32], lowest: f32) fails { vein.Error } {
+    if out.len() != v.out { fail vein.Error.BadShape }
+    v.items.clear()
+    match v.reading {
+        .Boxes { f, limits } => {
+            let o = if lowest >= 0.0 { Limits { lowest, ..limits } } else { limits }
+            f.detect(out, o, mut v.spare, mut v.found)?
+            for b in mut v.found.boxes { b = clip(v.place.unplace(b), v.w, v.h) }
+        }
+        .Shares | .Scores => {
+            let whole = vein.cv.Box2 { x0: 0.0, y0: 0.0, x1: v.w.to_f32(), y1: v.h.to_f32() }
+            v.found.clear()
+            shares(out, v.reading is .Shares, mut v.found.scores)
+            best_first(v.found.scores, mut v.order)
+            for i in v.order {
+                if v.found.scores[i] > lowest { v.items.push(Item { area: whole, score: v.found.scores[i], class: i.to_u32(), track: 0 }) }
+            }
+            return
+        }
+    }
+    if v.follow { v.tracker.next(v.found.boxes, v.found.classes) catch { _ => fail vein.Error.BadShape } }
+    for i in 0..v.found.boxes.len() {
+        v.items.push(Item { area: v.found.boxes[i], score: v.found.scores[i], class: v.found.classes[i], track: if v.follow { v.tracker.ids[i] } else { 0 } })
+    }
+}
+
+priv fn clip(b: vein.cv.Box2, w: u64, h: u64) -> vein.cv.Box2 {
+    let (r, d) = (w.to_f32(), h.to_f32())
+    vein.cv.Box2 { x0: std.f32.clamp(b.x0, 0.0, r), y0: std.f32.clamp(b.y0, 0.0, d), x1: std.f32.clamp(b.x1, 0.0, r), y1: std.f32.clamp(b.y1, 0.0, d) }
+}
+
+/// Copies the scores, or turns them into shares of 1 (softmax).
+priv fn shares(x: [f32], soft: bool, mut out: Vec<f32>) {
+    if !soft { for v in x { out.push(v) }; return }
+    let top = x[0]
+    for v in x { top = std.f32.max(top, v) }
+    let sum: f64 = 0.0
+    for v in x {
+        let e = std.f32.exp(v - top)
+        sum += e.to_f64()
+        out.push(e)
+    }
+    for v in mut out { v = (v.to_f64() / sum).to_f32() }
+}

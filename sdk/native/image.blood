@@ -45,9 +45,9 @@ pub fn c_image_decode(file: [u8], width: u32, height: u32, mut rgba: [u8]) -> i3
 /// Decodes `file` and prepares it as the model file's `vein.pre` says.
 @export("vein_model_prepare")
 pub fn c_model_prepare(model: u64, file: [u8], mut input: [f32]) -> i32 {
-    let heme = std.hot.try_with_box<HemeModel, (vein.Shape, str)>(model, |m: HemeModel| -> (vein.Shape, str) { (m.net.input(), m.net.pre.clone()) })
+    let heme = std.hot.try_with_box<HemeModel, (vein.Shape, str)>(model, |m: HemeModel| -> (vein.Shape, str) { (m.net.input(), m.net.notes.pre.clone()) })
     let got = if heme is .Some(_) { move heme } else {
-        std.hot.try_with_box<vein.Infer, (vein.Shape, str)>(model, |m: vein.Infer| -> (vein.Shape, str) { (m.input, m.pre.clone()) })
+        std.hot.try_with_box<vein.Infer, (vein.Shape, str)>(model, |m: vein.Infer| -> (vein.Shape, str) { (m.input, m.notes.pre.clone()) })
     }
     let .Some((want, steps)) = move got else { return vein.cabi.E_HANDLE }
     if steps.len() == 0 { return vein.cabi.E_GRAPH }
@@ -63,5 +63,43 @@ pub fn c_model_prepare(model: u64, file: [u8], mut input: [f32]) -> i32 {
         .Ok(_) => vein.cabi.OK,
         .Err(.BadSteps) => vein.cabi.E_GRAPH,
         .Err(_) => vein.cabi.E_LIMIT,
+    }
+}
+
+/// `vein_model_predict` for an image file.
+@export("vein_model_predict_file")
+pub fn c_model_predict_file(model: u64, file: [u8], min_score: f32, mut items: [vein.cabi.VeinItem], mut count: u32) -> i32 {
+    count = 0
+    let decoded: Result<image.Image, image.Error> = try { image.decode(file, image.Caps.default())? }
+    match move decoded {
+        .Ok(p) => c_model_predict(model, p.pixels, p.w, p.h, 4, min_score, mut items, mut count),
+        .Err(e) => image_status(e),
+    }
+}
+
+/// `vary` adds up 1 for flips, 2 for crops and 4 for colours. `boxes` holds four numbers for each.
+@export("vein_image_load")
+pub fn c_image_load(file: [u8], steps: std.ffi.CStr, height: u32, width: u32, channels: u32, vary: u32, seed: u64, mut boxes: [f32], mut input: [f32]) -> i32 {
+    if height == 0 || width == 0 || height > MAX_SIDE || width > MAX_SIDE || (channels != 1 && channels != 3) { return vein.cabi.E_ARGUMENT }
+    if vary > 7 || boxes.len() % 4 != 0 { return vein.cabi.E_ARGUMENT }
+    let want = vein.Shape { n: 1, h: height.to_u64(), w: width.to_u64(), c: channels.to_u64() }
+    if input.len() < want.len() { return vein.cabi.E_BUFFER }
+    let areas: Vec<vein.cv.Box2> = []
+    for i in 0..boxes.len() / 4 { areas.push(vein.cv.Box2 { x0: boxes[i * 4], y0: boxes[i * 4 + 1], x1: boxes[i * 4 + 2], y1: boxes[i * 4 + 3] }) }
+    let how = vein.photo.Vary { flip: vary & 1 != 0, crop: vary & 2 != 0, colour: vary & 4 != 0 }
+    let done: Result<(), vein.photo.Error> = try {
+        let l = vein.photo.Loader.new(text(steps) ?? "", want)?
+        l.load(file, how, seed, mut areas, mut input[0..want.len()])?
+    }
+    match done {
+        .Ok(_) => {
+            for i in 0..areas.len() { for (k, v) in [(0u64, areas[i].x0), (1u64, areas[i].y0), (2u64, areas[i].x1), (3u64, areas[i].y1)] { boxes[i * 4 + k] = v } }
+            vein.cabi.OK
+        }
+        .Err(.Damaged) => vein.cabi.E_IMAGE,
+        .Err(.Unsupported) => vein.cabi.E_UNSUPPORTED,
+        .Err(.TooLarge) => vein.cabi.E_LIMIT,
+        .Err(.BadSteps) => vein.cabi.E_GRAPH,
+        .Err(.BadBoxes) => vein.cabi.E_ARGUMENT,
     }
 }

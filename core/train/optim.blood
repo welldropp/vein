@@ -131,6 +131,9 @@ pub struct Average { priv decay: f32, priv count: u64, priv data: Vec<Vec<f32>> 
 
 pub fn Average.new(decay: f32) -> Average requires decay >= 0.0 && decay < 1.0 { Average { decay, count: 0, data: [] } }
 
+/// The share kept at each update.
+pub fn Average.decay(a: Average) -> f32 { a.decay }
+
 pub fn Average.update(mut a: Average, p: Params) {
     a.count += 1
     if a.data.is_empty() {

@@ -9,7 +9,7 @@ priv fn small(classes: u64) -> vein.Net needs { vein.CustomBlock } fails { vein.
     let u = d.conv("again", z, 6, Kernel { k: 1, bias: true })?
     let both = d.add(y, u)
     let _ = d.linear("head", d.average(both), classes, .Normal { spread: 0.1 })?
-    vein.Net.load(d.finish("")?)?
+    vein.Net.load(d.finish("", "")?)?
 }
 
 test "a described network loads, and shares a tensor that is named twice" {
@@ -34,7 +34,7 @@ test "what does not fit is refused" {
         assert (try { d.conv("e", x, std.u64.MAX, Kernel { k: 1 })? }) is .Err(.BadShape)
         assert (try { d.tensor("f", [1 << 20, 1 << 20], .Const { v: 0.0 })? }) is .Err(.BadShape)
         let nothing = Draft.new(8, 8, 2, 7)
-        assert (try { nothing.finish("")? }) is .Err(.BadGraph)
+        assert (try { nothing.finish("", "")? }) is .Err(.BadGraph)
         for o in [Classes { height: 0 }, Classes { count: 0 }, Classes { width: std.u64.MAX }] {
             assert (try { resnet(.Resnet18, o)? }) is .Err(.BadShape)
         }

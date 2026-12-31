@@ -21,6 +21,25 @@ ONNX Runtime 1.29 is the fastest on every row, by 2 to 3 times over Vein. Part o
 
 The core engine is the default because it beat Heme on every row.
 
+## One training step
+
+Machine: 4 cores of an Intel Xeon at 2.1 GHz (shared), PyTorch 2.15, 4 threads each. Forward, backward and AdamW, in milliseconds. "Head" trains only the last layer. `python tools/bench_training.py`
+
+| Network | Side | Batch | Trained | Vein | PyTorch |
+|---|---|---|---|---|---|
+| ResNet-18 | 64 | 16 | all | 341.8 | **82.3** |
+| ResNet-18 | 64 | 16 | head | 88.3 | **19.6** |
+| ResNet-18 | 224 | 8 | all | 970.7 | **274.1** |
+| ResNet-18 | 224 | 8 | head | 255.9 | **88.2** |
+| MobileNetV2 | 224 | 8 | all | 908.6 | **217.8** |
+| MobileNetV2 | 224 | 8 | head | 181.4 | **63.8** |
+
+PyTorch is 3 to 4.5 times faster. Vein's trainer is meant for fine-tuning small networks where PyTorch can't go.
+
+## WebAssembly, one thread
+
+Same machine, Node.js 22, 128-bit SIMD. One picture through the network: MobileNetV2 at 224×224 takes 38.9 ms, FCOS on ResNet-18 at 256×256 takes 681.6 ms. Repeated runs were up to twice as slow when the machine was busy.
+
 ## Vision, one thread
 
 Machine: 4 cores of an Intel Xeon at 2.1 GHz (shared), OpenCV 5.1.0 with Intel IPP. Grey, 5×5 blur and Sobel edges on a 1280×720 frame. `pytest -s tests/python/test_cv.py -k report_speed`
@@ -41,8 +60,11 @@ Two pictures of different sizes alternate, after a warm-up. `blood test cv`, `py
 | Filters, warps, preparing, augmentation, masks, NMS, box decoding, tracking | 0 |
 | Decoding a PNG | 3 |
 | Decoding a JPEG | 15 |
+| A network of convolutions and linear layers, on one thread, as in the browser | 0 |
+| MobileNetV2 on 4 threads | 547 |
+| ResNet-18 on 4 threads | 79 |
 
-The codecs' allocations are inside `image/`, which Vein takes from Blood unchanged.
+The codecs' allocations are inside `image/`, which Vein takes from Blood unchanged. On several threads, each part of a layer takes its own small buffers. Attention and custom blocks also allocate on one thread.
 
 ## Background loading
 
@@ -59,6 +81,8 @@ Two photos of 640×426 and 586×640 in turns, 100 pictures, same machine. The us
 
 | | Bytes |
 |---|---|
-| `vein.wasm`, core engine | 439,923 |
-| `libvein.so`, both engines and image codecs | 4,473,064 |
+| `vein.wasm`, core engine, detection and tracking | 493,224 |
+| `libvein.so`, both engines, image codecs and training | 4,916,736 |
+| `vein`, the command | 2,733,136 |
+| Python wheel, Linux x86-64 | 2,310,664 |
 | A trial module with the Heme engine instead | 1,644,931 |

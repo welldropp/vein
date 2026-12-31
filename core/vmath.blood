@@ -12,14 +12,14 @@ priv fn exp8(v: simd<f32, 8>) -> simd<f32, 8> {
     let x = std.simd.f32x8.clamp(v, -87.3, 88.0)
     // Adding and removing 1.5 * 2^23 rounds to the nearest integer.
     let n = x * wide(1.4426950) + wide(12582912.0) - wide(12582912.0)
-    let r = std.simd.f32x8.fma(n, wide(2.1219444e-4), std.simd.f32x8.fma(n, wide(-0.693359375), x))
+    let r = madd(n, wide(2.1219444e-4), madd(n, wide(-0.693359375), x))
     let p = wide(1.9875691e-4)
-    p = std.simd.f32x8.fma(p, r, wide(1.3981999e-3))
-    p = std.simd.f32x8.fma(p, r, wide(8.3334519e-3))
-    p = std.simd.f32x8.fma(p, r, wide(4.1665796e-2))
-    p = std.simd.f32x8.fma(p, r, wide(0.16666665))
-    p = std.simd.f32x8.fma(p, r, wide(0.5))
-    let y = std.simd.f32x8.fma(p, r * r, r) + wide(1.0)
+    p = madd(p, r, wide(1.3981999e-3))
+    p = madd(p, r, wide(8.3334519e-3))
+    p = madd(p, r, wide(4.1665796e-2))
+    p = madd(p, r, wide(0.16666665))
+    p = madd(p, r, wide(0.5))
+    let y = madd(p, r * r, r) + wide(1.0)
     // 2^n, built from its exponent bits.
     let bits = (std.simd.f32x8.to_i32(n) + std.simd.i32x8.splat(127)) << std.simd.i32x8.splat(23)
     let raw = [0u8; 32]
@@ -33,10 +33,10 @@ priv fn normal8(x: simd<f32, 8>) -> simd<f32, 8> {
     let a = std.simd.f32x8.abs(x) * wide(0.70710678)
     let t = wide(1.0) / (wide(1.0) + a * wide(0.3275911))
     let p = wide(1.061405429)
-    p = std.simd.f32x8.fma(p, t, wide(-1.453152027))
-    p = std.simd.f32x8.fma(p, t, wide(1.421413741))
-    p = std.simd.f32x8.fma(p, t, wide(-0.284496736))
-    p = std.simd.f32x8.fma(p, t, wide(0.254829592))
+    p = madd(p, t, wide(-1.453152027))
+    p = madd(p, t, wide(1.421413741))
+    p = madd(p, t, wide(-0.284496736))
+    p = madd(p, t, wide(0.254829592))
     let tail = wide(0.5) * p * t * exp8(std.simd.f32x8.neg(a * a))
     std.simd.f32x8.select(x < wide(0.0), tail, wide(1.0) - tail)
 }
@@ -56,7 +56,7 @@ priv fn act8(f: Act, x: simd<f32, 8>) -> simd<f32, 8> {
         .Gelu => x * normal8(x),
         .GeluTanh => {
             let cube = x * x * x
-            wide(0.5) * x * (wide(1.0) + tanh8(wide(0.7978846) * std.simd.f32x8.fma(cube, wide(0.044715), x)))
+            wide(0.5) * x * (wide(1.0) + tanh8(wide(0.7978846) * madd(cube, wide(0.044715), x)))
         }
         .Sigmoid => sigmoid8(x),
         .Tanh => tanh8(x),
@@ -115,7 +115,7 @@ priv fn moments(x: [f32], at: f32) -> (f32, f32) {
         let v = load(x, i)
         let d = v - wide(at)
         s = s + v
-        q = std.simd.f32x8.fma(d, d, q)
+        q = madd(d, d, q)
         i += 8
     }
     let (a, b) = (std.simd.f32x8.reduce_add(s), std.simd.f32x8.reduce_add(q))

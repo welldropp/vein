@@ -5,7 +5,7 @@
 ///   let x = d.conv("stem", d.input(), 16, Kernel { k: 3 })?
 ///   let y = d.act("relu", d.batch_norm("norm", x)?)
 ///   let z = d.linear("head", d.average(y), 10, .Normal { spread: 0.01 })?
-///   let net = vein.Net.load(d.finish("")?)?
+///   let net = vein.Net.load(d.finish("", "")?)?
 ///
 /// The last step is the output. Shapes are checked when the file is loaded.
 namespace vein.models
@@ -139,12 +139,14 @@ priv fn Draft.matrix(mut d: Draft, kind: str, name: str, x: Value, out: u64, fil
     d.step("$kind $name.weight $name.bias", [x], out)
 }
 
-/// The model file. `pre` says how to prepare a picture (`vein.pre`) and may be empty.
-pub fn Draft.finish(mut d: Draft, pre: str) -> Vec<u8> fails { vein.Error } {
+/// The model file. `pre` says how to prepare a picture (`vein.pre`) and `post` what the output means
+/// (`vein.post`). Both may be empty.
+pub fn Draft.finish(mut d: Draft, pre: str, post: str) -> Vec<u8> fails { vein.Error } {
     if d.steps.len() == 0 { fail vein.Error.BadGraph }
     d.file.metadata("vein.input", "${d.height} ${d.width} ${d.depth}")
     d.file.metadata("vein.graph", std.text.join(d.steps, ";"))
     if pre.len() > 0 { d.file.metadata("vein.pre", pre) }
+    if post.len() > 0 { d.file.metadata("vein.post", post) }
     d.file.finish()
 }
 

@@ -90,10 +90,11 @@ priv fn play(m: Model, i: u64, mut t: Tape, at: [Var], p: [Weight], still: bool)
 
 /// Runs every layer and says which tensors are finished as soon as nothing reads them again.
 /// `still[i]` is for layer `i`.
-priv fn play_all(m: Model, mut t: Tape, x: Var, p: [Weight], still: [bool]) -> Var needs { std.tasks.Tasks, CustomBlock } {
+priv fn play_all(m: Model, mut t: Tape, x: Var, p: [Weight], still: [bool]) -> Vec<Var> needs { std.tasks.Tasks, CustomBlock } {
     let last = Vec.filled<u64>(m.sizes.len(), 0)
     for i in 0..m.reads.len() { for r in m.reads[i] { last[r] = i } }
-    last[m.sizes.len() - 1] = m.sizes.len()
+    let outs = m.returns()
+    for r in outs { last[r] = m.sizes.len() }
     let values: Vec<Var> = [x]
     for i in 0..m.layers.len() {
         let at: Vec<Var> = []
@@ -109,7 +110,9 @@ priv fn play_all(m: Model, mut t: Tape, x: Var, p: [Weight], still: [bool]) -> V
             if !shared { t.free(values[r], y) }
         }
     }
-    values[values.len() - 1]
+    let out: Vec<Var> = []
+    for r in outs { out.push(values[r]) }
+    out
 }
 
 /// Whether `d` is a batch of images of size `s`.
@@ -129,5 +132,5 @@ pub fn Model.forward(m: Model, mut t: Tape, x: Var) -> (Var, Vec<Var>) needs { s
         p.push(Weight.of(v))
     }
     let y = play_all(m, mut t, x, p, Vec.filled<bool>(m.layers.len(), false))
-    (y, move vars)
+    (y[0], move vars)
 }

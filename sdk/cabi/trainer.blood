@@ -1,0 +1,195 @@
+/// Training for C callers. Not in the WebAssembly module.
+namespace vein.cabi
+
+/// `VeinRecipe` in C.
+@repr(C) @derive(Copy)
+pub struct VeinRecipe {
+    pub rule: u32
+    pub decay: f32
+    pub momentum: f32
+    pub average: f32
+    pub clip: f32
+    pub smoothing: f32
+}
+
+/// `VeinObject` in C.
+@repr(C) @derive(Copy)
+pub struct VeinObject {
+    pub x0: f32
+    pub y0: f32
+    pub x1: f32
+    pub y1: f32
+    pub class_id: u32
+    pub image: u32
+}
+
+/// `made` keeps the last export until the next step, for callers that ask for the size first.
+priv struct Lesson { r: vein.models.Trainer, made: Vec<u8>, kind: u32 }
+
+/// Lengths of a batch beyond this are mistakes.
+priv const MAX_BATCH: u64 = 65536
+
+pub fn kind_of(kind: u32) -> Option<vein.models.FileKind> {
+    match kind { 1 => .Some(.F32), 2 => .Some(.F16), 3 => .Some(.Onnx), 4 => .Some(.Gguf), 5 => .Some(.Sealed), 6 => .Some(.Run), _ => .None }
+}
+
+priv fn recipe_of(x: VeinRecipe) -> Option<vein.models.Recipe> {
+    for v in [x.decay, x.momentum, x.average, x.clip, x.smoothing] { if !(v >= 0.0 && v.is_finite()) { return .None } }
+    if x.momentum >= 1.0 || x.average >= 1.0 || x.smoothing >= 1.0 { return .None }
+    let rule: vein.Rule = match x.rule {
+        1 => vein.Rule.adamw(x.decay),
+        2 => .Sgd { momentum: x.momentum, nesterov: false, decay: x.decay },
+        _ => { return .None }
+    }
+    .Some(vein.models.Recipe { rule, average: x.average, clip: x.clip, smoothing: x.smoothing })
+}
+
+pub fn trainer_open(file: [u8], recipe: VeinRecipe, mut trainer: u64) -> i32 needs { vein.CustomBlock } {
+    trainer = 0
+    let .Some(how) = recipe_of(recipe) else { return E_ARGUMENT }
+    let made: Result<vein.models.Trainer, vein.Error> = try { vein.models.Trainer.open(file, how)? }
+    let r = match move made { .Ok(r) => move r, .Err(e) => { return status(e) } }
+    match std.hot.try_box_new_shared<Lesson>(Lesson { r: move r, made: [], kind: 0 }) {
+        .Ok(h) => { trainer = h; OK }
+        .Err(_) => E_LIMIT,
+    }
+}
+
+/// Takes the trainer out, lets `f` work on it, and puts it back.
+@inline
+priv fn with(trainer: u64, f: |mut vein.models.Trainer| -> i32) -> i32 {
+    let .Some(x) = std.hot.try_box_take<Lesson>(trainer) else { return E_HANDLE }
+    x.kind = 0
+    x.made = []
+    let done = f(mut x.r)
+    let _ = std.hot.try_box_put<Lesson>(trainer, move x)
+    done
+}
+
+pub fn trainer_shape(trainer: u64, mut dims: [u32], mut steps: u64) -> i32 {
+    steps = 0
+    let got = std.hot.try_with_box<Lesson, ([u64; 6], u64)>(trainer, |x: Lesson| -> ([u64; 6], u64) { (shape6(x.r.net.input(), x.r.net.output()), x.r.steps()) })
+    let .Some((d, n)) = got else { return E_HANDLE }
+    steps = n
+    write_shape(d, mut dims)
+}
+
+/// `on` is 0 to freeze and 1 to train again.
+pub fn trainer_set_trained(trainer: u64, prefix: str, on: u32, mut changed: u32) -> i32 {
+    changed = 0
+    if on > 1 { return E_ARGUMENT }
+    let n: u64 = 0
+    let done = with(trainer, |mut r: vein.models.Trainer| -> i32 { 
+        n = if on == 1 { r.net.unfreeze(prefix) } else { r.net.freeze(prefix) }
+        OK
+    })
+    changed = n.to_u32()
+    done
+}
+
+pub fn trainer_new_head(trainer: u64, classes: u32, seed: u64) -> i32 needs { vein.CustomBlock } {
+    with(trainer, |mut r: vein.models.Trainer| -> i32 {
+        let rng = std.rand.seeded(seed)
+        let made: Result<(), vein.Error> = try { r.net.new_head(classes.to_u64(), mut rng)? }
+        match made { .Ok(_) => OK, .Err(e) => status(e) }
+    })
+}
+
+pub fn trainer_add_lora(trainer: u64, prefix: str, rank: u32, alpha: f32, seed: u64, mut changed: u32) -> i32 {
+    changed = 0
+    if rank == 0 || !alpha.is_finite() { return E_ARGUMENT }
+    let n: u64 = 0
+    let done = with(trainer, |mut r: vein.models.Trainer| -> i32 {
+        let rng = std.rand.seeded(seed)
+        let made: Result<u64, vein.Error> = try { r.net.add_lora(prefix, vein.Lora { rank: rank.to_u64(), alpha }, mut rng)? }
+        match made { .Ok(k) => { n = k; OK }, .Err(e) => status(e) }
+    })
+    changed = n.to_u32()
+    done
+}
+
+/// Changes one of the notes; `which` as in `note`.
+pub fn trainer_note(trainer: u64, which: u32, text: str) -> i32 {
+    if which < 1 || which > 3 { return E_ARGUMENT }
+    with(trainer, |mut r: vein.models.Trainer| -> i32 {
+        let n = r.net.notes()
+        if which == 1 { n.pre = text.clone() } else if which == 2 { n.post = text.clone() } else { n.labels = text.clone() }
+        r.net.set_notes(move n)
+        OK
+    })
+}
+
+pub fn trainer_learn_classes(trainer: u64, x: [f32], labels: [u32], rate: f32, mut loss: f32) -> i32 needs { std.tasks.Tasks, vein.CustomBlock } {
+    loss = 0.0
+    if !(rate >= 0.0 && rate.is_finite()) || labels.len() == 0 || labels.len() > MAX_BATCH { return E_ARGUMENT }
+    let value: f32 = 0.0
+    let done = with(trainer, |mut r: vein.models.Trainer| -> i32 {
+        let got: Result<f32, vein.Error> = try { r.learn_classes(x, labels, rate)? }
+        match got { .Ok(v) => { value = v; OK }, .Err(_) => E_ARGUMENT }
+    })
+    loss = value
+    done
+}
+
+pub fn trainer_learn_objects(trainer: u64, x: [f32], batch: u32, objects: [VeinObject], rate: f32, mut loss: f32) -> i32 needs { std.tasks.Tasks, vein.CustomBlock } {
+    loss = 0.0
+    if !(rate >= 0.0 && rate.is_finite()) || batch == 0 || batch.to_u64() > MAX_BATCH { return E_ARGUMENT }
+    let lists: Vec<Vec<vein.models.Object>> = []
+    for _ in 0..batch { lists.push([]) }
+    for o in objects {
+        if o.image >= batch { return E_ARGUMENT }
+        lists[o.image.to_u64()].push(vein.models.Object { class: o.class_id, area: vein.cv.Box2 { x0: o.x0, y0: o.y0, x1: o.x1, y1: o.y1 } })
+    }
+    let value: f32 = 0.0
+    let done = with(trainer, |mut r: vein.models.Trainer| -> i32 {
+        let got: Result<f32, vein.Error> = try { r.learn_objects(x, lists, rate)? }
+        match got { .Ok(v) => { value = v; OK }, .Err(_) => E_ARGUMENT }
+    })
+    loss = value
+    done
+}
+
+pub fn trainer_export(trainer: u64, kind: u32, mut out: [u8], mut size: u64) -> i32 {
+    size = 0
+    let .Some(k) = kind_of(kind) else { return E_ARGUMENT }
+    let .Some(x) = std.hot.try_box_take<Lesson>(trainer) else { return E_HANDLE }
+    let done = OK
+    if x.kind != kind {
+        let made: Result<Vec<u8>, vein.Error> = try { x.r.export(k)? }
+        match move made {
+            .Ok(v) => { x.made = move v; x.kind = kind }
+            .Err(e) => { done = if e == .Unsupported { E_UNSUPPORTED } else { status(e) } }
+        }
+    }
+    if done == OK { done = give(x.made, mut out, mut size) }
+    // Delivered, so the memory can go.
+    if done == OK { x.made = []; x.kind = 0 }
+    let _ = std.hot.try_box_put<Lesson>(trainer, move x)
+    done
+}
+
+/// The network as it is now, as a model on the core engine.
+pub fn trainer_model(trainer: u64, mut model: u64) -> i32 {
+    model = 0
+    let net: Option<vein.Infer> = .None
+    let done = with(trainer, |mut r: vein.models.Trainer| -> i32 { net = .Some(vein.Infer.new(r.model())); OK })
+    match move net { .Some(n) => keep(move n, mut model), .None => done }
+}
+
+pub fn trainer_free(trainer: u64) -> i32 { if std.hot.try_box_drop<Lesson>(trainer) { OK } else { E_HANDLE } }
+
+pub fn convert(file: [u8], kind: u32, mut out: [u8], mut size: u64) -> i32 needs { vein.CustomBlock } {
+    size = 0
+    let .Some(k) = kind_of(kind) else { return E_ARGUMENT }
+    let made: Result<Vec<u8>, vein.Error> = try { vein.models.convert(file, k)? }
+    match move made { .Ok(v) => give(v, mut out, mut size), .Err(.Unsupported) => E_UNSUPPORTED, .Err(e) => status(e) }
+}
+
+pub fn reference(name: str, classes: u32, height: u32, width: u32, seed: u64, mut out: [u8], mut size: u64) -> i32 {
+    size = 0
+    // Larger pictures are mistakes, and their weights would not fit.
+    if classes == 0 || classes > 100000 || height == 0 || width == 0 || height > 4096 || width > 4096 { return E_ARGUMENT }
+    let o = vein.models.Classes { count: classes.to_u64(), height: height.to_u64(), width: width.to_u64(), seed }
+    let made: Result<Vec<u8>, vein.Error> = try { vein.models.by_name(name, o)? }
+    match move made { .Ok(v) => give(v, mut out, mut size), .Err(.Unsupported) => E_UNSUPPORTED, .Err(_) => E_ARGUMENT }
+}

@@ -18,8 +18,8 @@ pub const E_IMAGE: i32 = -8
 pub const E_UNSUPPORTED: i32 = -9
 pub const E_LIMIT: i32 = -10
 
-/// 0.3. Bump the low half for additions and the high half for anything that breaks a caller.
-pub const ABI_VERSION: u32 = 0x0000_0003
+/// 1.0. Bump the low half for additions and the high half for anything that breaks a caller.
+pub const ABI_VERSION: u32 = 0x0001_0000
 
 /// One call may process at most this many input values (1 GiB of `f32`).
 priv const MAX_VALUES: u64 = 1 << 28
@@ -31,6 +31,62 @@ pub fn status(e: vein.Error) -> i32 {
         .MissingTensor => E_TENSOR,
         .BadWeights => E_WEIGHTS,
         .Unsupported => E_GRAPH,
+    }
+}
+
+/// Copies `from` to the caller. `size` is its length even when `out` is too short.
+pub fn give(from: [u8], mut out: [u8], mut size: u64) -> i32 {
+    size = from.len()
+    if out.len() < from.len() { return E_BUFFER }
+    let _ = std.slice.copy_from(mut out[0..from.len()], from)
+    OK
+}
+
+/// What a caller may ask about a model besides its shape.
+pub struct About { pub input: vein.Shape, pub outputs: Vec<vein.Shape>, pub notes: vein.Notes }
+
+pub fn about(model: u64) -> Option<About> {
+    std.hot.try_with_box<vein.Infer, About>(model, |m: vein.Infer| -> About { About { input: m.input, outputs: m.outputs.clone(), notes: m.notes.clone() } })
+}
+
+/// `made`: `about` of the engine that runs the model.
+pub fn output_shape(made: Option<About>, index: u32, mut count: u32, mut dims: [u32]) -> i32 {
+    count = 0
+    let .Some(a) = made else { return E_HANDLE }
+    count = a.outputs.len().to_u32()
+    if index.to_u64() >= a.outputs.len() { return E_ARGUMENT }
+    if dims.len() < 3 { return E_BUFFER }
+    let s = a.outputs[index.to_u64()]
+    dims[0] = s.h.to_u32()
+    dims[1] = s.w.to_u32()
+    dims[2] = s.c.to_u32()
+    OK
+}
+
+/// `which`: 1 for `vein.pre`, 2 for `vein.post`, 3 for `vein.labels`.
+pub fn note(made: Option<About>, which: u32, mut out: [u8], mut size: u64) -> i32 {
+    size = 0
+    let .Some(a) = made else { return E_HANDLE }
+    match which {
+        1 => give(std.bytes.of_str(a.notes.pre), mut out, mut size),
+        2 => give(std.bytes.of_str(a.notes.post), mut out, mut size),
+        3 => give(std.bytes.of_str(a.notes.labels), mut out, mut size),
+        _ => E_ARGUMENT,
+    }
+}
+
+/// One of the outputs of the last run, for all its images.
+pub fn output(model: u64, index: u32, mut out: [f32]) -> i32 {
+    let room = out.len()
+    let got = std.hot.try_with_box<vein.Infer, Result<Vec<f32>, i32>>(model, |m: vein.Infer| -> Result<Vec<f32>, i32> {
+        if index.to_u64() >= m.outputs.len() { return .Err(E_ARGUMENT) }
+        let v = m.out(index.to_u64())
+        if v.len() == 0 { .Err(E_ARGUMENT) } else if room < v.len() { .Err(E_BUFFER) } else { .Ok(v.to_vec()) }
+    })
+    match move got {
+        .Some(.Ok(v)) => { let _ = std.slice.copy_from(mut out[0..v.len()], v); OK }
+        .Some(.Err(e)) => e,
+        .None => E_HANDLE,
     }
 }
 

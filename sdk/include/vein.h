@@ -22,21 +22,21 @@ extern "C" {
 
 /* The version this header describes: major in the high 16 bits, minor in the low 16. A library
  * works with this header if the majors are equal and its minor is not lower. */
-#define VEIN_ABI_VERSION UINT32_C(0x00000003)
+#define VEIN_ABI_VERSION UINT32_C(0x00010000)
 
 typedef enum vein_status {
     VEIN_TRAPPED = 0,         /* the call was abandoned; see blood_last_trap_msg() */
     VEIN_OK = 1,
     VEIN_E_ARGUMENT = -1,     /* a size or count does not fit the model or the limits */
-    VEIN_E_HANDLE = -2,       /* unknown or freed model, or one in use on another thread */
+    VEIN_E_HANDLE = -2,       /* unknown or freed handle, or one in use on another thread */
     VEIN_E_BUFFER = -3,       /* an output buffer is too small */
-    VEIN_E_GRAPH = -4,        /* vein.input, vein.graph or vein.pre is missing or not understood */
+    VEIN_E_GRAPH = -4,        /* the file says too little about the network, or in words not understood */
     VEIN_E_SHAPE = -5,        /* a tensor's shape does not fit its layer */
     VEIN_E_TENSOR = -6,       /* the graph names a tensor that is not in the file */
     VEIN_E_WEIGHTS = -7,      /* not a valid safetensors file, or not F32, F16 or BF16 */
     VEIN_E_IMAGE = -8,        /* damaged image */
     VEIN_E_UNSUPPORTED = -9,  /* image format or feature not supported */
-    VEIN_E_LIMIT = -10        /* over the pixel limit, or no free model handle */
+    VEIN_E_LIMIT = -10        /* over the pixel limit, or no free handle */
 } vein_status;
 
 /* An opaque model handle. 0 is never a valid model. Any thread may use it, one at a time: a call
@@ -76,7 +76,62 @@ int32_t vein_model_shape(vein_model model, uint32_t *dims, size_t dims_len);
 int32_t vein_model_run(vein_model model, const float *input, size_t input_len, uint32_t batch,
                        float *output, size_t output_len);
 
+/* The shape of output `index`: *count is the number of outputs, `dims` gets height, width and
+ * channels. An index past the last one is VEIN_E_ARGUMENT, with *count still set. Since 1.0. */
+int32_t vein_model_output_shape(vein_model model, uint32_t index, uint32_t *count, uint32_t *dims,
+                                size_t dims_len);
+
+/* Output `index` of the last vein_model_run, for all its images. Output 0 is what vein_model_run
+ * returned. A model that ran on Heme has only that one, and it isn't kept: VEIN_E_ARGUMENT.
+ * Since 1.0. */
+int32_t vein_model_output(vein_model model, uint32_t index, float *output, size_t output_len);
+
+/* What a model file says besides its network. */
+typedef enum vein_note {
+    VEIN_NOTE_PRE = 1,    /* how a picture becomes the input */
+    VEIN_NOTE_POST = 2,   /* how the outputs become an answer */
+    VEIN_NOTE_LABELS = 3  /* the names of the classes, one on each line */
+} vein_note;
+
+/* Copies one note as UTF-8 without a final zero. *size is its length, also when `text` is too
+ * small (VEIN_E_BUFFER), so call with text_len 0 to ask. Since 1.0. */
+int32_t vein_model_note(vein_model model, uint32_t note, uint8_t *text, size_t text_len,
+                        uint64_t *size);
+
 int32_t vein_model_free(vein_model model);
+
+/* ---- A picture in, an answer out. Since 1.0. ---- */
+
+/* One class or one object. The box is in pixels of your picture; a classifier's is the whole picture. */
+typedef struct vein_item {
+    float x0, y0, x1, y1;
+    float score;        /* 0 to 1 */
+    uint32_t class_id;
+    uint64_t track;     /* in a followed video: the object's number, or 0 while it isn't sure */
+} vein_item;
+
+/* `pixels` are RGB (channels 3) or RGBA (4), 8 bits each, row by row without gaps, so pixels_len
+ * is width * height * channels. Items come best first. Those under min_score are left out; a
+ * negative min_score means the limit in the model file. Writes at most items_len of them, and
+ * *count says how many. */
+int32_t vein_model_predict(vein_model model, const uint8_t *pixels, size_t pixels_len,
+                           uint32_t width, uint32_t height, uint32_t channels, float min_score,
+                           vein_item *items, size_t items_len, uint32_t *count);
+
+/* The same for an image file. In libvein only. */
+int32_t vein_model_predict_file(vein_model model, const uint8_t *file, size_t file_len,
+                                float min_score, vein_item *items, size_t items_len,
+                                uint32_t *count);
+
+/* A video keeps its buffers from frame to frame. With `follow` 1 it also gives each object a
+ * number. Free it before or after its model; a frame for a freed model is VEIN_E_HANDLE. */
+typedef uint64_t VeinVideoHandle;
+
+int32_t vein_video_open(vein_model model, uint32_t follow, VeinVideoHandle *video);
+int32_t vein_video_next(VeinVideoHandle video, const uint8_t *pixels, size_t pixels_len,
+                        uint32_t width, uint32_t height, uint32_t channels, float min_score,
+                        vein_item *items, size_t items_len, uint32_t *count);
+int32_t vein_video_free(VeinVideoHandle video);
 
 /* ---- Images. In libvein only; the WebAssembly module leaves these out. ---- */
 
@@ -95,6 +150,106 @@ int32_t vein_image_decode_rgba(const uint8_t *file, size_t file_len, uint32_t wi
  * Transparency is dropped. Since 0.3. */
 int32_t vein_model_prepare(vein_model model, const uint8_t *file, size_t file_len, float *input,
                            size_t input_len);
+
+/* Random changes for training pictures. Add up those you want. */
+typedef enum vein_vary {
+    VEIN_VARY_FLIP = 1,
+    VEIN_VARY_CROP = 2,
+    VEIN_VARY_COLOUR = 4
+} vein_vary;
+
+/* Decodes one image file, varies it as `seed` decides, and prepares it with `steps`, which are
+ * written like a VEIN_NOTE_PRE. `input` gets height * width * channels floats. `boxes` holds x0,
+ * y0, x1, y1 for each object, in pixels of the file, and comes back in pixels of the input; one
+ * that is cut off comes back as zeros. Any number of threads may call this at once. Since 1.0. */
+int32_t vein_image_load(const uint8_t *file, size_t file_len, const char *steps, uint32_t height,
+                        uint32_t width, uint32_t channels, uint32_t vary, uint64_t seed,
+                        float *boxes, size_t boxes_len, float *input, size_t input_len);
+
+/* ---- Training. In libvein only. Since 1.0. ---- */
+
+typedef enum vein_rule { VEIN_ADAMW = 1, VEIN_SGD = 2 } vein_rule;
+
+/* Every number is 0 or more. 0 turns average, clip and smoothing off. */
+typedef struct vein_recipe {
+    uint32_t rule;      /* vein_rule */
+    float decay;        /* weight decay */
+    float momentum;     /* for VEIN_SGD, under 1 */
+    float average;      /* models and files hold a running average that keeps this share, under 1 */
+    float clip;         /* longer gradients are shortened to this length */
+    float smoothing;    /* the share of certainty taken out of the labels, under 1 */
+} vein_recipe;
+
+/* An object in picture `image` of the batch, in pixels of the input. */
+typedef struct vein_object {
+    float x0, y0, x1, y1;
+    uint32_t class_id;
+    uint32_t image;
+} vein_object;
+
+typedef enum vein_file_kind {
+    VEIN_FILE_F32 = 1,    /* safetensors */
+    VEIN_FILE_F16 = 2,    /* safetensors, half the size */
+    VEIN_FILE_ONNX = 3,
+    VEIN_FILE_GGUF = 4,
+    VEIN_FILE_SEALED = 5, /* .vein: safetensors behind a checksum */
+    VEIN_FILE_RUN = 6     /* a training run, to go on from; it also loads as a model */
+} vein_file_kind;
+
+/* A network in training. Like a model, it serves one thread at a time. */
+typedef uint64_t vein_trainer;
+
+/* Any model file can be trained. A VEIN_FILE_RUN goes on where it stopped, with its own rule and
+ * average. */
+int32_t vein_trainer_open(const uint8_t *file, size_t file_len, const vein_recipe *recipe,
+                          vein_trainer *trainer);
+
+/* `dims` as for vein_model_shape. *steps counts the steps taken, those before a resume included. */
+int32_t vein_trainer_shape(vein_trainer trainer, uint32_t *dims, size_t dims_len, uint64_t *steps);
+
+/* Freezes (on 0) or trains again (on 1) the tensors whose names start with `prefix`; "" is all.
+ * *changed counts them. */
+int32_t vein_trainer_set_trained(vein_trainer trainer, const char *prefix, uint32_t on,
+                                 uint32_t *changed);
+
+/* Replaces the last layer by a fresh one with `classes` outputs. */
+int32_t vein_trainer_new_head(vein_trainer trainer, uint32_t classes, uint64_t seed);
+
+/* Freezes the matching layers and trains small matrices beside them instead. Files and models hold
+ * the sum. */
+int32_t vein_trainer_add_lora(vein_trainer trainer, const char *prefix, uint32_t rank, float alpha,
+                              uint64_t seed, uint32_t *changed);
+
+int32_t vein_trainer_set_note(vein_trainer trainer, uint32_t note, const char *text);
+
+/* One step on a batch of labels_len prepared pictures. *loss is the loss before the step; if it is
+ * not finite, no weight has changed. */
+int32_t vein_trainer_learn_classes(vein_trainer trainer, const float *input, size_t input_len,
+                                   const uint32_t *labels, size_t labels_len, float rate,
+                                   float *loss);
+
+/* The same for a detector made by vein_file_reference. A picture may have no objects. */
+int32_t vein_trainer_learn_objects(vein_trainer trainer, const float *input, size_t input_len,
+                                   uint32_t batch, const vein_object *objects, size_t objects_len,
+                                   float rate, float *loss);
+
+/* Writes a vein_file_kind. Call with file_len 0 for the *size (VEIN_E_BUFFER), then again. */
+int32_t vein_trainer_export(vein_trainer trainer, uint32_t kind, uint8_t *file, size_t file_len,
+                            uint64_t *size);
+
+/* The network as it is now, as a model of its own. */
+int32_t vein_trainer_model(vein_trainer trainer, vein_model *model);
+int32_t vein_trainer_free(vein_trainer trainer);
+
+/* Any model file as another kind, except VEIN_FILE_RUN. Sizes as for vein_trainer_export, but the
+ * work is done in both calls. */
+int32_t vein_file_convert(const uint8_t *file, size_t file_len, uint32_t kind, uint8_t *out,
+                          size_t out_len, uint64_t *size);
+
+/* A network with fresh weights: resnet18, resnet50, mobilenet_v2, mobilenet_v3_small,
+ * mobilenet_v3_large, vit_b_16, or the detectors fcos_resnet18 and fcos_resnet50. */
+int32_t vein_file_reference(const char *name, uint32_t classes, uint32_t height, uint32_t width,
+                            uint64_t seed, uint8_t *out, size_t out_len, uint64_t *size);
 
 /* ---- From the Blood runtime inside libvein. ---- */
 

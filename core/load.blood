@@ -330,19 +330,28 @@ priv fn Loader.layer(mut l: Loader, bytes: [u8], s: Phrase) -> Layer fails { Err
 priv fn open(bytes: [u8], move st: vein.io.Safetensors) -> Loader needs { CustomBlock } fails { Error } {
     let .Some(input) = st.metadata("vein.input") else { fail Error.BadGraph }
     let .Some(graph) = st.metadata("vein.graph") else { fail Error.BadGraph }
-    let pre = st.metadata("vein.pre") ?? ""
+    let notes = Notes { pre: st.metadata("vein.pre") ?? "", post: st.metadata("vein.post") ?? "", labels: st.metadata("vein.labels") ?? "" }
+    let outputs = st.metadata("vein.outputs") ?? ""
     let dims = std.text.split_whitespace(input)
     if dims.len() != 3 { fail Error.BadGraph }
     let at = Shape { n: 1, h: number(dims[0])?, w: number(dims[1])?, c: number(dims[2])? }
     if !at.sane() { fail Error.BadShape }
     let l = Loader { m: Model.new(at), st: move st, origins: [] }
-    l.m.pre = move pre
+    l.m.notes = move notes
     let steps = std.text.split(graph, ";")
     if steps.len() > MAX_STEPS { fail Error.BadGraph }
     for i in 0..steps.len() {
         let s = split_phrase(steps[i], i)?
         let layer = l.layer(bytes, s)?
         l.m.push(move layer, s.reads)?
+    }
+    if outputs.len() > 0 {
+        let outs: Vec<u64> = []
+        for word in std.text.split_whitespace(outputs) {
+            if !word.starts_with("@") { fail Error.BadGraph }
+            outs.push(number(word[1..])?)
+        }
+        l.m.set_returns(outs)?
     }
     l
 }

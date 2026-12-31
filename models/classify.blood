@@ -12,7 +12,7 @@ priv fn begin(o: Classes) -> Draft { Draft.new(o.height, o.width, 3, o.seed) }
 priv fn finish(mut d: Draft, o: Classes) -> Vec<u8> fails { vein.Error } {
     let side = std.num.max(o.height, o.width)
     if o.height == 0 || o.width == 0 || side > MAX_SIDE { fail vein.Error.BadShape }
-    d.finish("resize ${(side * 8 + 3) / 7};crop ${o.height} ${o.width};$IMAGENET")?
+    d.finish("resize ${(side * 8 + 3) / 7};crop ${o.height} ${o.width};$IMAGENET", "classify")?
 }
 
 priv const IMAGENET: str = "mean 0.485 0.456 0.406;std 0.229 0.224 0.225"

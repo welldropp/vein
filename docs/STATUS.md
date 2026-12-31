@@ -10,7 +10,7 @@ Every test also passes on GitHub's Linux machines, except the two that need down
 
 | Works | Proof |
 |---|---|
-| Vein's 565 Blood tests: image codecs (471), vision, engines, model reader, reference networks, custom block gradients | `blood test` (also runs Heme's own) |
+| Vein's 584 Blood tests: image codecs (471), vision, engines, model reader, trainer, reference networks, command line, custom block gradients | `blood test` (also runs Heme's own) |
 | Gradients of the MNIST network within 1e-5 of PyTorch | `pytest tests/python/test_gradients.py` |
 | MNIST after two epochs of training: 98.38% (97.90% after one), about 12,000 images per second | `app/`, run by hand with the dataset |
 | ResNet-18 and MobileNetV2 with **pretrained weights** on 100 COCO photos: every top class as PyTorch. Largest difference, relative to the largest output: 1.6e-5 with the core engine, 2.3e-5 with Heme | `python tools/fetch_pretrained.py`, then `pytest tests/python/test_pretrained.py` |
@@ -18,7 +18,21 @@ Every test also passes on GitHub's Linux machines, except the two that need down
 | The exporter refuses what Vein can't reproduce; 3,000 damaged network descriptions are refused or run, and none traps | same |
 | F16 and BF16 files; 300 damaged model files are refused without a trap; `vein.h` agrees with the compiler's header | `pytest tests/python/test_bridge.py` |
 | Both engines within 1e-5 of PyTorch | `pytest tests/python/test_engines.py` |
-| WebAssembly module, 439,923 bytes, same answers in Node.js | `pytest tests/python/test_wasm.py` |
+| WebAssembly module, 493,224 bytes, same answers in Node.js | `pytest tests/python/test_wasm.py` |
+
+## C, Python, browser and command line
+
+| Works | Proof |
+|---|---|
+| **One photo gives the same detections** from C, Python, WebAssembly and the `vein` command: same classes and order, scores within 1e-5, boxes within 1e-4 pixels | `pytest tests/python/test_gate.py` |
+| C interface 1.0, 32 functions: picture or video frame in, answer out; several outputs; fine-tuning; export. Header, compiler and Python agree on every function and struct; wrong handles, sizes and buffers get an error | `pytest tests/python/test_bridge.py`, `blood test sdk/cabi` |
+| A video takes no new memory after its first frames, on one thread | `blood test sdk/cabi` |
+| Python: `load`, `predict`, `video`, `DataLoader`, `Trainer`, `FineTuner`, `export`, `convert`; NumPy, PyTorch and DLPack arrays are read without a copy | `pytest tests/python/test_sdk.py` |
+| A detector trained from nothing through the Python package finds the objects in made-up pictures | same |
+| Networks with several outputs, exported as safetensors and ONNX: within 1e-5 of PyTorch and ONNX Runtime | same |
+| `vein info`, `predict`, `train`, `finetune`, `eval`, `export` and `bench`; the same seed writes the same file; a saved run goes on; mistakes get a reason, not a crash | `pytest tests/python/test_cli.py` |
+| The Linux x86-64 wheel holds the library and all licence texts, and runs away from the repository without PyTorch | `pytest tests/python/test_wheel.py` |
+| The camera demo in Chromium, with a made-up camera: finds and follows the objects, and asks no other server for anything | `pytest tests/python/test_demo.py` |
 
 ## Training and fine-tuning
 
@@ -75,7 +89,8 @@ Sizes include 1x1, 1xN, Nx1 and odd ones; contents are random, extreme and flat.
 
 ## Not checked here
 
-- macOS, Windows, arm64, browsers and any GPU.
+- Windows, any GPU, and browsers other than Chromium. A real camera.
+- arm64 and macOS: the workflow builds and tries a wheel there, but no result is recorded yet.
 - Speed of the filters outside the edge pipeline, and speed on arm64.
 - mAP of a trained detector. FCOS agrees with torchvision after short training on made-up pictures, but it hasn't run with pretrained weights or on COCO: the download was blocked where these checks ran.
 - Training a reference network from scratch to a published accuracy.
@@ -90,11 +105,14 @@ Sizes include 1x1, 1xN, Nx1 and odd ones; contents are random, extreme and flat.
 - Heme stops on matrices with more than 1,000,000 columns, so Vein gives it large batches in slices.
 - `raster`, `ndimage` and `skimage` from blood-numerics could not be opened from here, so the filters are Vein's own.
 - ONNX Runtime is 2 to 3 times faster; see `BENCHMARKS.md`.
-- C and Python reach image decoding, preparing and networks. The rest of `vein.cv` is for Blood programs until C interface 1.0 (M5).
-- Training runs on the CPU only, and from Blood only. Python and C load and run the results.
+- C and Python reach pictures, networks, videos and training. The filters and warps of `vein.cv` are for Blood programs.
+- Training runs on the CPU only, and PyTorch's is 3 to 4.5 times faster; see `BENCHMARKS.md`.
+- `vein finetune` and `FineTuner` give classifiers a new last layer. A detector keeps its classes.
+- x86-64 builds need a processor with AVX2 (2013 or later). The Linux wheel needs glibc 2.34 or later.
+- Running a network on several threads still allocates: 547 times per picture for MobileNetV2. On one thread it doesn't.
 - ONNX transformers from other programs are refused, and so is ConvNeXt from PyTorch's newer exporter. Quantised GGUF tensors are refused.
 - The browser module reads safetensors and `.vein`, not GGUF or ONNX.
-- A model has one input and one output. A detector with several outputs must join them first, as `vein.models.fcos` does.
+- A model has one input. Networks with several outputs run on the core engine only, and `predict` reads the first.
 - `vein.models.fcos` takes pictures whose sides are multiples of 128.
 - Custom blocks can't be exported to ONNX and run on the core engine only.
 - `VEIN_E_HANDLE` doesn't distinguish a freed model from a busy one.

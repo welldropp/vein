@@ -14,7 +14,7 @@
 
 # Vein
 
-A computer-vision SDK written in [Blood](https://github.com/anomalyco/blood). Train in PyTorch, fine-tune in PyTorch or Vein, then ship image decoding, vision filters and the network as one library for C, Python, Node.js and the browser.
+A computer-vision SDK written in [Blood](https://github.com/anomalyco/blood). Train in PyTorch, fine-tune in PyTorch or Vein, then ship image decoding, the network and what turns its output into an answer as one library for C, Python, Node.js, the browser and the command line.
 
 > **Early stage.** ResNet, MobileNet, Vision Transformers and the FCOS detector run and train today. See [what works](docs/STATUS.md) and [what is planned](docs/BLUEPRINT.md). Blood itself is pre-alpha, so the compiler version is pinned to 0.0.28.
 
@@ -25,7 +25,8 @@ A computer-vision SDK written in [Blood](https://github.com/anomalyco/blood). Tr
 - **Checked against OpenCV.** Filters, thresholds, Canny, morphology, labelling and warps give the same bytes.
 - **Made for video.** Filters, preprocessing, detection and tracking make no heap allocation once their buffers have grown.
 - **No C dependencies.** Codecs, filters, engines and model reader are all Blood.
-- **Small on the web.** The WebAssembly module is 440 KB.
+- **Same answer everywhere.** One photo gives the same detections from C, Python, WebAssembly and the command line.
+- **Small on the web.** The WebAssembly module is 493 KB, detection and tracking included.
 
 See [measured speed, including where Vein is slower](docs/BENCHMARKS.md).
 
@@ -45,35 +46,62 @@ python -m vein        # exports a network and compares Vein with PyTorch
 
 ```python
 import torch, torchvision
-from vein import Library, export_model
+import vein
 
 model = torchvision.models.mobilenet_v2(weights="DEFAULT")    # or your own trained model
-export_model(model, (3, 224, 224), "mobilenet.safetensors")
+vein.export(model, (3, 224, 224), "mobilenet.safetensors")
 
 images = torch.rand(4, 3, 224, 224)
-with Library().load("mobilenet.safetensors") as net:
+with vein.load("mobilenet.safetensors") as net:
     scores = net.run(images.permute(0, 2, 3, 1).numpy())    # Vein takes NHWC
 ```
 
 The exporter raises `ExportError` for a layer Vein can't run yet, rather than write a file that gives different answers. [docs/FORMAT.md](docs/FORMAT.md) lists every layer.
 
-### From a picture file
+### From a picture to an answer
 
-Store the preparation in the model file, and every program prepares pictures the same way:
+Store the preparation and the names of the classes in the model file, and every program reads pictures the same way:
 
 ```python
 steps = "resize 256;crop 224 224;mean 0.485 0.456 0.406;std 0.229 0.224 0.225"
-export_model(model, (3, 224, 224), "mobilenet.safetensors", preprocess=steps)
+vein.export(model, (3, 224, 224), "mobilenet.safetensors", preprocess=steps, labels=names)
 
-with Library().load("mobilenet.safetensors") as net:
-    scores = net.run(net.prepare(open("photo.jpg", "rb").read()))
+with vein.load("mobilenet.safetensors") as net:
+    for item in net.predict("photo.jpg", min_score=0.1):
+        print(item.label, item.score, item.box)
+```
+
+`predict` finds objects when the model is a detector. For the frames of a video, `net.video(follow=True)` also gives each object a number that stays with it.
+
+### Fine-tune in Python
+
+PyTorch isn't needed for this. The folder has one folder of pictures for each class.
+
+```python
+photos = vein.ImageFolder("flowers")
+tuner = vein.FineTuner("mobilenet.safetensors", photos.classes)
+loader = vein.DataLoader(photos, (224, 224), steps, batch_size=16, vary=("flip", "crop"))
+tuner.fit(loader, epochs=3, rate=1e-3)
+tuner.save("flowers.safetensors")    # or .onnx, .gguf, .vein
+```
+
+### On the command line
+
+```sh
+blood build vein.cli.main -o build/vein
+
+build/vein info mobilenet.safetensors
+build/vein predict flowers.safetensors photo.jpg
+build/vein finetune mobilenet.safetensors flowers/ flowers.safetensors --epochs 3 --vary flip,crop
+build/vein train photos/labels.json detector.safetensors --images photos/ --net fcos_resnet18 --size 256
+build/vein eval detector.safetensors photos/labels.json --images photos/
+build/vein export flowers.safetensors flowers.onnx
+build/vein bench flowers.safetensors
 ```
 
 ### Files by name
 
 ```python
-import vein
-
 net = vein.hub.load("mobilenet.safetensors")    # looks in ~/.cache/vein
 ```
 
@@ -84,14 +112,15 @@ Nothing is downloaded unless you pass `url`, `sha256` and `download=True`. `load
 ```c
 #include "vein.h"
 
-int classify(const uint8_t *file, size_t file_len, const float *image, float scores[10]) {
-    vein_model model;
-    if (vein_model_load(file, file_len, &model) != VEIN_OK) return -1;
-    int32_t status = vein_model_run(model, image, 28 * 28, 1, scores, 10);
-    vein_model_free(model);
-    return status == VEIN_OK ? 0 : -1;
+/* Writes up to 100 answers for a photo, best first, and returns how many, or -1. */
+int look(vein_model model, const uint8_t *photo, size_t photo_len, vein_item items[100]) {
+    uint32_t count;
+    if (vein_model_predict_file(model, photo, photo_len, 0.3f, items, 100, &count) != VEIN_OK) return -1;
+    return (int)count;
 }
 ```
+
+[`examples/c/detect.c`](examples/c/detect.c) is a whole program.
 
 Success is `VEIN_OK`, which is 1, not 0. [`vein.h`](sdk/include/vein.h) explains why.
 
@@ -106,9 +135,13 @@ import { instantiate } from "./sdk/wasm/vein.mjs";
 
 const vein = await instantiate(wasmBytes);
 const net = vein.load(modelBytes);
-const scores = net.run(pixels);    // Float32Array, NHWC
+for (const item of net.predict(context.getImageData(0, 0, width, height))) {
+  console.log(item.label, item.score, item.box);
+}
 net.free();
 ```
+
+[`sdk/wasm/demo`](sdk/wasm/demo) is a page that finds objects in your camera's picture without sending it anywhere.
 
 ### In Blood
 
@@ -122,7 +155,7 @@ pub fn score(file: [u8], n: u64, pixels: [f32]) -> Vec<f32> needs { std.tasks.Ta
 }
 ```
 
-### Fine-tuning
+### Fine-tuning in Blood
 
 ```blood
 /// Teaches a trained network new classes. `pixels` is NHWC. The result loads in PyTorch.
@@ -241,8 +274,8 @@ There is no GPU support yet.
 
 ```sh
 blood check && blood test
-pip install torch torchvision numpy safetensors pillow==13.0.0 opencv-python-headless==5.1.0.95 pycocotools pytest onnx onnxruntime onnxscript gguf
-python -m pytest tests/python
+pip install torch torchvision numpy safetensors pillow==13.0.0 opencv-python-headless==5.1.0.95 pycocotools pytest setuptools wheel onnx onnxruntime onnxscript gguf
+python -m pytest tests/python    # the demo's test also needs Node.js and Playwright
 ```
 
 ## Licence

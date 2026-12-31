@@ -525,16 +525,21 @@ pub fn from_onnx(file: [u8]) -> Vec<u8> fails { Error } {
     r.sizes.push(s)
     r.names.insert(m.inputs[first].name.clone(), Known.Step { step: 0, last: false, flat: false })
     for n in m.nodes { r.node(file, n)? }
-    if m.outputs.len() != 1 || r.steps.is_empty() { fail Error.Unsupported }
-    let (end, last, flat) = settled(mut r, m.outputs[0].name)?
-    let _ = last
-    // Vein flattens with channels last, so a flattened picture as the result would be shuffled.
-    if flat && r.sizes[end].h * r.sizes[end].w != 1 { fail Error.Unsupported }
-    // The output is the last step.
-    if end != r.steps.len() { fail Error.Unsupported }
+    if m.outputs.len() == 0 || r.steps.is_empty() { fail Error.Unsupported }
+    let outs: Vec<str> = []
+    let plain = m.outputs.len() == 1
+    for o in m.outputs {
+        let (end, _, flat) = settled(mut r, o.name)?
+        // Vein flattens with channels last, so a flattened picture as a result would be shuffled.
+        if flat && r.sizes[end].h * r.sizes[end].w != 1 { fail Error.Unsupported }
+        if end == 0 { fail Error.Unsupported }
+        if end != r.steps.len() { plain = false }
+        outs.push("@$end")
+    }
     r.out.metadata("vein.input", "${s.h} ${s.w} ${s.c}")
     r.out.metadata("vein.graph", std.text.join(r.steps, ";"))
-    for i in 0..m.meta.len() { if m.meta[i].0 == "vein.pre" { r.out.metadata("vein.pre", m.meta[i].1) } }
+    if !plain { r.out.metadata("vein.outputs", std.text.join(outs, " ")) }
+    for (key, text) in m.meta { if key == "vein.pre" || key == "vein.post" || key == "vein.labels" { r.out.metadata(key, text) } }
     let out = r.out.finish()
     // Everything is checked once more, as in any other file.
     provide { NoCustom } {

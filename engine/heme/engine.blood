@@ -55,7 +55,8 @@ pub fn Engine.new(net: vein.Model, batch: u64) -> Option<Engine> fails { heme.Er
     let g = heme.Graph.new()
     let s0 = net.input()
     let n = slice_of(net, batch)
-    if n == 0 { return .None }
+    // One result per graph is all this adapter reads.
+    if n == 0 || net.returns() != [net.layers.len()] { return .None }
     let shape: [u64; 4] = [n, s0.h, s0.w, s0.c]
     let x = g.data(heme.Tensor.zeros(shape)?)
     let values: Vec<heme.Node> = [x]

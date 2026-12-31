@@ -1,0 +1,33 @@
+namespace vein.cli
+
+test "numbers are written with a fixed number of digits" {
+    assert fixed(1.0, 0) == "1" && fixed(0.0449, 2) == "0.04" && fixed(2.999, 2) == "3.00"
+    assert fixed(-0.001, 2) == "0.00" && fixed(-1.25, 1) == "-1.3" && fixed(17.05, 4) == "17.0500"
+    assert fixed(-1.0, 4) == "-1.0000"
+}
+
+test "the kind of a file comes from its name unless it is given" {
+    assert kind_for("", "a.onnx")? == .Onnx && kind_for("", "a.gguf")? == .Gguf && kind_for("", "a.vein")? == .Sealed
+    assert kind_for("", "a.bin")? == .F32 && kind_for("f16", "a.onnx")? == .F16
+    assert (try { kind_for("run", "a")? }) is .Err(_)
+}
+
+test "classes are matched by name, or by number without names" {
+    assert match_classes(["b", "a"], ["a", "x", "b"])? == [2u32, 0u32]
+    assert match_classes(["b", "a"], [])? == [0u32, 1u32]
+    assert (try { match_classes(["c"], ["a"])? }) is .Err(_)
+}
+
+test "random changes are named" {
+    let v = read_vary("flip,colour")?
+    assert v.flip && v.colour && !v.crop && read_vary("")? == (vein.photo.Vary {})
+    assert (try { read_vary("flip,")? }) is .Err(_)
+}
+
+test "commands are read" {
+    let v = cli.parse<Verb>(["train", "photos", "m.safetensors", "--net", "vit_b_16", "-b", "4", "--sgd"])?
+    let .Train { data, out, net, size, plan } = v else { assert false; return }
+    assert data == "photos" && out == "m.safetensors" && net == "vit_b_16" && size == 224
+    assert plan.batch == 4 && plan.sgd && plan.epochs == 10
+    assert (try { cli.parse<Verb>(["train", "photos"])? }) is .Err(_)
+}

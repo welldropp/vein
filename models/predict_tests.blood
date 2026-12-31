@@ -1,0 +1,85 @@
+namespace vein.models
+
+priv const PLAIN: vein.Notes = vein.Notes { pre: "resize 8 8" }
+
+priv fn board(w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for y in 0..h { for x in 0..w { for k in 0..3u64 { out.push(((x * 7 + y * 13 + k * 50) % 256).to_u8()) } } }
+    out
+}
+
+test "a classifier's answer is every class, best first, and its shares add up to 1" {
+    let (i, o) = (vein.Shape { n: 1, h: 8, w: 8, c: 3 }, vein.Shape { n: 1, h: 1, w: 1, c: 4 })
+    let v = Viewer.new(i, o, PLAIN, false)?
+    v.prepare(board(20, 10), 20, 10, 3)?
+    v.read([0.0f32, 1.0986123, -90.0, 0.0], -1.0)?
+    assert v.items.len() == 4 && v.items[0].class == 1 && v.items[1].class == 0 && v.items[2].class == 3
+    assert (v.items[0].score - 0.6).abs() < 1.0e-6 && (v.items[1].score - 0.2).abs() < 1.0e-6
+    assert v.items[0].area.x1 == 20.0 && v.items[0].area.y1 == 10.0
+    v.read([0.0f32, 1.0986123, -90.0, 0.0], 0.3)?
+    assert v.items.len() == 1
+    let raw = Viewer.new(i, o, vein.Notes { pre: "resize 8 8", post: "scores" }, false)?
+    raw.read([0.5f32, -2.0, 3.0, 0.5], -9.0)?
+    assert raw.items[0].score == 3.0 && raw.items[1].class == 0 && raw.items[3].score == -2.0
+}
+
+test "notes that don't fit the network are refused" {
+    let (i, o) = (vein.Shape { n: 1, h: 8, w: 8, c: 3 }, vein.Shape { n: 1, h: 2, w: 1, c: 4 })
+    let one = vein.Shape { n: 1, h: 1, w: 1, c: 4 }
+    let pre = "resize 8 8"
+    assert (try { Viewer.new(i, o, PLAIN, false)? }) is .Err(.Unsupported)
+    assert (try { Viewer.new(i, one, vein.Notes {}, false)? }) is .Err(.BadGraph)
+    for post in ["classify 3", "boxes", "fcos"] { assert (try { Viewer.new(i, o, vein.Notes { pre: pre.clone(), post: post.clone() }, false)? }) is .Err(_) }
+    let big = vein.Shape { n: 1, h: 128, w: 128, c: 3 }
+    let cells = vein.Shape { n: 1, h: 1, w: 341, c: 7 }
+    let fine = vein.Notes { pre: "resize 128 128", post: "fcos lowest=0.3 overlap=0.5 before=10 most=3 offset=0" }
+    let _ = Viewer.new(big, cells, fine, false)?
+    for post in ["fcos lowest", "fcos lowest=x", "fcos lowest=-1", "fcos lowest=nan", "fcos high=1", "fcos most=1e9"] {
+        assert (try { Viewer.new(big, cells, vein.Notes { pre: pre.clone(), post: post.clone() }, false)? }) is .Err(.BadGraph)
+    }
+}
+
+/// The detector's output for one object of class 1 at (32, 32) to (96, 96) of the input.
+priv fn seen(shift: f32) -> Vec<f32> {
+    let f = Fcos { classes: 2, height: 128, width: 128, offset: 0.5 }
+    let out = Vec.filled<f32>(341 * 7, -20.0)
+    let area = vein.cv.Box2 { x0: 32.0 + shift, y0: 32.0, x1: 96.0 + shift, y1: 96.0 }
+    let mine = f.assign([Object { class: 1, area }])
+    let row: u64 = 0
+    for level in 0..LEVELS {
+        for c in 0..(128 / stride_of(level)) * (128 / stride_of(level)) {
+            if mine[row] != NOTHING {
+                let p = spot_of(f, level, c)
+                let d = sides(p, area)
+                out[row * 7 + 1] = 5.0
+                for k in 0..4u64 { out[row * 7 + 2 + k] = (d[k] / p.stride).to_f32() }
+                out[row * 7 + 6] = 5.0
+            }
+            row += 1
+        }
+    }
+    out
+}
+
+test "boxes come back in the picture's pixels, and keep their number through a video" {
+    let (i, o) = (vein.Shape { n: 1, h: 128, w: 128, c: 3 }, vein.Shape { n: 1, h: 1, w: 341, c: 7 })
+    // A picture twice as large and half as high: it fills the width, with a bar above and below.
+    let v = Viewer.new(i, o, vein.Notes { pre: "letterbox 128 128 124", post: "fcos" }, true)?
+    let picture = board(256, 128)
+    for n in 0..5u64 {
+        v.prepare(picture, 256, 128, 3)?
+        v.read(seen(n.to_f32()), -1.0)?
+        assert v.items.len() == 1 && v.items[0].class == 1
+        let b = v.items[0].area
+        assert (b.x0 - 64.0 - 2.0 * n.to_f32()).abs() < 0.01 && (b.x1 - 192.0 - 2.0 * n.to_f32()).abs() < 0.01
+        assert b.y0.abs() < 0.01 && (b.y1 - 128.0).abs() < 0.01
+        assert v.items[0].track == (if n < 2 { 0u64 } else { 1u64 })
+    }
+    let out = seen(0.0)
+    let before = std.perf.heap_allocs()
+    for _ in 0..5u64 {
+        v.prepare(picture, 256, 128, 3)?
+        v.read(out, -1.0)?
+    }
+    assert std.perf.heap_allocs() == before
+}

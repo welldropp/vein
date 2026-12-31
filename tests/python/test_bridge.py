@@ -144,17 +144,31 @@ def test_images(lib):
         assert e.value.status == status
 
 
+OURS = {"vein_cabi_VeinItem": "vein_item", "vein_cabi_VeinObject": "vein_object", "vein_cabi_VeinRecipe": "vein_recipe"}
+
+
 def test_header_matches_the_library(built, tmp_path):
     """Including both headers makes the C compiler reject any prototype that differs."""
     out, so = built
     cc = shutil.which("clang") or shutil.which("cc")
-    names = [l.split("(")[0].split()[-1] for l in (out / "generated.h").read_text().splitlines()
-             if l.startswith("extern") and " vein_" in l]
+    theirs = (out / "generated.h").read_text()
+    names = [l.split("(")[0].split()[-1] for l in theirs.splitlines() if l.startswith("extern") and " vein_" in l]
     ours = (ROOT / "sdk/include/vein.h").read_text()
-    assert len(names) == 10 and all(f" {n}(" in ours for n in names)
+    assert len(names) == 32 and all(f" {n}(" in ours for n in names)
+    assert set(re.findall(r"^\w[\w ]*\*?(vein_\w+)\(", ours, re.M)) == set(names)
+    # The structs have the same fields in the same places; the prototypes then take ours.
+    checks = []
+    for made, name in OURS.items():
+        fields = re.findall(r"^    (\w+) (\w+);", re.search(rf"struct {made} {{(.*?)}}", theirs, re.S)[1], re.M)
+        assert len(fields) >= 6
+        checks += [f"offsetof({made}, {f}) == offsetof({name}, {f}) && sizeof((({made} *)0)->{f}) == sizeof((({name} *)0)->{f})"
+                   for _, f in fields] + [f"sizeof({made}) == sizeof({name})"]
+        theirs = re.sub(rf"^(extern.*)\b{made}\b", rf"\1{name}", theirs, flags=re.M)
+    (tmp_path / "generated.h").write_text(theirs)
     (tmp_path / "t.c").write_text(
-        f'#include "{ROOT}/sdk/include/vein.h"\n#include "{out}/generated.h"\n'
+        f'#include "{ROOT}/sdk/include/vein.h"\n#include "{tmp_path}/generated.h"\n'
         "int main(void) { vein_model m = 9; uint32_t d[6];\n"
+        f"  if (!({' && '.join(checks)})) return 2;\n"
         "  return vein_abi_version() == VEIN_ABI_VERSION && vein_model_load(0, 0, &m) == VEIN_E_WEIGHTS\n"
         "    && m == 0 && vein_model_shape(m, d, 6) == VEIN_E_HANDLE ? 0 : 1; }\n")
     subprocess.run([cc, "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic", tmp_path / "t.c", so,
@@ -162,11 +176,19 @@ def test_header_matches_the_library(built, tmp_path):
     subprocess.run([tmp_path / "t"], check=True)
 
 
+def test_bridge_declares_every_function():
+    """bridge.py sets the argument types of all functions in the header."""
+    declared = re.findall(r'\("(vein_\w+)", (?:u32|i32), \[', (ROOT / "sdk/python/vein/bridge.py").read_text())
+    header = re.findall(r"^\w[\w ]*\*?(vein_\w+)\(", (ROOT / "sdk/include/vein.h").read_text(), re.M)
+    assert sorted(declared) == sorted(header)
+
+
 def test_wasm_exports_are_a_subset():
     """Every function of the WebAssembly module exists in libvein too."""
-    names = lambda p: set(re.findall(r'@export\("(\w+)"\)', p.read_text()))  # noqa: E731
-    wasm, native = names(ROOT / "sdk/wasm/exports.blood"), names(ROOT / "sdk/native/model.blood")
-    assert wasm < native and native - wasm == {"vein_model_load_engine", "vein_model_engine"}
+    names = lambda *files: set(re.findall(r'@export\("(\w+)"\)', "".join(p.read_text() for p in files)))  # noqa: E731
+    wasm = names(ROOT / "sdk/wasm/exports.blood")
+    assert names(ROOT / "sdk/native/model.blood") - wasm == {"vein_model_load_engine", "vein_model_engine"}
+    assert wasm < names(*(ROOT / "sdk/native").glob("*.blood"))
 
 
 def test_engines_agree(lib, tmp_path):

@@ -1,0 +1,9 @@
+/// `vein.photo`: from the bytes of an image file to a network's input, plain or varied for
+/// training. Kept apart from `vein.cv` because the image codecs are too large for WebAssembly.
+Package {
+    name: "vein.photo"
+    src: "."
+    caps: []
+    test_caps: [.Fs]
+    deps: [Dep { name: "vein" }, Dep { name: "vein.cv" }, Dep { name: "image" }]
+}

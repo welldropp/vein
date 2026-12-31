@@ -81,7 +81,7 @@ test "a file with the block loads, trains and runs, and is refused without its l
     let y = add(mut d, "blocks.0", x)?
     let mean = d.average(y)
     let _ = d.linear("head", mean, 3, .Normal { spread: 0.1 })?
-    let file = d.finish("")?
+    let file = d.finish("", "")?
     provide { std.tasks.PoolTasks, ConvNext } {
         let net = vein.Net.load(file)?
         let rng = std.rand.seeded(1)

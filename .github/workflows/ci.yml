@@ -11,6 +11,8 @@ jobs:
     env:
       BLOOD_VERSION: 0.0.28
       BLOOD_SHA256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+      # The machines there are slower than the 30 seconds a test gets by default allow for.
+      BLOOD_TEST_TIMEOUT_MS: 120000
     steps:
       - uses: actions/checkout@v4
         with:
@@ -29,8 +31,53 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y clang lld
           pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          pip install numpy safetensors pillow==13.0.0 opencv-python-headless==5.1.0.95 pycocotools pytest onnx onnxruntime onnxscript gguf
+          pip install numpy safetensors pillow==13.0.0 opencv-python-headless==5.1.0.95 pycocotools pytest setuptools wheel onnx onnxruntime onnxscript gguf
+          npm install -g playwright && npx playwright install chromium
       - run: python tools/check_licenses.py
       - run: blood check
       - run: blood test
       - run: python -m pytest tests/python
+
+  # Builds a wheel on each system and tries it there. Nothing is published or kept.
+  wheel:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04-arm
+            blood: linux-arm64
+            sha256: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
+          - runner: macos-15
+            blood: macos-arm64
+            sha256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env:
+      BLOOD_VERSION: 0.0.28
+      BLOOD_TEST_TIMEOUT_MS: 120000
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install Blood
+        run: |
+          f=blood-$BLOOD_VERSION-${{ matrix.blood }}.tar.gz
+          curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$f"
+          echo "${{ matrix.sha256 }}  $f" | shasum -a 256 -c
+          mkdir -p "$HOME/blood" && tar xzf "$f" -C "$HOME/blood"
+          dirname "$(find "$HOME/blood" -name blood -type f | head -1)" >> "$GITHUB_PATH"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test tools
+        run: |
+          if [ "$RUNNER_OS" = Linux ]; then
+            sudo apt-get update && sudo apt-get install -y clang lld
+            pip install torch --index-url https://download.pytorch.org/whl/cpu
+          else
+            brew install lld
+            pip install torch
+          fi
+          pip install numpy safetensors pillow==13.0.0 pytest setuptools wheel
+      - run: blood test core cv models sdk
+      - run: python -m pytest tests/python/test_wheel.py tests/python/test_sdk.py tests/python/test_gate.py tests/python/test_engines.py

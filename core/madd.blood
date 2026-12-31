@@ -1,0 +1,40 @@
+/// Multiply and add for processors with and without an instruction for both at once. WebAssembly
+/// has none, and there `fma` is a slow function call for each of the eight values.
+namespace vein
+
+/// `a * b + c`, rounded once where the processor can and twice in WebAssembly.
+@inline(always)
+priv fn madd(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> {
+    if std.os.target() is .Wasm { a * b + c } else { std.simd.f32x8.fma(a, b, c) }
+}
+
+/// `kernel` for WebAssembly: eight columns at a time, so that all sums stay in its 16 registers.
+@inline(never)
+@overflow(wrap)
+priv fn plain_kernel(kc: u64, a: [f32], b: [f32], mut c: [f32], at: u64, ldc: u64) {
+    for half in 0..2u64 {
+        let x0 = std.simd.f32x8.splat(0.0)
+        let x1 = x0
+        let x2 = x0
+        let x3 = x0
+        let x4 = x0
+        let x5 = x0
+        for p in 0..kc {
+            let v = load(b, p * 16 + half * 8)
+            let row = a[p * 6..p * 6 + 6]
+            x0 = std.simd.f32x8.splat(row[0]) * v + x0
+            x1 = std.simd.f32x8.splat(row[1]) * v + x1
+            x2 = std.simd.f32x8.splat(row[2]) * v + x2
+            x3 = std.simd.f32x8.splat(row[3]) * v + x3
+            x4 = std.simd.f32x8.splat(row[4]) * v + x4
+            x5 = std.simd.f32x8.splat(row[5]) * v + x5
+        }
+        let to = at + half * 8
+        std.simd.f32x8.store_slice(load(c, to) + x0, mut c, to)
+        std.simd.f32x8.store_slice(load(c, to + ldc) + x1, mut c, to + ldc)
+        std.simd.f32x8.store_slice(load(c, to + 2 * ldc) + x2, mut c, to + 2 * ldc)
+        std.simd.f32x8.store_slice(load(c, to + 3 * ldc) + x3, mut c, to + 3 * ldc)
+        std.simd.f32x8.store_slice(load(c, to + 4 * ldc) + x4, mut c, to + 4 * ldc)
+        std.simd.f32x8.store_slice(load(c, to + 5 * ldc) + x5, mut c, to + 5 * ldc)
+    }
+}
