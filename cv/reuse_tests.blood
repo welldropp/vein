@@ -72,3 +72,46 @@ test "frames whose fields disagree are refused" {
     assert (try { warp(short, Matrix.rotation(0.0, 0.0, 0.0, 1.0), 4, 4, .Nearest, 0, mut out)? }) is .Err(.BadBuffer)
     assert (try { warp(noisy(4, 4, 1, 1), Matrix.rotation(0.0, 0.0, 0.0, 1.0), 0, 4, .Nearest, 0, mut out)? }) is .Err(.BadSize)
 }
+
+priv fn scene(n: u64, step: f32) -> Vec<Box2> {
+    let out: Vec<Box2> = []
+    for i in 0..n {
+        let x = i.to_f32() * 50.0 + step
+        out.push(Box2 { x0: x, y0: 10.0, x1: x + 30.0, y1: 60.0 })
+    }
+    out
+}
+
+test "decoding, suppressing and tracking allocate nothing after warm-up" {
+    let big = scene(20, 0.0)
+    let small = scene(12, 0.0)
+    let classes = [0u32; 20]
+    let scores = [0.5f32; 20]
+    let sides = [1.5f32; 80]
+    let logits = [1.0f32; 40]
+    let t = Tracker.new()
+    let f = Found.new()
+    let (order, keep): (Vec<u64>, Vec<u64>) = ([], [])
+    let before: u64 = 0
+    for i in 0..30 {
+        if i == 10 { before = std.perf.heap_allocs() }
+        let now: [Box2] = if i % 2 == 0 { big.view_of() } else { small.view_of() }
+        t.next(now, classes[0..now.len()])?
+        nms_by_class(now, scores[0..now.len()], classes[0..now.len()], 0.5, mut order, mut keep)?
+        nms(now, scores[0..now.len()], 0.5, mut order, mut keep)?
+        f.clear()
+        f.decode(sides, logits, 5, 4, 8.0, 1, 0.2)?
+    }
+    assert std.perf.heap_allocs() == before
+    // The last frame has 12 boxes; the other 8 were never seen twice in a row, so never kept.
+    assert t.tracks.len() == 12 && f.boxes.len() == 20
+}
+
+test "boxes that are not real boxes never become tracks" {
+    let t = Tracker.new()
+    let nan = std.f32.INFINITY - std.f32.INFINITY
+    let odd = [Box2 { x0: nan, y0: 0.0, x1: 1.0, y1: 1.0 }, Box2 { x0: 5.0, y0: 0.0, x1: 1.0, y1: 1.0 }, Box2 { x0: 0.0, y0: 0.0, x1: std.f32.INFINITY, y1: 1.0 }]
+    for _ in 0..4 { t.next(odd, [0, 0, 0])? }
+    assert t.tracks.len() == 0
+    assert (try { t.next(odd, [0])? }) is .Err(.BadBuffer)
+}

@@ -1,0 +1,202 @@
+/// Follows objects from frame to frame, by the method of SORT (Bewley et al. 2016): a Kalman filter
+/// predicts where each box will be, and the detections go to the predictions they overlap most.
+namespace vein.cv
+
+/// A Kalman filter for one number that moves at a nearly constant speed.
+@derive(Copy, Show)
+pub struct Kalman { pub at: f64, pub speed: f64, pub p_at: f64, pub p_both: f64, pub p_speed: f64 }
+
+/// Starts at `at` with an unknown speed. `spread` is the measurement's standard deviation, and
+/// `speed_spread` that of the unknown speed.
+pub fn Kalman.new(at: f64, spread: f64, speed_spread: f64) -> Kalman {
+    Kalman { at, speed: 0.0, p_at: spread * spread, p_both: 0.0, p_speed: speed_spread * speed_spread }
+}
+
+/// One frame ahead. `jolt` is the standard deviation of the speed's change per frame.
+pub fn Kalman.predict(k: Kalman, jolt: f64) -> Kalman {
+    let q = jolt * jolt
+    Kalman {
+        at: k.at + k.speed, speed: k.speed,
+        p_at: k.p_at + 2.0 * k.p_both + k.p_speed + q / 4.0, p_both: k.p_both + k.p_speed + q / 2.0, p_speed: k.p_speed + q,
+    }
+}
+
+/// Takes in a measurement with standard deviation `spread`.
+pub fn Kalman.update(k: Kalman, seen: f64, spread: f64) -> Kalman {
+    let total = k.p_at + spread * spread
+    if !(total > 0.0) { return k }
+    let (a, b) = (k.p_at / total, k.p_both / total)
+    let off = seen - k.at
+    Kalman { at: k.at + a * off, speed: k.speed + b * off, p_at: (1.0 - a) * k.p_at, p_both: (1.0 - a) * k.p_both, p_speed: k.p_speed - b * k.p_both }
+}
+
+/// Pairs rows with columns so that the pairs' costs add up to the least possible (the Hungarian
+/// method, `rows * rows * columns` steps). Keeps its buffers.
+pub struct Assign { priv up: Vec<f64>, priv vp: Vec<f64>, priv owner: Vec<u64>, priv back: Vec<u64>, priv slack: Vec<f64>, priv done: Vec<bool>, pub column: Vec<Option<u64>> }
+
+pub fn Assign.new() -> Assign { Assign { up: [], vp: [], owner: [], back: [], slack: [], done: [], column: [] } }
+
+/// `cost` is row by row, with no more rows than columns. `column[r]` is then row `r`'s partner.
+pub fn Assign.run(mut s: Assign, cost: [f64], rows: u64, columns: u64) fails { Error } {
+    if rows > columns { fail Error.BadSize }
+    if cost.len() != rows * columns { fail Error.BadBuffer }
+    for c in cost { if !c.is_finite() { fail Error.BadSize } }
+    // Column 0 and row 0 are helpers; the real ones count from 1.
+    s.up.clear()
+    s.vp.clear()
+    s.owner.clear()
+    s.back.clear()
+    s.column.clear()
+    for _ in 0..=rows { s.up.push(0.0) }
+    for _ in 0..=columns {
+        s.vp.push(0.0)
+        s.owner.push(0)
+        s.back.push(0)
+    }
+    for r in 1..rows + 1 {
+        s.slack.clear()
+        s.done.clear()
+        for _ in 0..=columns {
+            s.slack.push(std.f64.INFINITY)
+            s.done.push(false)
+        }
+        s.owner[0] = r
+        let at: u64 = 0
+        loop {
+            s.done[at] = true
+            let row = s.owner[at]
+            let least = std.f64.INFINITY
+            let next: u64 = 0
+            for c in 1..columns + 1 {
+                if s.done[c] { continue }
+                let left = cost[(row - 1) * columns + c - 1] - s.up[row] - s.vp[c]
+                if left < s.slack[c] {
+                    s.slack[c] = left
+                    s.back[c] = at
+                }
+                if s.slack[c] < least {
+                    least = s.slack[c]
+                    next = c
+                }
+            }
+            for c in 0..=columns {
+                if s.done[c] {
+                    s.up[s.owner[c]] += least
+                    s.vp[c] -= least
+                } else { s.slack[c] -= least }
+            }
+            at = next
+            if s.owner[at] == 0 { break }
+        }
+        while at != 0 {
+            let before = s.back[at]
+            s.owner[at] = s.owner[before]
+            at = before
+        }
+    }
+    for _ in 0..rows { s.column.push(.None) }
+    for c in 1..columns + 1 { if s.owner[c] != 0 { s.column[s.owner[c] - 1] = .Some(c - 1) } }
+}
+
+/// One followed object. Its numbers are the box's centre, width and height.
+@derive(Show)
+pub struct Track {
+    pub id: u64, pub class: u32,
+    /// Detections in a row, and frames since the last one.
+    pub hits: u32, pub missed: u32,
+    /// It was seen often enough to be reported.
+    pub sure: bool,
+    priv state: [Kalman; 4],
+}
+
+pub fn Track.box(t: Track) -> Box2 {
+    let (x, y) = (t.state[0].at, t.state[1].at)
+    let w = std.f64.max(t.state[2].at, 0.0) / 2.0
+    let h = std.f64.max(t.state[3].at, 0.0) / 2.0
+    Box2 { x0: (x - w).to_f32(), y0: (y - h).to_f32(), x1: (x + w).to_f32(), y1: (y + h).to_f32() }
+}
+
+/// A box is measured to 5% of its size, may start at any speed up to about its size per frame, and
+/// changes speed by about 2% of its size per frame.
+priv const MEASURED: f64 = 0.05
+priv const START: f64 = 0.5
+priv const JOLT: f64 = 0.02
+
+pub struct Tracker {
+    /// Predictions and detections must overlap at least this much to be paired.
+    pub threshold: f32,
+    /// Detections in a row before a track is reported, and frames it may go unseen.
+    pub min_hits: u32, pub max_missed: u32,
+    pub tracks: Vec<Track>,
+    priv next: u64, priv cost: Vec<f64>, priv pairs: Assign, priv used: Vec<bool>,
+}
+
+pub fn Tracker.new() -> Tracker {
+    Tracker { threshold: 0.3, min_hits: 3, max_missed: 5, tracks: [], next: 1, cost: [], pairs: Assign.new(), used: [] }
+}
+
+priv fn measure(b: Box2) -> [f64; 4] {
+    [(b.x0.to_f64() + b.x1.to_f64()) / 2.0, (b.y0.to_f64() + b.y1.to_f64()) / 2.0, b.x1.to_f64() - b.x0.to_f64(), b.y1.to_f64() - b.y0.to_f64()]
+}
+
+/// The size that errors are measured against: height for up and down, width for the rest.
+priv fn scale(m: [f64; 4], i: u64) -> f64 { std.f64.max(m[2 + i % 2], 1.0) }
+
+/// Takes one frame's detections, after non-maximum suppression. `tracks` then holds every object
+/// being followed; report those that are `sure` and have `missed == 0`. Boxes that are not finite
+/// or are inside out are ignored.
+pub fn Tracker.next(mut t: Tracker, boxes: [Box2], classes: [u32]) fails { Error } {
+    if boxes.len() != classes.len() { fail Error.BadBuffer }
+    for i in 0..t.tracks.len() {
+        let size = [t.tracks[i].state[0].at, t.tracks[i].state[1].at, t.tracks[i].state[2].at, t.tracks[i].state[3].at]
+        for k in 0..4 { t.tracks[i].state[k] = t.tracks[i].state[k].predict(JOLT * scale(size, k)) }
+    }
+    let rows = std.num.min(t.tracks.len(), boxes.len())
+    let columns = std.num.max(t.tracks.len(), boxes.len())
+    let by_track = t.tracks.len() <= boxes.len()
+    t.cost.clear()
+    for r in 0..rows {
+        for c in 0..columns {
+            let (i, j) = if by_track { (r, c) } else { (c, r) }
+            let o = if t.tracks[i].class == classes[j] && good(boxes[j]) { iou(t.tracks[i].box(), boxes[j]) } else { 0.0 }
+            t.cost.push(if o >= t.threshold { -o.to_f64() } else { 0.0 })
+        }
+    }
+    t.pairs.run(t.cost, rows, columns)?
+    t.used.clear()
+    for _ in boxes { t.used.push(false) }
+    for track in mut t.tracks { track.missed += 1 }
+    for r in 0..rows {
+        let .Some(c) = t.pairs.column[r] else { continue }
+        if t.cost[r * columns + c] >= 0.0 { continue }
+        let (i, j) = if by_track { (r, c) } else { (c, r) }
+        let m = measure(boxes[j])
+        for k in 0..4 { t.tracks[i].state[k] = t.tracks[i].state[k].update(m[k], MEASURED * scale(m, k)) }
+        t.tracks[i].hits = if t.tracks[i].missed > 1 { 1 } else { t.tracks[i].hits + 1 }
+        t.tracks[i].missed = 0
+        if t.tracks[i].hits >= t.min_hits { t.tracks[i].sure = true }
+        t.used[j] = true
+    }
+    // A track not yet sure is dropped at its first miss.
+    let kept: u64 = 0
+    for i in 0..t.tracks.len() {
+        let stay = t.tracks[i].missed == 0 || (t.tracks[i].sure && t.tracks[i].missed <= t.max_missed)
+        if stay {
+            if kept != i { std.slice.swap(mut t.tracks, kept, i) }
+            kept += 1
+        }
+    }
+    t.tracks.truncate(kept)
+    for j in 0..boxes.len() {
+        if t.used[j] || !good(boxes[j]) { continue }
+        let m = measure(boxes[j])
+        let state = [Kalman.new(0.0, 0.0, 0.0); 4]
+        for k in 0..4 { state[k] = Kalman.new(m[k], MEASURED * scale(m, k), START * scale(m, k)) }
+        t.tracks.push(Track { id: t.next, class: classes[j], hits: 1, missed: 0, sure: t.min_hits <= 1, state })
+        t.next += 1
+    }
+}
+
+priv fn good(b: Box2) -> bool {
+    b.x0.is_finite() && b.y0.is_finite() && b.x1.is_finite() && b.y1.is_finite() && b.x1 >= b.x0 && b.y1 >= b.y0
+}

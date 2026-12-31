@@ -151,3 +151,113 @@ pub fn p_frame_allocs(a: [u8], b: [u8], rounds: u32, mut out: [f64]) -> i32 {
     }
     if r is .Ok(_) { 1 } else { -1 }
 }
+
+priv fn box_at(b: [f32], i: u64) -> vein.cv.Box2 { vein.cv.Box2 { x0: b[4 * i], y0: b[4 * i + 1], x1: b[4 * i + 2], y1: b[4 * i + 3] } }
+
+priv fn boxes_of(b: [f32]) -> Vec<vein.cv.Box2> {
+    let out: Vec<vein.cv.Box2> = []
+    for i in 0..b.len() / 4 { out.push(box_at(b, i)) }
+    out
+}
+
+@export("probe_overlap")
+pub fn p_overlap(a: [f32], b: [f32], kind: u32, mut out: [f32]) -> i32 {
+    let kinds: [vein.cv.Overlap; 4] = [.Iou, .Giou, .Diou, .Ciou]
+    for i in 0..out.len() { out[i] = vein.cv.overlap(box_at(a, i), box_at(b, i), kinds[kind.to_u64()]) }
+    1
+}
+
+/// Class-aware NMS when `sigma` is negative, otherwise Soft-NMS: Gaussian, or linear if it is 0.
+@export("probe_suppress")
+pub fn p_suppress(b: [f32], mut scores: [f32], classes: [u32], threshold: f32, sigma: f32, lowest: f32, mut keep: [u64]) -> i64 {
+    let boxes = boxes_of(b)
+    let order: Vec<u64> = []
+    let kept: Vec<u64> = []
+    let r: Result<(), vein.cv.Error> = try {
+        if sigma < 0.0 { vein.cv.nms_by_class(boxes, scores, classes, threshold, mut order, mut kept)? }
+        else { vein.cv.soft_nms(boxes, mut scores, if sigma > 0.0 { .Gaussian { sigma } } else { .Linear { threshold } }, lowest, mut kept)? }
+    }
+    if r is .Err(_) { return -1 }
+    for i in 0..kept.len() { keep[i] = kept[i] }
+    kept.len().to_i64()
+}
+
+/// Writes six values per detection: box, score, class.
+@export("probe_decode")
+pub fn p_decode(sides: [f32], logits: [f32], w: u32, h: u32, stride: f32, bins: u32, lowest: f32, mut out: [f32]) -> i64 {
+    let f = vein.cv.Found.new()
+    let r: Result<(), vein.cv.Error> = try { f.decode(sides, logits, w.to_u64(), h.to_u64(), stride, bins.to_u64(), lowest)? }
+    if r is .Err(_) { return -1 }
+    for i in 0..f.boxes.len() {
+        let b = f.boxes[i]
+        let row = [b.x0, b.y0, b.x1, b.y1, f.scores[i], f.classes[i].to_f32()]
+        for k in 0..6 { out[i * 6 + k] = row[k] }
+    }
+    f.boxes.len().to_i64()
+}
+
+/// Truths are rows of image, class, x, y, w, h, area, crowd; guesses of image, class, x, y, w, h, score.
+@export("probe_score")
+pub fn p_score(truths: [f64], guesses: [f64], mut out: [f64]) -> i32 {
+    let ts: Vec<vein.cv.Truth> = []
+    let gs: Vec<vein.cv.Guess> = []
+    for i in 0..truths.len() / 8 {
+        let v = truths[i * 8..i * 8 + 8]
+        ts.push(vein.cv.Truth { image: v[0].to_u32(), class: v[1].to_u32(), x: v[2], y: v[3], w: v[4], h: v[5], area: v[6], crowd: v[7] != 0.0 })
+    }
+    for i in 0..guesses.len() / 7 {
+        let v = guesses[i * 7..i * 7 + 7]
+        gs.push(vein.cv.Guess { image: v[0].to_u32(), class: v[1].to_u32(), x: v[2], y: v[3], w: v[4], h: v[5], score: v[6] })
+    }
+    let s = vein.cv.score_detections(ts, gs)
+    let all = [s.ap, s.ap50, s.ap75, s.ap_small, s.ap_medium, s.ap_large, s.ar1, s.ar10, s.ar100, s.ar_small, s.ar_medium, s.ar_large]
+    for i in 0..12 { out[i] = all[i] }
+    1
+}
+
+/// Steps one filter through `seen` (NaN: nothing seen) and writes five values per step.
+@export("probe_kalman")
+pub fn p_kalman(seen: [f64], start: f64, spread: f64, speed_spread: f64, jolt: f64, mut out: [f64]) -> i32 {
+    let k = vein.cv.Kalman.new(start, spread, speed_spread)
+    for i in 0..seen.len() {
+        k = k.predict(jolt)
+        if seen[i] == seen[i] { k = k.update(seen[i], spread) }
+        let row = [k.at, k.speed, k.p_at, k.p_both, k.p_speed]
+        for j in 0..5 { out[i * 5 + j] = row[j] }
+    }
+    1
+}
+
+@export("probe_assign")
+pub fn p_assign(cost: [f64], rows: u32, columns: u32, mut out: [u64]) -> i32 {
+    let a = vein.cv.Assign.new()
+    let r: Result<(), vein.cv.Error> = try { a.run(cost, rows.to_u64(), columns.to_u64())? }
+    if r is .Err(_) { return -1 }
+    for i in 0..a.column.len() { out[i] = a.column[i] ?? 9999 }
+    1
+}
+
+/// Follows `counts[f]` boxes per frame. Writes frame, id, box for every sure, visible track.
+@export("probe_track")
+pub fn p_track(boxes: [f32], counts: [u32], mut out: [f64]) -> i64 {
+    let t = vein.cv.Tracker.new()
+    let all = boxes_of(boxes)
+    let classes: Vec<u32> = []
+    for _ in all { classes.push(0) }
+    let at: u64 = 0
+    let rows: u64 = 0
+    for f in 0..counts.len() {
+        let n = counts[f].to_u64()
+        let r: Result<(), vein.cv.Error> = try { t.next(all[at..at + n], classes[at..at + n])? }
+        if r is .Err(_) { return -1 }
+        at += n
+        for k in 0..t.tracks.len() {
+            if !t.tracks[k].sure || t.tracks[k].missed > 0 { continue }
+            let b = t.tracks[k].box()
+            let row = [f.to_f64(), t.tracks[k].id.to_f64(), b.x0.to_f64(), b.y0.to_f64(), b.x1.to_f64(), b.y1.to_f64()]
+            for j in 0..6 { out[rows * 6 + j] = row[j] }
+            rows += 1
+        }
+    }
+    rows.to_i64()
+}

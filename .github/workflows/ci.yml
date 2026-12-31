@@ -29,7 +29,7 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y clang lld
           pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
-          pip install numpy safetensors pillow opencv-python-headless pytest
+          pip install numpy safetensors pillow==13.0.0 opencv-python-headless==5.1.0.95 pycocotools pytest
       - run: python tools/check_licenses.py
       - run: blood check
       - run: blood test

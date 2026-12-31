@@ -21,14 +21,159 @@ pub fn iou(a: Box2, b: Box2) -> f32 {
 /// score that is not a number are dropped.
 pub fn nms(boxes: [Box2], scores: [f32], threshold: f32, mut order: Vec<u64>, mut keep: Vec<u64>) fails { Error } {
     if boxes.len() != scores.len() { fail Error.BadBuffer }
-    order.clear()
+    by_score(scores, mut order)
     keep.clear()
-    for i in 0..boxes.len() { if scores[i] == scores[i] { order.push(i) } }
-    std.slice.sort_by(mut order, { (a: u64, b: u64) -> Ordering =>
-        if scores[a] > scores[b] { .Less } else if scores[a] < scores[b] { .Greater } else { a.cmp(b) }
-    })
     for i in order {
         let clear = for k in keep { if iou(boxes[i], boxes[k]) > threshold { break false } } else { true }
         if clear { keep.push(i) }
     }
+}
+
+/// Fills `order` with the indices of `scores`, best first; scores that are not numbers are left out.
+priv fn by_score(scores: [f32], mut order: Vec<u64>) {
+    order.clear()
+    for i in 0..scores.len() { if scores[i] == scores[i] { order.push(i) } }
+    std.slice.sort_unstable_by(mut order, { (a: u64, b: u64) -> Ordering =>
+        if scores[a] > scores[b] { .Less } else if scores[a] < scores[b] { .Greater } else { a.cmp(b) }
+    })
+}
+
+/// Which measure of overlap `overlap` returns. All equal IoU for boxes in the same place; the
+/// others also tell apart boxes that don't touch. (Rezatofighi et al. 2019; Zheng et al. 2020.)
+@derive(Copy, Eq, Show)
+pub enum Overlap { Iou, Giou, Diou, Ciou }
+
+/// Overlap of two boxes, from 1 (the same) down to -1, or below for `.Ciou`.
+pub fn overlap(a: Box2, b: Box2, kind: Overlap) -> f32 {
+    let plain = iou(a, b)
+    if kind == .Iou { return plain }
+    let w = std.f32.max(a.x1, b.x1) - std.f32.min(a.x0, b.x0)
+    let h = std.f32.max(a.y1, b.y1) - std.f32.min(a.y0, b.y0)
+    if kind == .Giou {
+        let both = std.f32.max(0.0, std.f32.min(a.x1, b.x1) - std.f32.max(a.x0, b.x0)) *
+            std.f32.max(0.0, std.f32.min(a.y1, b.y1) - std.f32.max(a.y0, b.y0))
+        let around = w * h
+        return if around > 0.0 { plain - (around - (a.area() + b.area() - both)) / around } else { plain }
+    }
+    let tiny: f32 = 1.0e-7
+    let dx = (a.x0 + a.x1 - b.x0 - b.x1) / 2.0
+    let dy = (a.y0 + a.y1 - b.y0 - b.y1) / 2.0
+    let far = plain - (dx * dx + dy * dy) / (w * w + h * h + tiny)
+    if kind == .Diou { return far }
+    let turn = slope(a) - slope(b)
+    let v = 4.0 / (std.f32.PI * std.f32.PI) * turn * turn
+    far - v * v / (1.0 - plain + v + tiny)
+}
+
+/// The angle whose tangent is width over height; a box without height counts as flat.
+priv fn slope(b: Box2) -> f32 {
+    let w = b.x1 - b.x0
+    let h = b.y1 - b.y0
+    if h > 0.0 { std.f32.atan(w / h) } else { std.f32.PI / 2.0 }
+}
+
+/// Non-maximum suppression in which only boxes of the same class suppress each other.
+pub fn nms_by_class(boxes: [Box2], scores: [f32], classes: [u32], threshold: f32, mut order: Vec<u64>, mut keep: Vec<u64>) fails { Error } {
+    if boxes.len() != scores.len() || boxes.len() != classes.len() { fail Error.BadBuffer }
+    by_score(scores, mut order)
+    keep.clear()
+    for i in order {
+        let clear = for k in keep {
+            if classes[i] == classes[k] && iou(boxes[i], boxes[k]) > threshold { break false }
+        } else { true }
+        if clear { keep.push(i) }
+    }
+}
+
+/// How Soft-NMS lowers the score of a box that overlaps a better one. (Bodla et al. 2017.)
+@derive(Copy, Show)
+pub enum Soften { Linear { threshold: f32 }, Gaussian { sigma: f32 } }
+
+/// Soft-NMS. Lowers `scores` in place and writes to `keep`, best first, the boxes whose score is
+/// at least `lowest` when their turn comes.
+pub fn soft_nms(boxes: [Box2], mut scores: [f32], how: Soften, lowest: f32, mut keep: Vec<u64>) fails { Error } {
+    if boxes.len() != scores.len() { fail Error.BadBuffer }
+    if how is .Gaussian { sigma } && !(sigma > 0.0) { fail Error.BadSize }
+    keep.clear()
+    for i in 0..boxes.len() { if scores[i] >= lowest { keep.push(i) } }
+    // `keep[..done]` is final; the rest are candidates.
+    let done: u64 = 0
+    while done < keep.len() {
+        let best = done
+        for j in done + 1..keep.len() {
+            let (a, b) = (scores[keep[j]], scores[keep[best]])
+            if a > b || (a == b && keep[j] < keep[best]) { best = j }
+        }
+        let chosen = keep[best]
+        keep[best] = keep[done]
+        keep[done] = chosen
+        done += 1
+        let j = done
+        while j < keep.len() {
+            let k = keep[j]
+            let o = iou(boxes[chosen], boxes[k])
+            scores[k] *= match how {
+                .Linear { threshold } => if o > threshold { 1.0 - o } else { 1.0 },
+                .Gaussian { sigma } => std.f32.exp(-(o * o) / sigma),
+            }
+            if scores[k] >= lowest { j += 1 } else {
+                keep[j] = keep[keep.len() - 1]
+                keep.truncate(keep.len() - 1)
+            }
+        }
+    }
+}
+
+/// Detections found so far: one box, score and class each.
+pub struct Found { pub boxes: Vec<Box2>, pub scores: Vec<f32>, pub classes: Vec<u32> }
+
+pub fn Found.new() -> Found { Found { boxes: [], scores: [], classes: [] } }
+
+pub fn Found.clear(mut f: Found) {
+    f.boxes.clear()
+    f.scores.clear()
+    f.classes.clear()
+}
+
+/// Adds the detections of one anchor-free output map of `h` x `w` cells, `stride` pixels apart.
+///
+/// `sides` holds, for every cell, the distances from its centre to the left, top, right and bottom
+/// of the box, in strides. With `bins` over 1 each distance is a softmax over `0..bins` instead,
+/// and its mean counts (Li et al. 2020). `logits` holds one value per class, before the sigmoid.
+/// Each cell gives its best class, if that scores over `lowest`.
+pub fn Found.decode(mut f: Found, sides: [f32], logits: [f32], w: u64, h: u64, stride: f32, bins: u64, lowest: f32) fails { Error } {
+    let cells = w * h
+    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE || bins == 0 || bins > 256 || logits.len() == 0 { fail Error.BadSize }
+    if sides.len() != cells * 4 * bins || logits.len() % cells != 0 { fail Error.BadBuffer }
+    let classes = logits.len() / cells
+    for i in 0..cells {
+        let best = i * classes
+        for k in best + 1..(i + 1) * classes { if logits[k] > logits[best] { best = k } }
+        let score = 1.0 / (1.0 + std.f32.exp(-logits[best]))
+        if !(score > lowest) { continue }
+        let d = [0.0f64; 4]
+        for s in 0..4 {
+            let v = sides[(i * 4 + s) * bins..(i * 4 + s + 1) * bins]
+            d[s] = stride.to_f64() * (if bins == 1 { v[0].to_f64() } else { mean_bin(v) })
+        }
+        let x = ((i % w).to_f64() + 0.5) * stride.to_f64()
+        let y = ((i / w).to_f64() + 0.5) * stride.to_f64()
+        f.boxes.push(Box2 { x0: (x - d[0]).to_f32(), y0: (y - d[1]).to_f32(), x1: (x + d[2]).to_f32(), y1: (y + d[3]).to_f32() })
+        f.scores.push(score)
+        f.classes.push((best - i * classes).to_u32())
+    }
+}
+
+/// Works in `f64`: a stride multiplies the error, and pixels must stay within 1e-5.
+priv fn mean_bin(v: [f32]) -> f64 {
+    let top = v[0]
+    for x in v { top = std.f32.max(top, x) }
+    let sum: f64 = 0.0
+    let mean: f64 = 0.0
+    for i in 0..v.len() {
+        let p = std.f64.exp(v[i].to_f64() - top.to_f64())
+        sum += p
+        mean += p * i.to_f64()
+    }
+    mean / sum
 }

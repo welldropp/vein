@@ -1,0 +1,173 @@
+/// Mean average precision as COCO defines it, equal to `pycocotools`.
+namespace vein.cv
+
+/// A true object. `crowd` marks a group: detections inside it are neither right nor wrong. `area`
+/// is the object's own area, which decides whether it is small, medium or large.
+@derive(Copy, Show)
+pub struct Truth { pub image: u32, pub class: u32, pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub area: f64, pub crowd: bool }
+
+@derive(Copy, Show)
+pub struct Guess { pub image: u32, pub class: u32, pub x: f64, pub y: f64, pub w: f64, pub h: f64, pub score: f64 }
+
+/// Each number is from 0 to 1, or -1 when there was nothing to find.
+@derive(Show)
+pub struct Score {
+    /// Average precision: over IoU 0.50 to 0.95, at 0.50, at 0.75, and by object size.
+    pub ap: f64, pub ap50: f64, pub ap75: f64, pub ap_small: f64, pub ap_medium: f64, pub ap_large: f64,
+    /// Average recall with at most 1, 10 and 100 detections per image, and by object size.
+    pub ar1: f64, pub ar10: f64, pub ar100: f64, pub ar_small: f64, pub ar_medium: f64, pub ar_large: f64,
+}
+
+priv const LEVELS: u64 = 10
+priv const MOST: u64 = 100
+
+/// How one image and class went, for one range of areas. `hit` and `skip` have a row per level.
+priv struct Sheet { scores: Vec<f64>, hit: Vec<bool>, skip: Vec<bool>, wanted: u64 }
+
+priv fn level(i: u64) -> f64 { if i == LEVELS - 1 { 0.95 } else { i.to_f64() * ((0.95 - 0.5) / 9.0) + 0.5 } }
+
+priv fn cover(d: Guess, t: Truth) -> f64 {
+    let w = std.f64.min(d.x + d.w, t.x + t.w) - std.f64.max(d.x, t.x)
+    let h = std.f64.min(d.y + d.h, t.y + t.h) - std.f64.max(d.y, t.y)
+    if !(w > 0.0 && h > 0.0) { return 0.0 }
+    let both = w * h
+    both / (if t.crowd { d.w * d.h } else { d.w * d.h + t.w * t.h - both })
+}
+
+priv fn outside(t: Truth, low: f64, high: f64) -> bool { t.crowd || t.area < low || t.area > high }
+
+/// `guesses` are sorted best first and belong to the same image and class as `truths`.
+priv fn grade(truths: [Truth], guesses: [Guess], low: f64, high: f64) -> Sheet {
+    // Objects that count come first, so a detection prefers them.
+    let order: Vec<u64> = []
+    for i in 0..truths.len() { if !outside(truths[i], low, high) { order.push(i) } }
+    let wanted = order.len()
+    for i in 0..truths.len() { if outside(truths[i], low, high) { order.push(i) } }
+    let n = std.num.min(guesses.len(), MOST)
+    let out = Sheet { scores: [], hit: [], skip: [], wanted }
+    let covers: Vec<f64> = []
+    for d in 0..n {
+        out.scores.push(guesses[d].score)
+        for i in order { covers.push(cover(guesses[d], truths[i])) }
+    }
+    let taken: Vec<bool> = []
+    for l in 0..LEVELS {
+        taken.clear()
+        for _ in order { taken.push(false) }
+        for d in 0..n {
+            let bar = std.f64.min(level(l), 1.0 - 1.0e-10)
+            let found: Option<u64> = .None
+            for g in 0..order.len() {
+                if taken[g] && !truths[order[g]].crowd { continue }
+                if found is .Some(m) && m < wanted && g >= wanted { break }
+                if covers[d * order.len() + g] < bar { continue }
+                bar = covers[d * order.len() + g]
+                found = .Some(g)
+            }
+            if found is .Some(m) {
+                taken[m] = true
+                out.hit.push(true)
+                out.skip.push(m >= wanted)
+            } else {
+                let area = guesses[d].w * guesses[d].h
+                out.hit.push(false)
+                out.skip.push(area < low || area > high)
+            }
+        }
+    }
+    out
+}
+
+/// Average precision and recall of one class at one level, over all images.
+priv fn curve(sheets: [Sheet], l: u64, most: u64) -> Option<(f64, f64)> {
+    let wanted: u64 = 0
+    let all: Vec<(f64, bool, bool)> = []
+    for s in sheets {
+        wanted += s.wanted
+        let n = s.scores.len()
+        for d in 0..std.num.min(n, most) { all.push((s.scores[d], s.hit[l * n + d], s.skip[l * n + d])) }
+    }
+    if wanted == 0 { return .None }
+    // Stable: equal scores stay in image order.
+    std.slice.sort_by(mut all, { (a: (f64, bool, bool), b: (f64, bool, bool)) -> Ordering =>
+        if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal }
+    })
+    let right: f64 = 0.0
+    let wrong: f64 = 0.0
+    let recall: Vec<f64> = []
+    let precision: Vec<f64> = []
+    for (_, hit, skip) in all {
+        if !skip { if hit { right += 1.0 } else { wrong += 1.0 } }
+        recall.push(right / wanted.to_f64())
+        precision.push(right / (right + wrong + 2.220446049250313e-16))
+    }
+    for i in 1..precision.len() {
+        let at = precision.len() - 1 - i
+        if precision[at] < precision[at + 1] { precision[at] = precision[at + 1] }
+    }
+    let sum: f64 = 0.0
+    let at: u64 = 0
+    for r in 0u64..=100 {
+        while at < recall.len() && recall[at] < r.to_f64() * 0.01 { at += 1 }
+        if at < recall.len() { sum += precision[at] }
+    }
+    .Some((sum / 101.0, right / wanted.to_f64()))
+}
+
+/// Scores detections against the truth. Images and classes are any numbers; detections of a class
+/// or image without a true object count as wrong where the class occurs at all.
+pub fn score_detections(truths: [Truth], guesses: [Guess]) -> Score {
+    let ts: Vec<Truth> = truths.to_vec()
+    let gs: Vec<Guess> = []
+    for g in guesses { if g.score == g.score { gs.push(g) } }
+    std.slice.sort_by(mut ts, { (a: Truth, b: Truth) -> Ordering =>
+        if a.class != b.class { a.class.cmp(b.class) } else { a.image.cmp(b.image) }
+    })
+    std.slice.sort_by(mut gs, { (a: Guess, b: Guess) -> Ordering =>
+        if a.class != b.class { a.class.cmp(b.class) } else if a.image != b.image { a.image.cmp(b.image) }
+        else if a.score > b.score { .Less } else if a.score < b.score { .Greater } else { .Equal }
+    })
+    // Sums and counts: [area range][0 all levels, 1 at 0.50, 2 at 0.75], then recall by limit.
+    let ap = [(0.0f64, 0.0f64); 12]
+    let ar = [(0.0f64, 0.0f64); 6]
+    let ranges = [(0.0f64, 1.0e10f64), (0.0, 1024.0), (1024.0, 9216.0), (9216.0, 1.0e10)]
+    let (t, g): (u64, u64) = (0, 0)
+    while t < ts.len() {
+        let class = ts[t].class
+        while g < gs.len() && gs[g].class < class { g += 1 }
+        let (t_end, g_end) = (t, g)
+        while t_end < ts.len() && ts[t_end].class == class { t_end += 1 }
+        while g_end < gs.len() && gs[g_end].class == class { g_end += 1 }
+        for r in 0..4 {
+            let sheets: Vec<Sheet> = []
+            let (i, j) = (t, g)
+            while i < t_end || j < g_end {
+                let im = if j == g_end || (i < t_end && ts[i].image < gs[j].image) { ts[i].image } else { gs[j].image }
+                let (a, b) = (i, j)
+                while i < t_end && ts[i].image == im { i += 1 }
+                while j < g_end && gs[j].image == im { j += 1 }
+                sheets.push(grade(ts[a..i], gs[b..j], ranges[r].0, ranges[r].1))
+            }
+            for l in 0..LEVELS {
+                let .Some((p, found)) = curve(sheets, l, MOST) else { continue }
+                ap[r * 3] = (ap[r * 3].0 + p, ap[r * 3].1 + 1.0)
+                if l == 0 { ap[r * 3 + 1] = (ap[r * 3 + 1].0 + p, ap[r * 3 + 1].1 + 1.0) }
+                if l == 5 { ap[r * 3 + 2] = (ap[r * 3 + 2].0 + p, ap[r * 3 + 2].1 + 1.0) }
+                let slot = if r == 0 { 2 } else { r + 2 }
+                ar[slot] = (ar[slot].0 + found, ar[slot].1 + 1.0)
+                if r > 0 { continue }
+                for (k, most) in [(0u64, 1u64), (1, 10)] {
+                    if curve(sheets, l, most) is .Some((_, few)) { ar[k] = (ar[k].0 + few, ar[k].1 + 1.0) }
+                }
+            }
+        }
+        t = t_end
+        g = g_end
+    }
+    Score {
+        ap: ratio(ap[0]), ap50: ratio(ap[1]), ap75: ratio(ap[2]), ap_small: ratio(ap[3]), ap_medium: ratio(ap[6]), ap_large: ratio(ap[9]),
+        ar1: ratio(ar[0]), ar10: ratio(ar[1]), ar100: ratio(ar[2]), ar_small: ratio(ar[3]), ar_medium: ratio(ar[4]), ar_large: ratio(ar[5]),
+    }
+}
+
+priv fn ratio(x: (f64, f64)) -> f64 { if x.1 > 0.0 { x.0 / x.1 } else { -1.0 } }
