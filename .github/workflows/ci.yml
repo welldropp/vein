@@ -1,0 +1,35 @@
+name: ci
+on:
+  push:
+    branches: [main]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      BLOOD_VERSION: 0.0.28
+      BLOOD_SHA256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - name: Install Blood
+        run: |
+          f=blood-$BLOOD_VERSION-linux-x86_64.tar.gz
+          curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$f"
+          echo "$BLOOD_SHA256  $f" | sha256sum -c
+          mkdir -p "$HOME/blood" && tar xzf "$f" -C "$HOME/blood"
+          dirname "$(find "$HOME/blood" -name blood -type f | head -1)" >> "$GITHUB_PATH"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install test tools
+        run: |
+          sudo apt-get update && sudo apt-get install -y clang lld
+          pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+          pip install numpy safetensors pillow opencv-python-headless pytest
+      - run: blood check
+      - run: blood test
+      - run: python -m pytest tests/python

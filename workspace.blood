@@ -1,4 +1,4 @@
 Workspace {
     toolchain: "0.0.28"
-    members: ["app", "image", "jpg", "core", "io", "sdk/cabi", "sdk/native", "sdk/wasm"]
+    members: ["app", "image", "jpg", "core", "io", "cv", "engine/heme", "third_party/heme/heme", "sdk/cabi", "sdk/native", "sdk/wasm", "tools/probe"]
 }

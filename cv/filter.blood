@@ -1,0 +1,115 @@
+/// Filters whose results equal OpenCV's byte for byte. Borders mirror without repeating the edge
+/// pixel (`BORDER_REFLECT_101`), OpenCV's default.
+namespace hema.cv
+
+/// Mirrors an index that is at most two steps outside `0..n`.
+@inline
+@overflow(wrap)
+priv fn mirror(i: i64, n: i64) -> u64 {
+    if n == 1 { return 0 }
+    let at = i
+    while at < 0 || at >= n { at = if at < 0 { -at } else { 2 * n - 2 - at } }
+    at.to_u64()
+}
+
+/// RGB or RGBA to grey: `cvtColor` with `COLOR_RGB2GRAY`.
+@overflow(wrap)
+pub fn gray(src: [u8], w: u64, h: u64, c: u64, mut out: Frame) fails { Error } {
+    if c != 3 && c != 4 { fail Error.BadSize }
+    out.fit(w, h, 1)?
+    if src.len() != w * h * c { fail Error.BadBuffer }
+    let dst = out.data.view_of_mut()
+    for i in 0..w * h {
+        let p = i * c
+        let sum = src[p].to_u32() * 9798 + src[p + 1].to_u32() * 19235 + src[p + 2].to_u32() * 3735
+        dst[i] = ((sum + 16384) >> 15).to_u8()
+    }
+}
+
+/// 5x5 Gaussian blur of one channel: `GaussianBlur` with a 5x5 kernel and sigma 0.
+/// `rows` is scratch space the caller keeps between frames.
+@overflow(wrap)
+pub fn blur5(src: Frame, mut rows: Vec<u16>, mut out: Frame) fails { Error } {
+    if src.c != 1 { fail Error.BadSize }
+    let w = src.w
+    let h = src.h
+    out.fit(w, h, 1)?
+    while rows.len() < w * h { rows.push(0) }
+    let s: [u8] = src.data.view_of()
+    let mid = rows.view_of_mut()
+    for y in 0..h {
+        let line = s[y * w..y * w + w]
+        let to = y * w
+        for x in 0..w {
+            if x >= 2 && x + 2 < w { continue }
+            let i = x.to_i64()
+            let n = w.to_i64()
+            let a = line[mirror(i - 2, n)].to_u16() + line[mirror(i + 2, n)].to_u16()
+            let b = line[mirror(i - 1, n)].to_u16() + line[mirror(i + 1, n)].to_u16()
+            mid[to + x] = a + 4 * b + 6 * line[x].to_u16()
+        }
+        if w > 4 {
+            for x in 2..w - 2 {
+                mid[to + x] = line[x - 2].to_u16() + line[x + 2].to_u16()
+                    + 4 * (line[x - 1].to_u16() + line[x + 1].to_u16()) + 6 * line[x].to_u16()
+            }
+        }
+    }
+    let m: [u16] = rows.view_of()
+    let dst = out.data.view_of_mut()
+    let n = h.to_i64()
+    for y in 0..h {
+        let i = y.to_i64()
+        let r0 = m[mirror(i - 2, n) * w..mirror(i - 2, n) * w + w]
+        let r1 = m[mirror(i - 1, n) * w..mirror(i - 1, n) * w + w]
+        let r2 = m[y * w..y * w + w]
+        let r3 = m[mirror(i + 1, n) * w..mirror(i + 1, n) * w + w]
+        let r4 = m[mirror(i + 2, n) * w..mirror(i + 2, n) * w + w]
+        for x in 0..w {
+            let sum = r0[x].to_u32() + r4[x].to_u32() + 4 * (r1[x].to_u32() + r3[x].to_u32()) + 6 * r2[x].to_u32()
+            dst[y * w + x] = ((sum + 128) >> 8).to_u8()
+        }
+    }
+}
+
+/// 3x3 Sobel edge strength `min(255, |dx| + |dy|)` of one channel.
+@overflow(wrap)
+pub fn sobel(src: Frame, mut out: Frame) fails { Error } {
+    if src.c != 1 { fail Error.BadSize }
+    let w = src.w
+    let h = src.h
+    out.fit(w, h, 1)?
+    let s: [u8] = src.data.view_of()
+    let dst = out.data.view_of_mut()
+    for y in 0..h {
+        let up = mirror(y.to_i64() - 1, h.to_i64()) * w
+        let down = mirror(y.to_i64() + 1, h.to_i64()) * w
+        let a = s[up..up + w]
+        let b = s[y * w..y * w + w]
+        let d = s[down..down + w]
+        for x in 0..w {
+            let l = if x > 0 { x - 1 } else { mirror(-1, w.to_i64()) }
+            let r = if x + 1 < w { x + 1 } else { mirror(w.to_i64(), w.to_i64()) }
+            let tl = a[l].to_i32()
+            let tr = a[r].to_i32()
+            let bl = d[l].to_i32()
+            let br = d[r].to_i32()
+            let dx = tr - tl + 2 * (b[r].to_i32() - b[l].to_i32()) + br - bl
+            let dy = bl - tl + 2 * (d[x].to_i32() - a[x].to_i32()) + br - tr
+            let sum = (if dx < 0 { -dx } else { dx }) + (if dy < 0 { -dy } else { dy })
+            dst[y * w + x] = if sum > 255 { 255 } else { sum.to_u8() }
+        }
+    }
+}
+
+/// Grey, blur, edges, with every buffer kept between frames.
+pub struct Edges { priv gray: Frame, priv blur: Frame, priv rows: Vec<u16>, pub out: Frame }
+
+pub fn Edges.new() -> Edges { Edges { gray: Frame.new(), blur: Frame.new(), rows: [], out: Frame.new() } }
+
+/// Processes one frame into `out`. Allocates only when a frame is larger than any before it.
+pub fn Edges.run(mut e: Edges, src: [u8], w: u64, h: u64, c: u64) fails { Error } {
+    gray(src, w, h, c, mut e.gray)?
+    blur5(e.gray, mut e.rows, mut e.blur)?
+    sobel(e.blur, mut e.out)?
+}

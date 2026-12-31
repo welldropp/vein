@@ -1,0 +1,45 @@
+/// The two libraries share a memory layout (NHWC images, `[k, k, in, out]` kernels), so weights
+/// loaded by `hema.Sequential.load` are used as they are.
+namespace hema.heme
+
+/// A network compiled for one batch size. Heme graphs have fixed shapes and reuse their buffers.
+pub struct Engine { priv g: heme.Graph, priv x: heme.Node, priv out: heme.Node, priv shape: [u64; 4] }
+
+/// Builds the graph. Returns `None` for a network with custom blocks: those record tape operations,
+/// so run them with `hema.Sequential.predict`.
+pub fn Engine.new(net: hema.Sequential, n: u64) -> Option<Engine> fails { heme.Error } {
+    let g = heme.Graph.new()
+    let shape: [u64; 4] = [n, net.input.h, net.input.w, net.input.c]
+    let x = g.data(heme.Tensor.zeros(shape)?)
+    let at = x
+    for layer in net.layers {
+        match layer {
+            .Conv2d { k, w, b } => {
+                let s = net.shapes[w]
+                let kernel = g.parameter(heme.Tensor.new([k, k, s.w / (k * k), s.c], net.params[w])?)
+                let bias = g.parameter(heme.Tensor.new([s.c], net.params[b])?)
+                let y = g.conv2d(at, kernel, 1, k / 2)?
+                at = g.add(y, bias)?
+            }
+            .Relu => { at = g.relu(at)? }
+            .MaxPool2 => { at = g.max_pool2d(at, heme.Window { height: 2, width: 2, stride: 2 })? }
+            .Linear { w, b } => {
+                let s = net.shapes[w]
+                let weight = g.parameter(heme.Tensor.new([s.w, s.c], net.params[w])?)
+                let bias = g.parameter(heme.Tensor.new([s.c], net.params[b])?)
+                let flat = g.reshape(at, [n, s.w])?
+                let y = g.matmul(flat, weight)?
+                at = g.add(y, bias)?
+            }
+            .Custom { .. } => { return .None }
+        }
+    }
+    .Some(Engine { g: move g, x, out: at, shape })
+}
+
+/// Runs one batch of exactly the size given to `new`.
+pub fn Engine.run(mut e: Engine, move x: Vec<f32>) -> Vec<f32> needs { std.tasks.Tasks } fails { heme.Error } {
+    e.g.assign(e.x, heme.Tensor.from_vec(e.shape, move x)?)?
+    e.g.forward_parallel()?
+    e.g.read(e.out)?.data().to_vec()
+}

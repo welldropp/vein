@@ -1,0 +1,50 @@
+namespace hema.cv
+
+priv fn picture(w: u64, h: u64, seed: u64) -> Vec<u8> {
+    let rng = std.rand.seeded(seed)
+    let out: Vec<u8> = []
+    for _ in 0..w * h * 3 { out.push((rng.next() & 255).to_u8()) }
+    out
+}
+
+test "steady video work allocates nothing" {
+    let big = picture(97, 61, 1)
+    let small = picture(40, 30, 2)
+    let e = Edges.new()
+    e.run(big, 97, 61, 3)?
+    let before = std.perf.heap_allocs()
+    for _ in 0..50 {
+        e.run(big, 97, 61, 3)?
+        e.run(small, 40, 30, 3)?
+    }
+    assert std.perf.heap_allocs() == before
+    assert e.out.data.len() == 1200
+}
+
+test "a reused buffer gives the same answer as a fresh one" {
+    let small = picture(40, 30, 2)
+    let used = Edges.new()
+    used.run(picture(97, 61, 1), 97, 61, 3)?
+    used.run(small, 40, 30, 3)?
+    let fresh = Edges.new()
+    fresh.run(small, 40, 30, 3)?
+    assert used.out.data == fresh.out.data
+}
+
+test "wrong sizes are refused" {
+    let e = Edges.new()
+    assert (try { e.run([1, 2, 3], 2, 1, 3)? }) is .Err(.BadBuffer)
+    assert (try { e.run([], 0, 1, 3)? }) is .Err(.BadSize)
+    assert (try { e.run([1, 2], 1, 1, 2)? }) is .Err(.BadSize)
+    assert (try { e.run([1, 2, 3], MAX_SIDE + 1, 1, 3)? }) is .Err(.BadSize)
+}
+
+test "suppression drops not-a-number scores and empty boxes don't trap" {
+    let b = Box2 { x0: 0.0, y0: 0.0, x1: 4.0, y1: 4.0 }
+    let order: Vec<u64> = []
+    let keep: Vec<u64> = []
+    nms([b, b, b], [0.5, std.f32.NAN, 0.9], 0.5, mut order, mut keep)?
+    assert keep == [2]
+    let none = Box2 { x0: 1.0, y0: 1.0, x1: 1.0, y1: 1.0 }
+    assert iou(none, none) == 0.0
+}

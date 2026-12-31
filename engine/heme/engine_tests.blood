@@ -1,0 +1,41 @@
+namespace hema.heme
+
+priv fn noise(n: u64, seed: u64, scale: f32) -> Vec<f32> {
+    let rng = std.rand.seeded(seed)
+    let out = Vec.with_capacity<f32>(n)
+    for _ in 0..n { out.push(rng.normal_f32() * scale) }
+    out
+}
+
+priv fn shape(w: u64, c: u64) -> hema.Shape { hema.Shape { n: 1, h: 1, w, c } }
+
+test "Heme and the tape give the same answers" {
+    provide { std.tasks.PoolTasks, hema.NoCustom } {
+        let net = hema.Sequential {
+            input: hema.Shape { n: 1, h: 13, w: 18, c: 3 }, output: shape(1, 10),
+            layers: [hema.Layer.Conv2d { k: 5, w: 0, b: 1 }, hema.Layer.Relu, hema.Layer.MaxPool2,
+                hema.Layer.Conv2d { k: 3, w: 2, b: 3 }, hema.Layer.Relu, hema.Layer.Linear { w: 4, b: 5 }],
+            shapes: [shape(75, 8), shape(1, 8), shape(72, 6), shape(1, 6), shape(6 * 9 * 6, 10), shape(1, 10)],
+            params: [noise(600, 1, 0.1), noise(8, 2, 0.1), noise(432, 3, 0.1), noise(6, 4, 0.1), noise(3240, 5, 0.1), noise(10, 6, 0.1)],
+        }
+        let x = noise(4 * 13 * 18 * 3, 7, 1.0)
+        let want = net.predict(4, x.clone())
+        let .Some(e) = Engine.new(net, 4)? else { assert false; return }
+        for _ in 0..2 {
+            let got = e.run(x.clone())?
+            assert got.len() == 40
+            let largest: f32 = 0.0
+            for i in 0..40 {
+                assert (got[i] - want[i]).abs() < 1.0e-5
+                largest = std.f32.max(largest, want[i].abs())
+            }
+            assert largest > 0.1
+        }
+    }
+}
+
+test "custom blocks are left to the tape" {
+    let at = hema.Shape { n: 1, h: 4, w: 4, c: 1 }
+    let net = hema.Sequential { input: at, output: at, layers: [hema.Layer.Custom { id: 1, params: [] }], shapes: [], params: [] }
+    assert Engine.new(net, 1)? is .None
+}

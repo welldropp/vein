@@ -1,0 +1,35 @@
+namespace probe
+
+priv fn copy_f32(values: [f32], mut out: [f32]) { for i in 0..values.len() { out[i] = values[i] } }
+
+/// Runs a model file on one engine `reps` times (0 = core, 1 = Heme). Returns nanoseconds for the
+/// fastest run, or 0 on failure. `input` is NHWC.
+@export("probe_engine_ns")
+pub fn p_engine(file: [u8], input: [f32], n: u32, engine: u32, reps: u32, mut out: [f32]) -> u64 {
+    provide { std.tasks.PoolTasks, hema.NoCustom } {
+        let loaded: Result<hema.Sequential, hema.Error> = try { hema.Sequential.load(file)? }
+        let net = match move loaded { .Ok(m) => move m, .Err(_) => { return 0 } }
+        let best: u64 = std.u64.MAX
+        if engine == 0 {
+            for _ in 0..reps {
+                let x = input.to_vec()
+                let t = std.perf.now_ns()
+                let y = net.predict(n.to_u64(), move x)
+                best = std.num.min(best, std.perf.now_ns() - t)
+                copy_f32(y, mut out)
+            }
+            return best
+        }
+        let made: Result<Option<hema.heme.Engine>, heme.Error> = try { hema.heme.Engine.new(net, n.to_u64())? }
+        let maybe = match move made { .Ok(e) => move e, .Err(_) => { return 0 } }
+        let .Some(e) = move maybe else { return 0 }
+        for _ in 0..reps {
+            let x = input.to_vec()
+            let t = std.perf.now_ns()
+            let y: Result<Vec<f32>, heme.Error> = try { e.run(move x)? }
+            best = std.num.min(best, std.perf.now_ns() - t)
+            match y { .Ok(v) => copy_f32(v, mut out), .Err(_) => { return 0 } }
+        }
+        best
+    }
+}

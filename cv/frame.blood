@@ -1,0 +1,26 @@
+/// Pixel buffers that are kept and reused, so steady video work never touches the heap.
+///
+/// A pipeline owns one `Frame` per stage. `fit` keeps the old allocation whenever it is large
+/// enough, so only the first frame (or a bigger one) allocates.
+namespace hema.cv
+
+@derive(Copy, Eq, Show)
+pub enum Error { BadSize, BadBuffer }
+
+/// The largest accepted width or height. Keeps every index and sum far from overflow.
+pub const MAX_SIDE: u64 = 32768
+
+/// Tightly packed 8-bit rows with `c` interleaved channels.
+pub struct Frame { pub w: u64, pub h: u64, pub c: u64, pub data: Vec<u8> }
+
+pub fn Frame.new() -> Frame { Frame { w: 0, h: 0, c: 0, data: [] } }
+
+/// Sets the size, reusing the allocation. The contents are unspecified afterwards.
+pub fn Frame.fit(mut f: Frame, w: u64, h: u64, c: u64) fails { Error } {
+    if w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE || c == 0 || c > 4 { fail Error.BadSize }
+    let need = w * h * c
+    if f.data.len() > need { f.data.truncate(need) } else { f.data.resize_u8(need, 0) }
+    f.w = w
+    f.h = h
+    f.c = c
+}

@@ -1,0 +1,63 @@
+namespace probe
+
+/// Returns 1, or -1 if the library refused.
+priv fn copy(data: [u8], mut out: [u8]) -> i32 {
+    if out.len() != data.len() { return -1 }
+    for i in 0..data.len() { out[i] = data[i] }
+    1
+}
+
+@export("probe_gray")
+pub fn p_gray(src: [u8], w: u32, h: u32, c: u32, mut out: [u8]) -> i32 {
+    let f = hema.cv.Frame.new()
+    let r: Result<(), hema.cv.Error> = try { hema.cv.gray(src, w.to_u64(), h.to_u64(), c.to_u64(), mut f)? }
+    if r is .Err(_) { -1 } else { copy(f.data, mut out) }
+}
+
+priv fn one(src: [u8], w: u32, h: u32) -> hema.cv.Frame {
+    hema.cv.Frame { w: w.to_u64(), h: h.to_u64(), c: 1, data: src.to_vec() }
+}
+
+@export("probe_blur5")
+pub fn p_blur(src: [u8], w: u32, h: u32, mut out: [u8]) -> i32 {
+    let f = hema.cv.Frame.new()
+    let rows: Vec<u16> = []
+    let r: Result<(), hema.cv.Error> = try { hema.cv.blur5(one(src, w, h), mut rows, mut f)? }
+    if r is .Err(_) { -1 } else { copy(f.data, mut out) }
+}
+
+@export("probe_sobel")
+pub fn p_sobel(src: [u8], w: u32, h: u32, mut out: [u8]) -> i32 {
+    let f = hema.cv.Frame.new()
+    let r: Result<(), hema.cv.Error> = try { hema.cv.sobel(one(src, w, h), mut f)? }
+    if r is .Err(_) { -1 } else { copy(f.data, mut out) }
+}
+
+/// Runs the whole edge pipeline `reps` times; returns nanoseconds for the fastest run.
+@export("probe_edges_ns")
+pub fn p_edges(src: [u8], w: u32, h: u32, reps: u32) -> u64 {
+    let e = hema.cv.Edges.new()
+    let best: u64 = std.u64.MAX
+    for _ in 0..reps {
+        let t = std.perf.now_ns()
+        let r: Result<(), hema.cv.Error> = try { e.run(src, w.to_u64(), h.to_u64(), 3)? }
+        if r is .Err(_) { return 0 }
+        best = std.num.min(best, std.perf.now_ns() - t)
+    }
+    best
+}
+
+/// `boxes` holds four numbers per box. Returns how many indices were written to `keep`, or -1.
+@export("probe_nms")
+pub fn p_nms(boxes: [f32], scores: [f32], threshold: f32, mut keep: [u64]) -> i64 {
+    let list: Vec<hema.cv.Box2> = []
+    for i in 0..boxes.len() / 4 {
+        list.push(hema.cv.Box2 { x0: boxes[i * 4], y0: boxes[i * 4 + 1], x1: boxes[i * 4 + 2], y1: boxes[i * 4 + 3] })
+    }
+    let order: Vec<u64> = []
+    let kept: Vec<u64> = []
+    let r: Result<(), hema.cv.Error> = try { hema.cv.nms(list, scores, threshold, mut order, mut kept)? }
+    if r is .Err(_) || kept.len() > keep.len() { return -1 }
+    for i in 0..kept.len() { keep[i] = kept[i] }
+    kept.len().to_i64()
+}

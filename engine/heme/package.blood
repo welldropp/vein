@@ -1,0 +1,9 @@
+/// `hema.heme`: runs a `hema.Sequential` on the Heme library. Native builds only: Heme would add
+/// about 1.4 MB to the WebAssembly module.
+Package {
+    name: "hema.heme"
+    src: "."
+    caps: []
+    test_caps: [.Scheduler]
+    deps: [Dep { name: "hema" }, Dep { name: "heme" }]
+}

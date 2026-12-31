@@ -1,0 +1,8 @@
+/// Lets the Python tests call `hema.cv` and each engine directly. Not part of the SDK.
+Package {
+    name: "probe"
+    src: "."
+    caps: [.Scheduler]
+    deps: [Dep { name: "hema.cv" }, Dep { name: "hema", caps: [.Scheduler] }, Dep { name: "hema.heme", caps: [.Scheduler] }, Dep { name: "heme" }]
+    ffi: Ffi { symbols: ["probe_*"] }
+}
