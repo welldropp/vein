@@ -236,6 +236,26 @@ priv fn sketch(mut s: Sketch, i: u64) -> (str, Order) fails { Error } {
             if !is_absent(s, b) { inputs.push(stored(mut s, b)) }
             (op_with(mut s, "LayerNormalization", inputs, [int("axis", MINUS_ONE), float("epsilon", eps)], []), o)
         }
+        // The operator GroupNormalization of set 18 has one scale per group, not per channel.
+        .GroupNorm { groups, w, b, eps } => {
+            let x = take(mut s, v, .First)
+            let apart = whole(mut s, [0, groups, MINUS_ONE])
+            let rows = op2(mut s, "Reshape", x, apart)
+            let ones = fresh_name(mut s)
+            s.w.floats(ones, [groups], Vec.filled<f32>(groups, 1.0))
+            let zeros = fresh_name(mut s)
+            s.w.floats(zeros, [groups], Vec.filled<f32>(groups, 0.0))
+            let even = op_with(mut s, "InstanceNormalization", [rows, ones, zeros], [float("epsilon", eps)], [])
+            let shape = whole(mut s, [0, size.c, size.h, size.w])
+            let y = op2(mut s, "Reshape", even, shape)
+            let column = whole(mut s, [size.c, 1, 1])
+            let scale = stored(mut s, w)
+            let shift = stored(mut s, b)
+            let by = op2(mut s, "Reshape", scale, column)
+            let more = op2(mut s, "Reshape", shift, column)
+            let z = op2(mut s, "Mul", y, by)
+            (op2(mut s, "Add", z, more), .First)
+        }
         .RmsNorm { w, eps } => {
             let o: Order = if order_of(s, v) == .Flat { .Flat } else { .Last }
             let x = take(mut s, v, o)
@@ -280,6 +300,11 @@ priv fn sketch(mut s: Sketch, i: u64) -> (str, Order) fails { Error } {
             let inputs: Vec<str> = []
             for r in reads { inputs.push(take(mut s, r, o)) }
             (op_with(mut s, "Concat", inputs, [int("axis", channel_axis(o))], []), o)
+        }
+        .Join => {
+            let inputs: Vec<str> = []
+            for r in reads { inputs.push(take(mut s, r, .Last)) }
+            (op_with(mut s, "Concat", inputs, [int("axis", 2)], []), .Last)
         }
         .AddParam { p } => {
             let x = take(mut s, v, .Last)

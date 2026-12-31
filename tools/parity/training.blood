@@ -92,7 +92,7 @@ priv fn step_of(s: str) -> u64 {
 
 /// Adapters on every matrix, four classes instead of the old ones; the rest is frozen except
 /// batch normalisation.
-priv fn prepare(mut net: vein.Net) fails { vein.Error } {
+priv fn prepare(mut net: vein.Net) needs { vein.CustomBlock } fails { vein.Error } {
     let rng = std.rand.seeded(3)
     let _ = net.freeze("")
     let _ = net.unfreeze("bn")

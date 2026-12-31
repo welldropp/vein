@@ -11,7 +11,7 @@ import torchvision.models as tv
 from conftest import blood
 from safetensors import safe_open
 from safetensors.torch import load_file
-from test_export import Mixed, settle
+from test_export import Levels, Mixed, settle
 from test_training import Net, vit
 from torch import nn
 from vein import VeinError, export_model
@@ -44,6 +44,7 @@ class Rest(nn.Module):
 NETS = {
     "small": (Net, (3, 12, 12)),
     "every other layer": (Mixed, (3, 16, 12)),
+    "group norm and levels": (Levels, (3, 9, 7)),
     "the rest": (Rest, (3, 14, 17)),
     "vit": (vit, (3, 16, 16)),
     "resnet18": (lambda: tv.resnet18(num_classes=5), (3, 64, 64)),
@@ -78,6 +79,8 @@ def test_onnx_files_run_in_onnx_runtime(convert, lib, tmp_path, name):
     x = torch.randn(3, *shape)
     with torch.no_grad():
         want = model(x).numpy()
+    if want.ndim == 3:
+        want = want.transpose(0, 2, 1)[:, :, None]  # rows of tokens leave as an image of height 1
     assert np.ptp(want) > 0
     session = ort.InferenceSession(tmp_path / "m.onnx", providers=["CPUExecutionProvider"])
     got = session.run(None, {"input": x.numpy()})[0]

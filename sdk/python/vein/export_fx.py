@@ -192,6 +192,10 @@ class _Writer:
             if x.kind not in ("tokens", "last", "vector") or tuple(m.normalized_shape) != (width,):
                 self.fail(node, "normalises more than the channels")
             return self.add(f"layernorm {self.names(name, 'weight', 'bias')} eps={m.eps:g}", x, kind=x.kind)
+        if t is nn.GroupNorm:
+            if x.kind != "image":
+                self.fail(node, "needs an image")
+            return self.add(f"groupnorm {self.names(name, 'weight', 'bias')} g={m.num_groups} eps={m.eps:g}", x, kind="image")
         if t is nn.RMSNorm:
             width = self.seen[node][-1]
             if x.kind not in ("tokens", "last", "vector") or tuple(m.normalized_shape) != (width,):
@@ -331,8 +335,10 @@ class _Writer:
             return self.add(f"prepend {found[0].name}", found[1], kind="tokens")
         vs = [self.tensor(node, p) for p in parts]
         kind = vs[0].kind
+        if len(vs) > 1 and dim == 1 and all(v.kind == "tokens" for v in vs):
+            return self.add("join", *vs, kind="tokens")
         if any(v.kind != kind for v in vs) or {"image": 1, "last": 3, "tokens": 2, "vector": 1}.get(kind) != dim:
-            self.fail(node, "only channels can be concatenated")
+            self.fail(node, "only channels, or rows of tokens, can be concatenated")
         return vs[0] if len(vs) == 1 else self.add("concat", *vs, kind=kind)
 
     def item(self, node, a, index):

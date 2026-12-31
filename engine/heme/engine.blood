@@ -92,6 +92,21 @@ pub fn Engine.new(net: vein.Model, batch: u64) -> Option<Engine> fails { heme.Er
                 let square = g.square(d)?
                 norm(mut g, net, d, square, n, a, w, .Some(b), eps)?
             }
+            .GroupNorm { groups, w, b, eps } => {
+                let split = g.reshape(at, [n, a.h * a.w, groups, a.c / groups])?
+                let mean = group_mean(mut g, split, n, groups)?
+                let d = g.sub(split, mean)?
+                let square = g.square(d)?
+                let spread = group_mean(mut g, square, n, groups)?
+                let safe = g.add(spread, g.scalar(eps))?
+                let root = g.sqrt(safe)?
+                let unit = g.div(d, root)?
+                let whole = g.reshape(unit, [n, a.h, a.w, a.c])?
+                let scale = g.constant(heme.Tensor.new([a.c], net.params[w])?)
+                let bias = g.constant(heme.Tensor.new([a.c], net.params[b])?)
+                let z = g.mul(whole, scale)?
+                g.add(z, bias)?
+            }
             .RmsNorm { w, eps } => {
                 let square = g.square(at)?
                 norm(mut g, net, at, square, n, a, w, .None, eps)?
@@ -120,6 +135,11 @@ pub fn Engine.new(net: vein.Model, batch: u64) -> Option<Engine> fails { heme.Er
                 let all: Vec<heme.Node> = []
                 for r in reads { all.push(values[r]) }
                 g.concat(all, 3)?
+            }
+            .Join => {
+                let all: Vec<heme.Node> = []
+                for r in reads { all.push(values[r]) }
+                g.concat(all, 2)?
             }
             .AddParam { p } => {
                 let more = g.constant(heme.Tensor.new([1, a.h, a.w, a.c], net.params[p])?)
@@ -163,6 +183,13 @@ pub fn Engine.new(net: vein.Model, batch: u64) -> Option<Engine> fails { heme.Er
         values.push(y)
     }
     .Some(Engine { g: move g, x, out: values[values.len() - 1], shape, slices: batch / n, joined: [] })
+}
+
+/// The mean of every group of `[n, pixels, groups, channels]`, as `[n, 1, groups, 1]`.
+priv fn group_mean(mut g: heme.Graph, x: heme.Node, n: u64, groups: u64) -> heme.Node fails { heme.Error } {
+    let rows = g.mean_axis(x, 3)?
+    let mean = g.mean_axis(rows, 1)?
+    g.reshape(mean, [n, 1, groups, 1])?
 }
 
 /// `x * w + b` for a `[rows, in]` matrix.

@@ -273,6 +273,11 @@ priv fn Loader.layer(mut l: Loader, bytes: [u8], s: Phrase) -> Layer fails { Err
             s.expect(2, ["eps"])?
             .LayerNorm { w: l.scale(bytes, s.names[0], at.c)?, b: l.vector(bytes, s.names[1], at.c)?, eps: s.float("eps", 1.0e-5)? }
         }
+        "groupnorm" => {
+            s.expect(2, ["g", "eps"])?
+            let w = l.scale(bytes, s.names[0], at.c)?
+            .GroupNorm { groups: s.int("g", 1)?, w, b: l.vector(bytes, s.names[1], at.c)?, eps: s.float("eps", 1.0e-5)? }
+        }
         "rmsnorm" => {
             s.expect(1, ["eps"])?
             .RmsNorm { w: l.scale(bytes, s.names[0], at.c)?, eps: s.float("eps", 1.0e-6)? }
@@ -290,6 +295,7 @@ priv fn Loader.layer(mut l: Loader, bytes: [u8], s: Phrase) -> Layer fails { Err
         "add" => { s.expect(0, [])?; .Add }
         "mul" => { s.expect(0, [])?; .Mul }
         "concat" => { s.expect(0, [])?; .Concat }
+        "join" => { s.expect(0, [])?; .Join }
         "softmax" => { s.expect(0, [])?; .Softmax }
         "tokens" => { s.expect(0, [])?; .Tokens }
         "addparam" => { s.expect(1, [])?; .AddParam { p: l.any(bytes, s.names[0])? } }

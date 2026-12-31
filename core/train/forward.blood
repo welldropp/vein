@@ -48,6 +48,7 @@ priv fn play(m: Model, i: u64, mut t: Tape, at: [Var], p: [Weight], still: bool)
         }
         .BatchNorm { w, b, mean, spread, eps, momentum } => t.batch_norm(x, p[w], p[b], p[mean], p[spread], BatchNorm { eps, momentum, frozen: still }),
         .LayerNorm { w, b, eps } => t.layer_norm(x, p[w], p[b], eps),
+        .GroupNorm { groups, w, b, eps } => t.group_norm(x, p[w], p[b], groups, eps),
         .RmsNorm { w, eps } => t.rms_norm(x, p[w], eps),
         .Linear { w, b } => {
             let y = t.linear(t.flatten(x), p[w], p[b])
@@ -65,6 +66,7 @@ priv fn play(m: Model, i: u64, mut t: Tape, at: [Var], p: [Weight], still: bool)
             y
         }
         .Concat => t.concat(at, 3),
+        .Join => t.concat(at, 2),
         .AddParam { p: k } => t.add(x, t.reshape(t.var_of(p[k]), s.with(0, 1))),
         .Tokens => t.reshape(x, Dims.of([s.at(0), 1, s.at(1) * s.at(2), s.at(3)])),
         .Prepend { p: k } => {

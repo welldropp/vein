@@ -40,6 +40,8 @@ pub enum Layer {
     BatchNorm { w: u64, b: u64, mean: u64, spread: u64, eps: f32, momentum: f32 },
     LayerNorm { w: u64, b: u64, eps: f32 },
     RmsNorm { w: u64, eps: f32 },
+    /// Normalises groups of channels over the whole image (Wu and He, 2018).
+    GroupNorm { groups: u64, w: u64, b: u64, eps: f32 },
     /// Flattens each image first. `w` is `[in, out]`.
     Linear { w: u64, b: u64 },
     /// Applied at every position, over channels only.
@@ -48,6 +50,8 @@ pub enum Layer {
     Add,
     Mul,
     Concat,
+    /// Joins rows of tokens end to end, such as the levels of a detector.
+    Join,
     /// Adds a stored image-shaped tensor, such as a position embedding.
     AddParam { p: u64 },
     /// `h x w` pixels become a row of `h * w` tokens.
@@ -126,7 +130,7 @@ pub fn Window.output(win: Window, s: Shape) -> Shape {
 /// Appends a layer after checking every shape it depends on. Once a model is built, running it
 /// cannot go out of bounds.
 pub fn Model.push(mut m: Model, move layer: Layer, reads: [u64]) needs { CustomBlock } fails { Error } {
-    let many = layer is .Add | .Mul | .Concat
+    let many = layer is .Add | .Mul | .Concat | .Join
     if reads.len() == 0 || (reads.len() > 1) != many { fail Error.BadGraph }
     for r in reads { if r >= m.sizes.len() { fail Error.BadGraph } }
     let s = m.sizes[reads[0]]
@@ -153,6 +157,10 @@ pub fn Model.push(mut m: Model, move layer: Layer, reads: [u64]) needs { CustomB
         }
         .BatchNorm { w, b, mean, spread, .. } => {
             for p in [w, b, mean, spread] { if m.shapes[p].len() != s.c { fail Error.BadShape } }
+            s
+        }
+        .GroupNorm { groups, w, b, .. } => {
+            if groups == 0 || s.c % groups != 0 || m.shapes[w].len() != s.c || m.shapes[b].len() != s.c { fail Error.BadShape }
             s
         }
         .RmsNorm { w, .. } => {
@@ -187,6 +195,15 @@ pub fn Model.push(mut m: Model, move layer: Layer, reads: [u64]) needs { CustomB
                 c += o.c
             }
             Shape { c, ..s }
+        }
+        .Join => {
+            let w: u64 = 0
+            for r in reads {
+                let o = m.sizes[r]
+                if o.h != 1 || o.c != s.c { fail Error.BadShape }
+                w += o.w
+            }
+            Shape { w, ..s }
         }
         .AddParam { p } => {
             if m.shapes[p].len() != s.h * s.w * s.c { fail Error.BadShape }
@@ -247,7 +264,7 @@ priv fn Model.uses(m: Model) -> Vec<u64> {
     let n = Vec.filled<u64>(m.params.len(), 0)
     for layer in m.layers {
         match layer {
-            .Conv2d { w, b, .. } | .Affine { w, b } | .LayerNorm { w, b, .. } | .Linear { w, b } | .Dense { w, b } => { n[w] += 1; n[b] += 1 }
+            .Conv2d { w, b, .. } | .Affine { w, b } | .LayerNorm { w, b, .. } | .GroupNorm { w, b, .. } | .Linear { w, b } | .Dense { w, b } => { n[w] += 1; n[b] += 1 }
             .BatchNorm { w, b, mean, spread, .. } => { for p in [w, b, mean, spread] { n[p] += 1 } }
             .RmsNorm { w, .. } => { n[w] += 1 }
             .AddParam { p } | .Prepend { p } => { n[p] += 1 }

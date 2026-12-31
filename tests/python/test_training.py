@@ -7,7 +7,7 @@ import torch
 import torchvision.models as tv
 from conftest import blood
 from safetensors.torch import load_file, save_file
-from test_export import Mixed, settle
+from test_export import Levels, Mixed, settle
 from torch import nn
 from vein import export_model
 
@@ -54,6 +54,7 @@ class Net(nn.Module):
 MODELS = {
     "small": (Net, (3, 12, 12)),
     "every other layer": (Mixed, (3, 16, 12)),
+    "group norm and levels": (Levels, (3, 9, 7)),
     "vit": (vit, (3, 16, 16)),
     "resnet18": (lambda: tv.resnet18(num_classes=5), (3, 32, 32)),
     "mobilenet_v3_small": (lambda: tv.mobilenet_v3_small(num_classes=5, dropout=0.0), (3, 32, 32)),

@@ -166,7 +166,7 @@ priv fn Net.attach(mut net: Net, name: str, rows: u64, cols: u64, move data: Vec
 
 /// Replaces the last linear layer or convolution by a new one with `classes` outputs. Call it
 /// before training starts.
-pub fn Net.new_head(mut net: Net, classes: u64, mut rng: std.rand.Rng) fails { Error } {
+pub fn Net.new_head(mut net: Net, classes: u64, mut rng: std.rand.Rng) needs { CustomBlock } fails { Error } {
     if classes == 0 || classes > MAX_DIM { fail Error.BadShape }
     let head: Option<(u64, u64)> = .None
     for layer in net.plan.layers {
@@ -187,7 +187,7 @@ pub fn Net.new_head(mut net: Net, classes: u64, mut rng: std.rand.Rng) fails { E
     next.shapes[w].c = classes
     next.shapes[b].c = classes
     for _ in next.shapes { next.params.push([]) }
-    for i in 0..net.plan.layers.len() { rebuild(mut next, net.plan.layers[i].clone(), net.plan.reads[i])? }
+    for i in 0..net.plan.layers.len() { next.push(net.plan.layers[i].clone(), net.plan.reads[i])? }
     let rows = next.shapes[w].w
     net.params.items[at].shape = net.params.items[at].shape.with(net.params.items[at].shape.rank() - 1, classes)
     net.params.items[at].data = normal(Dims.of([rows, classes]), 0.01, mut rng)
@@ -205,13 +205,6 @@ pub fn Net.new_head(mut net: Net, classes: u64, mut rng: std.rand.Rng) fails { E
         net.forms[k] = .Plain { shape: [classes] }
     }
     net.plan = move next
-}
-
-/// `push` for a layer that was accepted before. Custom blocks need their own layer in scope, so a
-/// network that holds one keeps its head.
-priv fn rebuild(mut m: Model, move layer: Layer, reads: [u64]) fails { Error } {
-    if layer is .Custom { .. } { fail Error.Unsupported }
-    provide { NoCustom } { m.push(move layer, reads)? }
 }
 
 /// Records the network on `t`. `x` is `[n, h, w, c]` and `vars` comes from `params.record`.
@@ -280,7 +273,7 @@ pub fn Net.to_model(net: Net) -> Model {
 priv fn absent(m: Model, i: u64) -> Vec<f32> {
     let ones = for layer in m.layers {
         match layer {
-            .Affine { w, .. } | .BatchNorm { w, .. } | .LayerNorm { w, .. } | .RmsNorm { w, .. } => { if w == i { break true } }
+            .Affine { w, .. } | .BatchNorm { w, .. } | .LayerNorm { w, .. } | .GroupNorm { w, .. } | .RmsNorm { w, .. } => { if w == i { break true } }
             _ => {}
         }
     } else { false }

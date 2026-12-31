@@ -118,7 +118,7 @@ priv const ALONE: u64 = 200000
 priv const BLOCK: u64 = 96
 
 priv fn is_inplace(layer: Layer) -> bool {
-    layer is .Act { .. } | .Affine { .. } | .LayerNorm { .. } | .RmsNorm { .. } | .AddParam { .. } | .Softmax | .Tokens | .Add | .Mul
+    layer is .Act { .. } | .Affine { .. } | .LayerNorm { .. } | .GroupNorm { .. } | .RmsNorm { .. } | .AddParam { .. } | .Softmax | .Tokens | .Add | .Mul
 }
 
 /// Columns `from..to` of a `[rows, cols]` matrix.
@@ -278,6 +278,18 @@ priv fn step(s: Step, slots: [Vec<f32>], params: [Vec<f32>], shapes: [Shape], n:
                 to += c
             }
         }
+        .Join => {
+            let to: u64 = 0
+            for j in 0..s.reads.len() {
+                let from: [f32] = slots[s.reads[j]].view_of()
+                let each = s.sizes[j].len()
+                for i in 0..n {
+                    let start = i * s.size.len() + to
+                    let _ = std.slice.copy_from(mut out.slice_mut(start, start + each), from[i * each..(i + 1) * each])
+                }
+                to += each
+            }
+        }
         .Prepend { p } => {
             let extra = params[p].len()
             let each = a.len()
@@ -311,6 +323,9 @@ priv fn step(s: Step, slots: [Vec<f32>], params: [Vec<f32>], shapes: [Shape], n:
                 .LayerNorm { w, b, eps } => {
                     let each = chunk_lines(out.len() / a.c, out.len() * 4) * a.c
                     std.tasks.par_for_chunks_mut<f32>(mut out, each, { _: u64, mut part: [f32] => layer_norm(params[w], params[b], eps, mut part) })
+                }
+                .GroupNorm { groups, w, b, eps } => {
+                    std.tasks.par_for_chunks_mut<f32>(mut out, a.len(), { _: u64, mut part: [f32] => group_norm(groups, params[w], params[b], eps, mut part) })
                 }
                 .RmsNorm { w, eps } => rms_norm(params[w], eps, mut out),
                 .AddParam { p } => { for i in 0..n { sum(params[p], mut out.slice_mut(i * a.len(), (i + 1) * a.len())) } }
@@ -617,4 +632,24 @@ priv fn attention(x: [f32], s: Shape, n: u64, heads: u64, m: [Packed], qkv_b: [f
         joined[(i * t + r) * c + head * d + j] = mixed[((i * heads + head) * t + r) * d + j]
     } } } }
     dense(joined, m[1], out_b, mut out)
+}
+
+/// Group normalisation of one image, in place. Sums are `f64`, because a group can hold millions
+/// of values.
+priv fn group_norm(groups: u64, w: [f32], b: [f32], eps: f32, mut x: [f32]) {
+    let c = w.len()
+    let cg = c / groups
+    let rows = x.len() / c
+    let count = (rows * cg).to_f64()
+    for g in 0..groups {
+        let first = g * cg
+        let sum: f64 = 0.0
+        for r in 0..rows { for v in x[r * c + first..r * c + first + cg] { sum += v.to_f64() } }
+        let mean = sum / count
+        let square: f64 = 0.0
+        for r in 0..rows { for v in x[r * c + first..r * c + first + cg] { let d = v.to_f64() - mean; square += d * d } }
+        let by = (1.0 / (square / count + eps.to_f64()).sqrt()).to_f32()
+        let middle = mean.to_f32()
+        for r in 0..rows { for k in first..first + cg { x[r * c + k] = (x[r * c + k] - middle) * by * w[k] + b[k] } }
+    }
 }

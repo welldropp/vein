@@ -97,6 +97,34 @@ def test_other_operations(engine, tmp_path):
     assert max(differences(engine, model, (3, 16, 12), tmp_path / "m")) < 1e-4
 
 
+class Levels(nn.Module):
+    """Group normalisation, and one head on two scales, as detectors have."""
+
+    def __init__(self):
+        super().__init__()
+        self.a = nn.Conv2d(3, 12, 3, padding=1)
+        self.first = nn.GroupNorm(4, 12)
+        # Not one channel per group: after a ReLU a whole channel can be constant, and dividing by
+        # its spread of 0 multiplies the rounding, in PyTorch's `f32` as well.
+        self.plain = nn.GroupNorm(3, 12, affine=False)
+        self.whole = nn.GroupNorm(1, 12, eps=1e-3)
+        self.down = nn.Conv2d(12, 12, 3, stride=2, padding=1)
+        self.head = nn.Conv2d(12, 5, 1)
+        for m in (self.first, self.whole):
+            nn.init.normal_(m.weight, 1.0, 0.3)
+            nn.init.normal_(m.bias)
+
+    def forward(self, x):
+        x = self.plain(torch.relu(self.first(self.a(x))))
+        y = torch.relu(self.whole(self.down(x)))
+        return torch.cat([self.head(v).flatten(2).transpose(1, 2) for v in (x, y, x)], 1)
+
+
+def test_group_norm_and_joined_levels(engine, tmp_path):
+    torch.manual_seed(4)
+    assert max(differences(engine, Levels().eval(), (3, 9, 7), tmp_path / "m")) < 1e-5
+
+
 class InPlace(nn.Module):
     def __init__(self):
         super().__init__()
@@ -139,6 +167,7 @@ class Fn(nn.Module):
     lambda x: x.reshape(-1, 8, 8), lambda x: torch.softmax(x, 2), lambda x: F.max_pool2d(x, 3, 2, ceil_mode=True),
     lambda x: F.interpolate(x, size=(12, 12)), lambda x: F.interpolate(x, scale_factor=2, mode="bilinear", align_corners=True),
     lambda x: F.dropout(x, 0.5), lambda x: x.mean(1), lambda x: (x, x), lambda x: x.permute(0, 1, 3, 2), lambda x: torch.cat([x, x], 2),
+    lambda x: F.group_norm(x, 2),
 ])
 def test_refusals(tmp_path, f):
     with pytest.raises(ExportError):
@@ -157,14 +186,14 @@ def test_mutated_graphs_never_trap(lib, tmp_path):
     vit = tv.VisionTransformer(image_size=16, patch_size=8, num_layers=1, num_heads=2, hidden_dim=12, mlp_dim=16, num_classes=5)
     rng = random.Random(0)
     ran = refused = 0
-    for model, shape in [(Mixed().eval(), (3, 16, 12)), (vit.eval(), (3, 16, 16))]:
+    for model, shape in [(Mixed().eval(), (3, 16, 12)), (Levels().eval(), (3, 9, 7)), (vit.eval(), (3, 16, 16))]:
         export_model(model, shape, tmp_path / "m")
         data = (tmp_path / "m").read_bytes()
         n = int.from_bytes(data[:8], "little")
         header, body = json.loads(data[8 : 8 + n]), data[8 + n :]
         graph = header["__metadata__"]["vein.graph"]
         words = sorted(set(graph.replace(";", " ").split())) + ["@0", "@99", "-", "p=65536", "s=0", "k=0", "k=9,1", "by=64", "heads=5",
-                 "g=3", "d=70000", "o=0", "o=9000", "i=4", "eps=nan", "s=18446744073709551615", "upsample", "tokens", "concat @0 @0"]
+                 "g=3", "d=70000", "o=0", "o=9000", "i=4", "eps=nan", "s=18446744073709551615", "upsample", "tokens", "concat @0 @0", "join @0 @0", "g=0", "g=65537"]
         for _ in range(1500):
             steps = [s.split() for s in graph.split(";")]
             for _ in range(rng.choice([1, 1, 2, 3])):

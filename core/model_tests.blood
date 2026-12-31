@@ -98,7 +98,37 @@ test "layers that do not fit are refused" {
         assert (try { m.push(.Add, [0])? }) is .Err(.BadGraph)
         assert (try { m.push(.Take { at: 0 }, [0])? }) is .Err(.BadShape)
         assert (try { m.push(.MaxPool { win: Window { kh: 5, kw: 5 } }, [0])? }) is .Err(.BadShape)
+        let w = m.param(1, 2, [1.0, 1.0])
+        let b = m.param(1, 2, [0.0, 0.0])
+        assert (try { m.push(.GroupNorm { groups: 0, w, b, eps: 1.0e-5 }, [0])? }) is .Err(.BadShape)
+        assert (try { m.push(.GroupNorm { groups: 3, w, b, eps: 1.0e-5 }, [0])? }) is .Err(.BadShape)
+        assert (try { m.push(.Join, [0, 0])? }) is .Err(.BadShape)
+        assert (try { m.push(.Join, [0])? }) is .Err(.BadGraph)
         assert (try { m.push(.Upsample { by: 0, smooth: false }, [0])? }) is .Err(.BadShape)
         assert m.layers.len() == 0
+    }
+}
+
+test "group normalisation and joined rows: the engine and the tape agree" {
+    provide { std.tasks.PoolTasks, NoCustom } {
+        let m = Model.new(Shape { n: 1, h: 2, w: 3, c: 4 })
+        let w = m.param(1, 4, [1.0, -2.0, 0.5, 3.0])
+        let b = m.param(1, 4, [0.1, 0.2, -0.3, 0.0])
+        m.push(.GroupNorm { groups: 2, w, b, eps: 1.0e-5 }, [0])?
+        m.push(.Tokens, [1])?
+        m.push(.Tokens, [0])?
+        m.push(.Join, [2, 3, 2])?
+        assert m.output() == (Shape { n: 1, h: 1, w: 18, c: 4 })
+        let x: Vec<f32> = []
+        for i in 0..48u64 { x.push(((i * 7) % 11).to_f32() - 4.0) }
+        let t = Tape.inference()
+        let input = t.input(Dims.of([2, 2, 3, 4]), x.clone())
+        let (y, _) = m.forward(mut t, input)
+        let e = Infer.new(move m)
+        let got = e.run(2, x)
+        assert got.len() == 144
+        for i in 0..144u64 { assert (got[i] - t.value(y)[i]).abs() < 1.0e-6 }
+        // The middle of each row is the input itself.
+        for i in 0..24u64 { assert got[24 + i] == x[i] && got[96 + i] == x[24 + i] }
     }
 }
