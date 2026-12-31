@@ -239,9 +239,12 @@ priv fn times(mut t: vein.Tape, x: vein.Var, by: f64) -> vein.Var needs { std.ta
 @derive(Copy, Eq, Show)
 pub struct Limits { pub lowest: f32 = 0.2, pub overlap: f32 = 0.6, pub before: u64 = 1000, pub most: u64 = 100 }
 
+/// The best scores of one map so far. A place is a cell times the number of classes, plus a class.
+priv struct Candidates { scores: Vec<f32>, places: Vec<u64>, order: Vec<u64>, spare_scores: Vec<f32>, spare_places: Vec<u64> }
+
 /// Buffers that `detect` uses again for the next picture.
-pub struct Spare { priv all: vein.cv.Found, priv level: vein.cv.Found, priv order: Vec<u64>, priv keep: Vec<u64> }
-pub fn Spare.new() -> Spare { Spare { all: vein.cv.Found.new(), level: vein.cv.Found.new(), order: [], keep: [] } }
+pub struct Spare { priv best: Candidates, priv all: vein.cv.Found, priv order: Vec<u64>, priv keep: Vec<u64> }
+pub fn Spare.new() -> Spare { Spare { best: Candidates { scores: [], places: [], order: [], spare_scores: [], spare_places: [] }, all: vein.cv.Found.new(), order: [], keep: [] } }
 
 /// Replaces `found` by the detections in one picture's output, best first. A box's score is the
 /// root of its class score times its middle score. One cell may give several classes.
@@ -249,50 +252,82 @@ pub fn Fcos.detect(f: Fcos, out: [f32], o: Limits, mut spare: Spare, mut found: 
     let wide = f.classes + 5
     if out.len() != f.cells() * wide { fail vein.Error.BadShape }
     spare.all.clear()
-    let row: u64 = 0
+    let first: u64 = 0
     for level in 0..LEVELS {
-        spare.level.clear()
-        for c in 0..(f.height / stride_of(level)) * (f.width / stride_of(level)) {
-            let v = out[row * wide..(row + 1) * wide]
-            row += 1
-            let near = sigmoid(v[f.classes + 4])
-            // No class can lift the score above the root of `near`.
-            if !(near.sqrt() > o.lowest) { continue }
-            for k in 0..f.classes {
-                let score = (sigmoid(v[k]) * near).sqrt()
-                if !(score > o.lowest) { continue }
-                let p = spot_of(f, level, c)
-                let far = v[f.classes..f.classes + 4]
-                spare.level.boxes.push(vein.cv.Box2 {
-                    x0: inside(p.x - far[0].to_f64() * p.stride, f.width), y0: inside(p.y - far[1].to_f64() * p.stride, f.height),
-                    x1: inside(p.x + far[2].to_f64() * p.stride, f.width), y1: inside(p.y + far[3].to_f64() * p.stride, f.height),
-                })
-                spare.level.scores.push(score)
-                spare.level.classes.push(k.to_u32())
-            }
+        let cells = (f.height / stride_of(level)) * (f.width / stride_of(level))
+        best_places(out[first * wide..(first + cells) * wide], f.classes, o, mut spare.best)
+        for i in 0..spare.best.places.len() {
+            let (cell, class) = (spare.best.places[i] / f.classes, spare.best.places[i] % f.classes)
+            let p = spot_of(f, level, cell)
+            let from = (first + cell) * wide + f.classes
+            let far = out[from..from + 4]
+            spare.all.boxes.push(vein.cv.Box2 {
+                x0: inside(p.x - far[0].to_f64() * p.stride, f.width), y0: inside(p.y - far[1].to_f64() * p.stride, f.height),
+                x1: inside(p.x + far[2].to_f64() * p.stride, f.width), y1: inside(p.y + far[3].to_f64() * p.stride, f.height),
+            })
+            spare.all.scores.push(spare.best.scores[i])
+            spare.all.classes.push(class.to_u32())
         }
-        best_first(spare.level.scores, mut spare.order)
-        for i in 0..std.num.min(o.before, spare.order.len()) { copy(spare.level, spare.order[i], mut spare.all) }
+        first += cells
     }
-    let done: Result<(), vein.cv.Error> = try { vein.cv.nms_by_class(spare.all.boxes, spare.all.scores, spare.all.classes, o.overlap, mut spare.order, mut spare.keep)? }
+    let done: Result<(), vein.cv.Error> = try { vein.cv.first_by_class(spare.all.boxes, spare.all.scores, spare.all.classes, o.overlap, o.most, mut spare.order, mut spare.keep)? }
     if done is .Err(_) { fail vein.Error.BadShape }
     found.clear()
-    for i in 0..std.num.min(o.most, spare.keep.len()) { copy(spare.all, spare.keep[i], mut found) }
+    for i in spare.keep {
+        found.boxes.push(spare.all.boxes[i])
+        found.scores.push(spare.all.scores[i])
+        found.classes.push(spare.all.classes[i])
+    }
+}
+
+/// The `o.before` best scores over `o.lowest` in one map, best first. With equal scores the earlier
+/// cell wins, then the earlier class.
+priv fn best_places(map: [f32], classes: u64, o: Limits, mut best: Candidates) {
+    best.scores.clear()
+    best.places.clear()
+    if o.before == 0 { return }
+    let wide = classes + 5
+    // Once `before` places are known, a new one must beat the worst of them. Later places lose ties,
+    // so `>` is right.
+    let bar = o.lowest
+    let room = std.num.min(o.before, map.len()) * 2 + 64
+    for cell in 0..map.len() / wide {
+        let v = map[cell * wide..(cell + 1) * wide]
+        let near = sigmoid(v[classes + 4])
+        // No class can lift the score above the root of `near`.
+        if !(near.sqrt() > bar) { continue }
+        // What a class needs at least before its sigmoid, a little less to be safe. It saves most
+        // of the exponentials. Close to 1 rounding makes it useless.
+        let share = bar * bar / near
+        let least = if share < 0.99 { std.f32.ln(share / (1.0 - share)) - 0.01 } else { 0.0 }
+        for class in 0..classes {
+            if !(v[class] > least) { continue }
+            let score = (sigmoid(v[class]) * near).sqrt()
+            if score > bar {
+                best.scores.push(score)
+                best.places.push(cell * classes + class)
+            }
+        }
+        if best.scores.len() >= room {
+            keep_best(mut best, o.before)
+            bar = best.scores[best.scores.len() - 1]
+        }
+    }
+    keep_best(mut best, o.before)
+}
+
+/// Sorts the candidates and drops all but the first `count`.
+priv fn keep_best(mut c: Candidates, count: u64) {
+    vein.cv.by_score(c.scores, mut c.order)
+    c.spare_scores.clear()
+    c.spare_places.clear()
+    for i in 0..std.num.min(count, c.order.len()) {
+        c.spare_scores.push(c.scores[c.order[i]])
+        c.spare_places.push(c.places[c.order[i]])
+    }
+    std.mem.swap(mut c.scores, mut c.spare_scores)
+    std.mem.swap(mut c.places, mut c.spare_places)
 }
 
 priv fn sigmoid(x: f32) -> f32 { 1.0 / (1.0 + std.f32.exp(-x)) }
 priv fn inside(v: f64, side: u64) -> f32 { std.f64.clamp(v, 0.0, side.to_f64()).to_f32() }
-
-priv fn copy(from: vein.cv.Found, i: u64, mut to: vein.cv.Found) {
-    to.boxes.push(from.boxes[i])
-    to.scores.push(from.scores[i])
-    to.classes.push(from.classes[i])
-}
-
-priv fn best_first(scores: [f32], mut order: Vec<u64>) {
-    order.clear()
-    for i in 0..scores.len() { order.push(i) }
-    std.slice.sort_unstable_by(mut order, { (a: u64, b: u64) -> Ordering =>
-        if scores[a] > scores[b] { .Less } else if scores[a] < scores[b] { .Greater } else { a.cmp(b) }
-    })
-}

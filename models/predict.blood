@@ -110,7 +110,7 @@ pub fn Viewer.read(mut v: Viewer, out: [f32], lowest: f32) fails { vein.Error } 
             let whole = vein.cv.Box2 { x0: 0.0, y0: 0.0, x1: v.w.to_f32(), y1: v.h.to_f32() }
             v.found.clear()
             shares(out, v.reading is .Shares, mut v.found.scores)
-            best_first(v.found.scores, mut v.order)
+            vein.cv.by_score(v.found.scores, mut v.order)
             for i in v.order {
                 if v.found.scores[i] > lowest { v.items.push(Item { area: whole, score: v.found.scores[i], class: i.to_u32(), track: 0 }) }
             }

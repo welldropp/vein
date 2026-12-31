@@ -30,7 +30,7 @@ pub fn nms(boxes: [Box2], scores: [f32], threshold: f32, mut order: Vec<u64>, mu
 }
 
 /// Fills `order` with the indices of `scores`, best first; scores that are not numbers are left out.
-priv fn by_score(scores: [f32], mut order: Vec<u64>) {
+pub fn by_score(scores: [f32], mut order: Vec<u64>) {
     order.clear()
     for i in 0..scores.len() { if scores[i] == scores[i] { order.push(i) } }
     std.slice.sort_unstable_by(mut order, { (a: u64, b: u64) -> Ordering =>
@@ -74,10 +74,17 @@ priv fn slope(b: Box2) -> f32 {
 
 /// Non-maximum suppression in which only boxes of the same class suppress each other.
 pub fn nms_by_class(boxes: [Box2], scores: [f32], classes: [u32], threshold: f32, mut order: Vec<u64>, mut keep: Vec<u64>) fails { Error } {
+    first_by_class(boxes, scores, classes, threshold, std.u64.MAX, mut order, mut keep)?
+}
+
+/// The first `most` boxes that `nms_by_class` would keep. It stops there, which saves time when
+/// there are many more.
+pub fn first_by_class(boxes: [Box2], scores: [f32], classes: [u32], threshold: f32, most: u64, mut order: Vec<u64>, mut keep: Vec<u64>) fails { Error } {
     if boxes.len() != scores.len() || boxes.len() != classes.len() { fail Error.BadBuffer }
     by_score(scores, mut order)
     keep.clear()
     for i in order {
+        if keep.len() == most { break }
         let clear = for k in keep {
             if classes[i] == classes[k] && iou(boxes[i], boxes[k]) > threshold { break false }
         } else { true }

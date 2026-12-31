@@ -121,6 +121,69 @@ test "detections come best first, without doubles, inside the picture" {
     assert (try { f.detect(out[1..], Limits {}, mut spare, mut found)? }) is .Err(.BadShape)
 }
 
+/// `detect` written the long way: every score is worked out and sorted.
+priv fn slow(f: Fcos, out: [f32], o: Limits) -> vein.cv.Found fails { vein.cv.Error } {
+    let (all, wide, first) = (vein.cv.Found.new(), f.classes + 5, 0u64)
+    for stride in [8u64, 16, 32, 64, 128] {
+        let (across, cells) = (f.width / stride, f.height / stride * (f.width / stride))
+        let level = vein.cv.Found.new()
+        for i in 0..cells * f.classes {
+            let v = out[(first + i / f.classes) * wide..]
+            let score = (sigmoid(v[i % f.classes]) * sigmoid(v[f.classes + 4])).sqrt()
+            if !(score > o.lowest) { continue }
+            let (x, y, s) = ((i / f.classes % across * stride).to_f64(), (i / f.classes / across * stride).to_f64(), stride.to_f64())
+            let half = f.offset.to_f64() * s
+            level.boxes.push(vein.cv.Box2 {
+                x0: inside(x + half - v[f.classes].to_f64() * s, f.width), y0: inside(y + half - v[f.classes + 1].to_f64() * s, f.height),
+                x1: inside(x + half + v[f.classes + 2].to_f64() * s, f.width), y1: inside(y + half + v[f.classes + 3].to_f64() * s, f.height),
+            })
+            level.scores.push(score)
+            level.classes.push((i % f.classes).to_u32())
+        }
+        let order: Vec<u64> = []
+        vein.cv.by_score(level.scores, mut order)
+        for i in 0..std.num.min(o.before, order.len()) {
+            all.boxes.push(level.boxes[order[i]])
+            all.scores.push(level.scores[order[i]])
+            all.classes.push(level.classes[order[i]])
+        }
+        first += cells
+    }
+    let (order, keep, found) = (Vec.new<u64>(), Vec.new<u64>(), vein.cv.Found.new())
+    vein.cv.nms_by_class(all.boxes, all.scores, all.classes, o.overlap, mut order, mut keep)?
+    for i in 0..std.num.min(o.most, keep.len()) {
+        found.boxes.push(all.boxes[keep[i]])
+        found.scores.push(all.scores[keep[i]])
+        found.classes.push(all.classes[keep[i]])
+    }
+    found
+}
+
+test "detecting takes no shortcut that changes the answer" {
+    let f = scene()?
+    let rng = std.rand.seeded(3)
+    let (spare, found, seen) = (Spare.new(), vein.cv.Found.new(), 0u64)
+    for round in 0..40u64 {
+        let out = Vec.filled<f32>(f.cells() * (f.classes + 5), 0.0)
+        for v in mut out {
+            v = (rng.next() >> 40).to_f32() / 16777216.0 * 6.0 - 4.0
+            // Steps of a half make many equal scores.
+            if round % 2 == 0 { v = std.f32.floor(v * 2.0) / 2.0 }
+        }
+        if round % 5 == 4 { for v in mut out { v *= 30.0 } }
+        let o = Limits { lowest: [0.0f32, 0.05, 0.3, 0.7][round % 4], before: [0u64, 1, 20, 150, 1000][round % 5], most: [1u64, 100, 100000][round % 3], overlap: 0.5 }
+        f.detect(out, o, mut spare, mut found)?
+        let want = slow(f, out, o)?
+        assert found.scores == want.scores && found.classes == want.classes
+        for i in 0..want.boxes.len() {
+            let (a, b) = (found.boxes[i], want.boxes[i])
+            assert a.x0 == b.x0 && a.y0 == b.y0 && a.x1 == b.x1 && a.y1 == b.y1
+        }
+        seen += want.scores.len()
+    }
+    assert seen > 2000
+}
+
 test "detecting allocates nothing once the buffers have grown" {
     let f = scene()?
     let cells: Vec<(u64, u64, f32)> = []
