@@ -4,6 +4,8 @@ Update this file whenever something starts or stops working. Every line names th
 
 Checked on 31 December 2026: Linux x86-64, 4 cores of an Intel Xeon at 2.1 GHz, Blood 0.0.28, PyTorch 2.15.0, torchvision 0.29.2, OpenCV 5.1.0, Pillow 13.0.0, pycocotools 2.0.11, Node.js 22.
 
+Every test also passes on GitHub's Linux machines, except the two that need downloaded photos and are skipped there: `.github/workflows/ci.yml`.
+
 ## Networks
 
 | Works | Proof |
@@ -37,7 +39,6 @@ Sizes include 1x1, 1xN, Nx1 and odd ones; contents are random, extreme and flat.
 ## Not checked here
 
 - macOS, Windows, arm64, browsers and any GPU.
-- The CI workflow: it has not run on GitHub yet.
 - Speed of the filters outside the edge pipeline, and speed on arm64.
 - mAP of a real detector. The scores are compared on made-up boxes; reference detectors come with M4.
 
