@@ -113,11 +113,12 @@ def test_one_step_from_the_same_weights(parity, tmp_path, name):
     torch.manual_seed(3)
     model = ConvNext(7) if name == "convnext" else torchvision_model(name, 7)
     warm_up(model)
+    n, rate = CLASSIFIERS.get(name, 8), 0.1 if name == "convnext" else 0.002
+    x, labels = pictures(n), torch.randint(0, 7, (n,))
+    steady(model, x, labels, rate)
     parity("model", name, 7, SIDE, SIDE, tmp_path / "fresh")
     save_file(weights(model), tmp_path / "warm")
     parity("adopt", tmp_path / "fresh", tmp_path / "warm", tmp_path / "m")
-    n, rate = CLASSIFIERS.get(name, 8), 0.1 if name == "convnext" else 0.002
-    x, labels = pictures(n), torch.randint(0, 7, (n,))
     save_file({"x": nhwc(x), "labels": labels.float()}, tmp_path / "data")
     want = one_step(copy.deepcopy(model).double(), x.double(), labels, rate)
     # Otherwise the comparison would measure the test and not Vein.
@@ -177,6 +178,21 @@ def detector_step(model, x, targets, rate):
             sum(parts.values()).backward()
             torch.optim.SGD(model.parameters(), rate).step()
     return np.array(out)
+
+
+def steady(model, x, labels, rate):
+    """Trains on until the step doesn't magnify rounding, which it does at some weights and not at
+    others. Which ones depends on the processor. The judges are PyTorch's two ways to compute in
+    `f32`, with oneDNN and without; Vein's answer plays no part."""
+    for _ in range(12):
+        want, off = one_step(copy.deepcopy(model).double(), x.double(), labels, rate), 0.0
+        for fast in (True, False):
+            with torch.backends.mkldnn.flags(enabled=fast):
+                off = max(off, np.abs(np.subtract(one_step(copy.deepcopy(model), x, labels, rate), want)).max())
+        if off < 1e-5:
+            return
+        warm_up(model, 10)
+    raise AssertionError(f"PyTorch's own f32 is off by {off:.1e}")
 
 
 def warm_detector(name, classes, height, width, steps):

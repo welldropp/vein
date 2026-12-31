@@ -49,7 +49,7 @@ Every test also passes on GitHub's Linux machines, except the two that need down
 
 ## Reference networks and your own blocks
 
-"One step" means: the same starting weights, one SGD step, and the loss before and after it within 1e-4 of PyTorch in `f64`. PyTorch's own `f32` must pass the same limit in each test. The weights come from a few steps of PyTorch training, because fresh ones make even PyTorch's `f32` and `f64` differ by more.
+"One step" means: the same starting weights, one SGD step, and the loss before and after it within 1e-4 of PyTorch in `f64`. PyTorch's own `f32` must pass the same limit in each test. The weights come from a few steps of PyTorch training, because at some weights a step magnifies rounding and even PyTorch's `f32` and `f64` differ by more. The test trains on until PyTorch's own two ways to compute in `f32` agree with its `f64`.
 
 | Works | Proof |
 |---|---|

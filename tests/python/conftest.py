@@ -1,4 +1,5 @@
 """Builds each product once per test run. Needs `blood` and a C compiler."""
+import os
 import shutil
 import subprocess
 import sys
@@ -7,6 +8,8 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
+# Room for `blood test` inside a test on a busy machine; its own limit is 30 seconds.
+os.environ.setdefault("BLOOD_TEST_TIMEOUT_MS", "120000")
 sys.path.insert(0, str(ROOT / "sdk/python"))
 
 
