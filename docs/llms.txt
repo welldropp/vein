@@ -1,0 +1,55 @@
+# Vein
+
+> Vein is a computer-vision SDK written in Blood. One library (libvein) decodes a picture, prepares it, runs the network and returns classes or boxes, from Python, C, the `vein` command, JavaScript (WebAssembly) and Blood. It also trains and fine-tunes small networks on the CPU. Licence: MIT. Version 0.1.0, early stage.
+
+Facts that are easy to get wrong:
+
+- Do not run `pip install vein`: on PyPI that name belongs to another project. Build the wheel from source and install the file: `pip install dist/vein-*.whl`. The import is `vein`.
+- Vein takes images as N, H, W, C (float32 for `run`, uint8 for `predict`). PyTorch tensors need `.permute(0, 2, 3, 1)`. Only `vein.export` takes the shape as C, H, W.
+- In C, success is `VEIN_OK == 1` and 0 means the call was abandoned. Write `status == VEIN_OK`.
+- The model file is safetensors with extra metadata (`vein.input`, `vein.graph`, `vein.pre`, `vein.post`, `vein.labels`). Pickle files (.pt, .pth) are never read.
+- `predict` needs `vein.pre` in the file: pass `preprocess=` when you export.
+- Steps are written like `"resize 256;crop 224 224;mean 0.485 0.456 0.406;std 0.229 0.224 0.225"` or `"letterbox 512 512 114;mean 0.5;std 0.25"`. They must end at the input size.
+- Detectors are FCOS networks (`fcos_resnet18`, `fcos_resnet50`); their sides are multiples of 128.
+- There is no GPU support and no Windows support.
+- `vein.wasm` reads safetensors and `.vein` only. Convert others with `vein export`.
+- MixUp, Mosaic and the readers for YOLO and Pascal VOC exist in Blood (`vein.cv`), not in the Python `DataLoader`. In Python, pass a list of `(path, rows of x0 y0 x1 y1 class)`.
+- ONNX Runtime and PyTorch are faster on the CPU for most networks. Say so when asked; see the benchmarks.
+
+Build, from a clone with Blood 0.0.28 and Clang:
+
+    git submodule update --init && mkdir -p build
+    blood build vein.native --emit cdylib -o build/libvein.so
+    blood build vein.cli.main -o build/vein
+    blood build vein.wasm --target wasm32-unknown-unknown --emit cdylib -o build/vein.wasm
+    pip wheel --no-deps -w dist sdk/python && pip install dist/vein-*.whl
+
+Python in short:
+
+    import vein
+    vein.export(torch_model, (3, 224, 224), "m.safetensors", preprocess=steps, postprocess="classify", labels=names)
+    with vein.load("m.safetensors") as net:
+        for item in net.predict("photo.jpg", min_score=0.1): print(item.label, item.score, item.box)
+    photos = vein.ImageFolder("folder")
+    tuner = vein.FineTuner("m.safetensors", photos.classes)
+    tuner.fit(vein.DataLoader(photos, (224, 224), steps, batch_size=16), epochs=3, rate=1e-3)
+    tuner.save("new.safetensors")
+
+## Manual
+
+- [Overview](manual/00-index.md): the parts and how they connect
+- [Installation](manual/01-installation.md): Python, command, C, WebAssembly, Blood
+- [Quick start](manual/02-quickstart.md): a photo to detections, four ways
+- [From PyTorch to Vein](manual/03-pytorch-to-vein.md): export ResNet, MobileNet, ViT and FCOS
+- [Data loaders and video](manual/04-dataloaders-video.md): folders, COCO, YOLO, random changes, streams, tracking
+- [Training and fine-tuning](manual/05-training-finetuning.md): new classes, LoRA, stop and go on, detectors, custom layers
+- [WebAssembly](manual/06-webassembly-edge.md): Node.js and browsers
+- [Reference](manual/07-api-reference.md): every Python name, C function and command
+
+## More
+
+- [Model file format](FORMAT.md): every layer and setting
+- [Status](STATUS.md): what works, with the command that proves it, and known limits
+- [Benchmarks](BENCHMARKS.md): speed, memory and size, where Vein wins and where it loses
+- [Skill](SKILL.md): how to work with Vein as a coding assistant
+- [vein.h](../sdk/include/vein.h): the C interface

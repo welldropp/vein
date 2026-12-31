@@ -1,0 +1,67 @@
+# Builds the files of a release and keeps them with the run for 14 days, for the owner to look at.
+# It publishes nothing: no package index, no GitHub release. docs/RELEASING.md has those steps.
+name: release
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+          fetch-depth: 0
+      - uses: ./.github/actions/blood
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          sudo apt-get update && sudo apt-get install -y clang lld
+          pip install numpy setuptools wheel
+      - run: scripts/verify_release.sh
+
+  build:
+    needs: verify
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+      - uses: ./.github/actions/blood
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: |
+          if [ "$RUNNER_OS" = Linux ]; then sudo apt-get update && sudo apt-get install -y clang lld; else brew install lld; fi
+          pip install numpy setuptools wheel
+      - run: scripts/package_release.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vein-${{ matrix.runner }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+  collect:
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: cd dist && rm -f SHA256SUMS && sha256sum -- * | tee /tmp/sums && mv /tmp/sums SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vein-release
+          path: dist/
+          retention-days: 14

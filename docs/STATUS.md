@@ -10,7 +10,7 @@ Every test also passes on GitHub's Linux machines, except the two that need down
 
 | Works | Proof |
 |---|---|
-| Vein's 584 Blood tests: image codecs (471), vision, engines, model reader, trainer, reference networks, command line, custom block gradients | `blood test` (also runs Heme's own) |
+| Vein's 585 Blood tests: image codecs (471), vision, engines, model reader, trainer, reference networks, command line, custom block gradients | `blood test` (also runs Heme's own) |
 | Gradients of the MNIST network within 1e-5 of PyTorch | `pytest tests/python/test_gradients.py` |
 | MNIST after two epochs of training: 98.38% (97.90% after one), about 12,000 images per second | `app/`, run by hand with the dataset |
 | ResNet-18 and MobileNetV2 with **pretrained weights** on 100 COCO photos: every top class as PyTorch. Largest difference, relative to the largest output: 1.6e-5 with the core engine, 2.3e-5 with Heme | `python tools/fetch_pretrained.py`, then `pytest tests/python/test_pretrained.py` |
@@ -18,7 +18,7 @@ Every test also passes on GitHub's Linux machines, except the two that need down
 | The exporter refuses what Vein can't reproduce; 3,000 damaged network descriptions are refused or run, and none traps | same |
 | F16 and BF16 files; 300 damaged model files are refused without a trap; `vein.h` agrees with the compiler's header | `pytest tests/python/test_bridge.py` |
 | Both engines within 1e-5 of PyTorch | `pytest tests/python/test_engines.py` |
-| WebAssembly module, 493,224 bytes, same answers in Node.js | `pytest tests/python/test_wasm.py` |
+| WebAssembly module, 495,011 bytes, same answers in Node.js | `pytest tests/python/test_wasm.py` |
 
 ## C, Python, browser and command line
 
@@ -31,7 +31,7 @@ Every test also passes on GitHub's Linux machines, except the two that need down
 | A detector trained from nothing through the Python package finds the objects in made-up pictures | same |
 | Networks with several outputs, exported as safetensors and ONNX: within 1e-5 of PyTorch and ONNX Runtime | same |
 | `vein info`, `predict`, `train`, `finetune`, `eval`, `export` and `bench`; the same seed writes the same file; a saved run goes on; mistakes get a reason, not a crash | `pytest tests/python/test_cli.py` |
-| The Linux x86-64 wheel holds the library and all licence texts, and runs away from the repository without PyTorch | `pytest tests/python/test_wheel.py` |
+| The Linux x86-64 wheel, as `vein` and as `vein-cv`, holds the library and all licence texts, and runs away from the repository without PyTorch | `pytest tests/python/test_wheel.py` |
 | On GitHub's arm64 Linux (Ubuntu 24.04) and macOS 15 (Apple silicon) machines: the wheel, the Python package, the photo test above, both engines, and the Blood tests of `core`, `cv`, `models` and `sdk` | `.github/workflows/ci.yml`, job `wheel`: `test_wheel.py`, `test_sdk.py`, `test_gate.py`, `test_engines.py` |
 | The camera demo in Chromium, with a made-up camera: finds and follows the objects, and asks no other server for anything | `pytest tests/python/test_demo.py` |
 
@@ -56,6 +56,7 @@ Every test also passes on GitHub's Linux machines, except the two that need down
 | ResNet-18 and 50, MobileNetV2 and V3, ViT-B/16 written in Blood: one step agrees; names, shapes and initial values as torchvision, and the same description as the exporter writes for torchvision's network | `pytest tests/python/test_models.py` |
 | FCOS, a detector without anchor boxes, on ResNet-18 and 50: one step agrees in all three parts of the loss; the same boxes and classes as torchvision, scores within 1e-5 | same |
 | FCOS on both engines and in ONNX Runtime within 1e-4 of PyTorch, relative to the largest output | same |
+| Choosing the best candidates as they come gives exactly the boxes that sorting all of them gives | same |
 | Turning outputs into boxes allocates nothing once its buffers have grown | `blood test models` |
 | The ConvNeXt block in `examples/custom_block`: every gradient equals a measured slope, and one step agrees with torchvision's block | `blood test examples/custom_block`, `pytest tests/python/test_models.py` |
 | A repository outside this one, made with the commands in `examples/custom_block/README.md`, tests, trains and ships its own block without editing Vein; PyTorch loads the result with the same outputs, within 1e-5 | `pytest tests/python/test_custom_block.py` |
@@ -88,6 +89,17 @@ Sizes include 1x1, 1xN, Nx1 and odd ones; contents are random, extreme and flat.
 | The next batch is prepared on another thread with two buffers that go back and forth | `blood test cv` |
 | The edge pipeline takes less time than single-threaded OpenCV; see `BENCHMARKS.md` | `pytest -s tests/python/test_cv.py -k report_speed` |
 
+## Manual and release
+
+| Works | Proof |
+|---|---|
+| Every page of `docs/manual`, from cloning to the browser: each block of code runs as printed and prints what the page says. 4 are left out and marked with the reason: two start a web server that keeps running, two need a camera | `pytest tests/python/test_docs.py` |
+| The reference names every Python name, C function and command | same |
+| Licences, one version everywhere, size of `vein.wasm`, clean installation of the wheel, and the whole git history without secrets | `scripts/verify_release.sh` |
+| The files of a release for Linux x86-64 and arm64 and macOS on Apple silicon | `scripts/package_release.sh`, in `.github/workflows/ci.yml` on each push |
+
+Nothing is published: no package index, no GitHub release. `docs/RELEASING.md` has the owner's steps.
+
 ## Not checked here
 
 - Windows, any GPU, and browsers other than Chromium. A real camera.
@@ -105,12 +117,12 @@ Sizes include 1x1, 1xN, Nx1 and odd ones; contents are random, extreme and flat.
 - `prefetch` can't be called directly inside a loop with Blood 0.0.28. Put one pass over the data in its own function.
 - Heme stops on matrices with more than 1,000,000 columns, so Vein gives it large batches in slices.
 - `raster`, `ndimage` and `skimage` from blood-numerics could not be opened from here, so the filters are Vein's own.
-- ONNX Runtime is 2 to 3 times faster; see `BENCHMARKS.md`.
+- ONNX Runtime runs networks 2.6 to 7 times faster on the machine measured; see `BENCHMARKS.md`.
 - C and Python reach pictures, networks, videos and training. The filters and warps of `vein.cv` are for Blood programs.
-- Training runs on the CPU only, and PyTorch's is 3 to 4.5 times faster; see `BENCHMARKS.md`.
+- Training runs on the CPU only, and PyTorch's is 2 to 4.5 times faster; see `BENCHMARKS.md`.
 - `vein finetune` and `FineTuner` give classifiers a new last layer. A detector keeps its classes.
 - x86-64 builds need a processor with AVX2 (2013 or later). The Linux wheel needs glibc 2.34 or later.
-- Running a network on several threads still allocates: 547 times per picture for MobileNetV2. On one thread it doesn't.
+- Running a network on several threads still allocates: about 550 times per picture for MobileNetV2. On one thread it doesn't.
 - ONNX transformers from other programs are refused, and so is ConvNeXt from PyTorch's newer exporter. Quantised GGUF tensors are refused.
 - The browser module reads safetensors and `.vein`, not GGUF or ONNX.
 - A model has one input. Networks with several outputs run on the core engine only, and `predict` reads the first.

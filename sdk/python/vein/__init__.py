@@ -4,6 +4,7 @@ from .bridge import Item, Library, Model, Result, VeinError, Video, load
 from .data import CocoObjects, DataLoader, ImageFolder
 from .train import FineTuner, Trainer, accuracy, convert, reference
 
+__version__ = "0.1.0"
 __all__ = [
     "CocoObjects", "DataLoader", "ExportError", "FineTuner", "ImageFolder", "Item", "Library", "Model", "Result",
     "Trainer", "VeinError", "Video", "accuracy", "convert", "export", "export_model", "hub", "load", "reference",

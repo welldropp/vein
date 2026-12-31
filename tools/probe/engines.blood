@@ -32,3 +32,40 @@ pub fn p_engine(file: [u8], input: [f32], n: u32, engine: u32, reps: u32, mut ou
         best
     }
 }
+
+/// How many heap allocations one run of a model file on the core engine takes, after three to warm
+/// up, or -1 if it can't be loaded. `BLOOD_THREADS` sets the number of threads.
+@export("probe_run_allocs")
+pub fn p_run_allocs(file: [u8], input: [f32], n: u32) -> f64 {
+    provide { std.tasks.PoolTasks, vein.NoCustom } {
+        let loaded: Result<vein.Model, vein.Error> = try { vein.Model.load(file)? }
+        let net = match move loaded { .Ok(m) => move m, .Err(_) => { return -1.0 } }
+        let e = vein.Infer.new(move net)
+        for _ in 0..3 { let _ = e.run(n.to_u64(), input) }
+        let before = std.perf.heap_allocs()
+        for _ in 0..10 { let _ = e.run(n.to_u64(), input) }
+        (std.perf.heap_allocs() - before).to_f64() / 10.0
+    }
+}
+
+/// Nanoseconds that turning one network output into an answer takes: the median of `reps` turns
+/// after one to warm up, or 0 on failure. The answer is about a grey picture of `side` by `side`.
+@export("probe_answer_ns")
+pub fn p_answer(file: [u8], output: [f32], side: u32, reps: u32) -> u64 {
+    let read: Result<Vec<u64>, vein.Error> = try {
+        let net = provide { vein.NoCustom } { vein.Model.load(file)? }
+        let v = vein.models.Viewer.new(net.input(), net.output(), net.notes, false)?
+        let s = side.to_u64()
+        v.prepare(Vec.filled<u8>(s * s * 3, 114), s, s, 3) catch { _ => fail vein.Error.BadShape }
+        let times: Vec<u64> = []
+        for i in 0..reps + 1 {
+            let t = std.perf.now_ns()
+            v.read(output, -1.0)?
+            if i > 0 { times.push(std.perf.now_ns() - t) }
+        }
+        times
+    }
+    let times = match move read { .Ok(t) => move t, .Err(_) => { return 0 } }
+    std.slice.sort<u64>(mut times)
+    times[times.len() / 2]
+}

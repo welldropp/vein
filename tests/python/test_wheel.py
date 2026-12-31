@@ -28,20 +28,24 @@ assert losses[-1] < losses[0] and "torch" not in sys.modules
 """
 
 
-def test_wheel(built, tmp_path):
+@pytest.mark.parametrize("name", ["vein", "vein-cv"])
+def test_wheel(built, tmp_path, name):
     if not importlib.util.find_spec("setuptools"):
         pytest.skip("needs setuptools")
     clean = {k: v for k, v in os.environ.items() if k not in ("VEIN_LIB", "PYTHONPATH")}
     subprocess.run([sys.executable, "-m", "pip", "wheel", "-q", "--no-deps", "--no-build-isolation", "-w", tmp_path, ROOT / "sdk/python"],
-                   check=True, env={**clean, "VEIN_LIB": str(built[1])})
-    [wheel] = tmp_path.glob("vein_cv-*-py3-none-*.whl")
+                   check=True, env={**clean, "VEIN_LIB": str(built[1]), "VEIN_DIST_NAME": name})
+    stem = name.replace("-", "_")
+    [wheel] = tmp_path.glob(f"{stem}-*-py3-none-*.whl")
     assert wheel.stem.split("-")[-1].startswith(("manylinux_2_", "macosx_"))
     names = zipfile.ZipFile(wheel).namelist()
     for need in (built[1].name, "licenses/LICENSE", "licenses/THIRD_PARTY_LICENSES.md", "licenses/blood-THIRD-PARTY-NOTICES.md"):
         assert f"vein/{need}" in names
-    assert all(n.startswith(("vein/", "vein_cv-")) for n in names)
+    assert all(n.startswith(("vein/", f"{stem}-")) for n in names)
     home = tmp_path / "env"
     subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", home], check=True)
     python = home / "bin/python"
     subprocess.run([python, "-m", "pip", "install", "-q", "--no-deps", "--no-index", wheel], check=True, env=clean)
     subprocess.run([python, "-c", SCRIPT], check=True, cwd=tmp_path, env=clean)
+    said = subprocess.run([python, "-m", "pip", "show", name], check=True, env=clean, capture_output=True, text=True).stdout
+    assert f"Name: {name}\n" in said

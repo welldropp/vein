@@ -11,7 +11,7 @@ Vein is a vision SDK: a photo or video frame goes in, a finished answer comes ou
 | [BloodSpark](https://github.com/gl00mt1t4n/bloodspark) | The idea of reusing memory instead of allocating per step | Idea only. Its pool holds `f32` and `f64`; Vein keeps one pixel buffer per pipeline stage |
 | [BloodTorch](https://github.com/ismailferdi/BloodTorch) | The discipline of testing each function against a reference | Idea only. See `tests/python/test_cv.py` |
 
-Two engines run the same model. The core engine is the default everywhere: it was faster in every measurement, keeps the WebAssembly module at 440 KB and runs custom blocks. Heme can be selected in `libvein`; it checks our answers and leads to GPU features later. They share one memory layout, so the same loaded weights serve both.
+Two engines run the same model. The core engine is the default everywhere: it is much faster for MobileNets and on one thread, keeps the WebAssembly module below 500 KB and runs custom blocks. Heme can be selected in `libvein`: it is faster for ResNet-50 and Vision Transformers on several threads, it checks our answers, and it leads to GPUs later ([GPU_HANDOVER.md](GPU_HANDOVER.md)). They share one memory layout, so the same loaded weights serve both.
 
 ## How the prototype is reused
 
@@ -34,7 +34,7 @@ Moving the tape and the multiply was necessary, because Blood does not let a pac
 
 ## Repository tree
 
-`✓` exists and is tested. `M2` to `M6` is the milestone that adds it.
+`✓` exists and is tested.
 
 ```text
 vein/
@@ -73,15 +73,17 @@ vein/
 ├── app/                                   MNIST example and gradient dump ✓
 ├── jpg/                                   JPEG speed test                 ✓
 ├── models/                                reference networks, trainer    ✓
-├── examples/                              custom_block, c/                ✓
+├── examples/                              custom_block, c/, sample data   ✓
 ├── tests/python/                          PyTorch, OpenCV, C, WebAssembly ✓
 ├── tools/probe/  tools/parity/            let tests call Blood directly    ✓
-├── .github/workflows/ci.yml               every test on each push          ✓
+├── scripts/                               release checks and packaging    ✓
+├── .github/workflows/                     every test on each push; release files ✓
 └── docs/
     ├── BLUEPRINT.md  STATUS.md                                            ✓
     ├── BENCHMARKS.md                      measured numbers and scripts    ✓
-    ├── manual/                            the user manual                 M6
-    └── llms.txt  SKILL.md                 guides for coding assistants    M6
+    ├── manual/                            the user manual, run as a test  ✓
+    ├── llms.txt  SKILL.md                 guides for coding assistants    ✓
+    └── RELEASING.md  GPU_HANDOVER.md      what the owner does next        ✓
 ```
 
 ## How the parts connect

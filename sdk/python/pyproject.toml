@@ -3,8 +3,8 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "vein-cv"
-version = "0.1.0"
+name = "vein"
+dynamic = ["version"]
 description = "Run and train vision models with libvein"
 requires-python = ">=3.9"
 license = "MIT"
@@ -16,3 +16,6 @@ test = ["torch>=2.0", "safetensors>=0.4", "pillow", "pytest"]
 
 [tool.setuptools]
 packages = ["vein"]
+
+[tool.setuptools.dynamic]
+version = { attr = "vein.__version__" }

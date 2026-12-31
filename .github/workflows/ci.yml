@@ -8,22 +8,12 @@ jobs:
   test:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
-    env:
-      BLOOD_VERSION: 0.0.28
-      BLOOD_SHA256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
-      # The machines there are slower than the 30 seconds a test gets by default allow for.
-      BLOOD_TEST_TIMEOUT_MS: 120000
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
-      - name: Install Blood
-        run: |
-          f=blood-$BLOOD_VERSION-linux-x86_64.tar.gz
-          curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$f"
-          echo "$BLOOD_SHA256  $f" | sha256sum -c
-          mkdir -p "$HOME/blood" && tar xzf "$f" -C "$HOME/blood"
-          dirname "$(find "$HOME/blood" -name blood -type f | head -1)" >> "$GITHUB_PATH"
+          fetch-depth: 0 # the release check reads the whole history
+      - uses: ./.github/actions/blood
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -33,39 +23,25 @@ jobs:
           pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
           pip install numpy safetensors pillow==13.0.0 opencv-python-headless==5.1.0.95 pycocotools pytest setuptools wheel onnx onnxruntime onnxscript gguf
           npm install -g playwright && npx playwright install chromium
-      - run: python tools/check_licenses.py
       - run: blood check
       - run: blood test
+      # test_docs.py follows every page of docs/manual.
       - run: python -m pytest tests/python
+      - run: scripts/verify_release.sh
 
-  # Builds a wheel on each system and tries it there. Nothing is published or kept.
+  # Builds the release files on the other systems and tries the wheel there. Nothing is kept.
   wheel:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - runner: ubuntu-24.04-arm
-            blood: linux-arm64
-            sha256: 657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce
-          - runner: macos-15
-            blood: macos-arm64
-            sha256: 67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1
+        runner: [ubuntu-24.04-arm, macos-15]
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
-    env:
-      BLOOD_VERSION: 0.0.28
-      BLOOD_TEST_TIMEOUT_MS: 120000
     steps:
       - uses: actions/checkout@v4
         with:
           submodules: true
-      - name: Install Blood
-        run: |
-          f=blood-$BLOOD_VERSION-${{ matrix.blood }}.tar.gz
-          curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$f"
-          echo "${{ matrix.sha256 }}  $f" | shasum -a 256 -c
-          mkdir -p "$HOME/blood" && tar xzf "$f" -C "$HOME/blood"
-          dirname "$(find "$HOME/blood" -name blood -type f | head -1)" >> "$GITHUB_PATH"
+      - uses: ./.github/actions/blood
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
@@ -81,3 +57,4 @@ jobs:
           pip install numpy safetensors pillow==13.0.0 pytest setuptools wheel
       - run: blood test core cv models sdk
       - run: python -m pytest tests/python/test_wheel.py tests/python/test_sdk.py tests/python/test_gate.py tests/python/test_engines.py
+      - run: scripts/package_release.sh

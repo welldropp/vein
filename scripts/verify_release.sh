@@ -1,0 +1,123 @@
+#!/usr/bin/env bash
+# Checks that this commit could be released: licences, version, README, the size of vein.wasm, a
+# clean installation of the wheel, and the whole history of git. Prints a line for each check and
+# stops with status 1 if one failed. It uploads nothing.
+#
+#   scripts/verify_release.sh
+#
+# VEIN_PRIVATE_WORDS names a file, kept outside the repository, with one regular expression on each
+# line. None of them may occur anywhere in the history.
+set -uo pipefail
+cd "$(dirname "$0")/.."
+failed=0
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+check() { # NAME COMMAND...
+    if "${@:2}" >"$work/said" 2>&1; then
+        echo "ok      $1"
+    else
+        echo "FAILED  $1"
+        tail -20 "$work/said" | cut -c1-200 | sed 's/^/        /'
+        failed=1
+    fi
+}
+
+mit() { grep -q "MIT License" "$1" && grep -q "Permission is hereby granted" "$1"; }
+
+readme() {
+    local banner
+    banner=$(sed -n 's/.*<img src="\([^"]*banner[^"]*\)".*/\1/p' README.md | head -1)
+    [ -s "$banner" ] && grep -q "^## Quick start" README.md && grep -q "^## Licence" README.md
+}
+
+versions() {
+    local v
+    v=$(sed -n 's/^__version__ = "\(.*\)"/\1/p' sdk/python/vein/__init__.py)
+    [ -n "$v" ] || return 1
+    grep -q "name: \"vein\", version: \"$v\"" sdk/cli/main.blood || { echo "sdk/cli/main.blood has another version"; return 1; }
+    grep -q "^Vein $v " docs/manual/00-index.md || { echo "the manual has another version"; return 1; }
+    grep -q "Version $v," docs/llms.txt || { echo "docs/llms.txt has another version"; return 1; }
+    # On a tag, the tag must say the same.
+    if [ "${GITHUB_REF_TYPE:-}" = tag ] && [ "$GITHUB_REF_NAME" != "v$v" ]; then echo "tag $GITHUB_REF_NAME, version $v"; return 1; fi
+}
+
+wasm() {
+    blood build vein.wasm --target wasm32-unknown-unknown --emit cdylib -o "$work/vein.wasm" || return 1
+    local n
+    n=$(wc -c <"$work/vein.wasm")
+    echo "$n bytes"
+    [ "$n" -lt 500000 ]
+}
+
+wheel() { # DIST-NAME
+    local name=libvein.so home=$work/env-$1
+    [ "$(uname -s)" = Darwin ] && name=libvein.dylib
+    [ -f "$work/$name" ] || blood build vein.native --emit cdylib -o "$work/$name" || return 1
+    VEIN_LIB=$work/$name VEIN_DIST_NAME=$1 python3 -m pip wheel -q --no-deps --no-build-isolation -w "$work/$1" sdk/python || return 1
+    python3 -m venv --system-site-packages "$home" || return 1
+    "$home/bin/python" -m pip install -q --no-deps --no-index "$work/$1"/*.whl || return 1
+    (cd "$work" && env -u VEIN_LIB -u PYTHONPATH "$home/bin/python" -c "
+import sys, numpy as np, vein
+assert vein.__file__.startswith(sys.prefix), vein.__file__
+with vein.load(vein.reference('mobilenet_v3_small', 4, (64, 64))) as net:
+    assert net.run(np.zeros((1, 64, 64, 3), np.float32)).shape == (1, 4)")
+}
+
+whole_history() { [ "$(git rev-parse --is-shallow-repository)" = false ]; }
+
+# Every line that was ever added, in any commit on any branch.
+git log --all -p --no-color --format='%n%B' >"$work/history" 2>/dev/null
+
+nowhere() { ! grep -anE -m 5 "$@" "$work/history"; }
+
+secrets() {
+    nowhere -e '-----BEGIN [A-Z ]*PRIVATE KEY' -e '\bAKIA[0-9A-Z]{16}\b' -e '\bgh[pousr]_[A-Za-z0-9]{36}' -e '\bgithub_pat_[A-Za-z0-9_]{40}' \
+        -e '\bxox[abprs]-[A-Za-z0-9-]{10}' -e '\bAIza[A-Za-z0-9_-]{35}' -e '\bhf_[A-Za-z0-9]{30}' -e '\bpypi-[A-Za-z0-9_-]{50}' -e '\bnpm_[A-Za-z0-9]{36}' \
+        -e '\bsk-[A-Za-z0-9_-]{32}' -e 'eyJ[A-Za-z0-9_-]{15,}\.eyJ[A-Za-z0-9_-]{15,}\.'
+}
+
+# GitHub itself committed the first README when the repository was made.
+one_author() {
+    local people
+    people=$(git log --all --min-parents=1 --format='%an <%ae>%n%cn <%ce>' | sort -u)
+    echo "$people"
+    [ "$(wc -l <<<"$people")" -eq 1 ] || return 1
+    ! git log --all --format=%B | grep -iE '^[a-z-]+-by: '
+}
+
+no_local_files() {
+    ! git log --all --format= --name-only | sort -u | grep -E '(^|/)(\.env|id_rsa|credentials)|\.(pem|key|p12|safetensors|onnx|gguf|pt|pth|ckpt|wasm|so|dylib|whl)$'
+}
+
+no_large_files() {
+    local large
+    large=$(git rev-list --all --objects | git cat-file --batch-check='%(objecttype) %(objectsize) %(rest)' | awk '$1 == "blob" && $2 > 2000000')
+    echo "$large"
+    [ -z "$large" ]
+}
+
+no_private_words() { [ -s "$VEIN_PRIVATE_WORDS" ] && nowhere -i -f "$VEIN_PRIVATE_WORDS"; }
+
+check "LICENSE is the MIT licence" mit LICENSE
+check "image/LICENSE is the MIT licence" mit image/LICENSE
+check "every component and file has its licence recorded" python3 tools/check_licenses.py
+check "README.md with its banner" readme
+check "one version everywhere" versions
+check "vein.wasm is below 500,000 bytes" wasm
+check "the wheel installs and runs as vein" wheel vein
+check "the wheel installs and runs as vein-cv" wheel vein-cv
+check "the history is complete here" whole_history
+check "no secrets in the history" secrets
+check "one author, and nobody else credited" one_author
+check "no local, trained or built files in the history" no_local_files
+check "no file over 2 MB in the history" no_large_files
+if [ -n "${VEIN_PRIVATE_WORDS:-}" ]; then
+    check "no private words in the history" no_private_words
+else
+    echo "left out: private words, because VEIN_PRIVATE_WORDS isn't set"
+fi
+git diff --quiet HEAD && [ -z "$(git status --porcelain)" ] || echo "note: there are changes that aren't committed; the history checks don't see them"
+
+[ $failed = 0 ] && echo "ready" || echo "not ready"
+exit $failed

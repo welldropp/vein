@@ -3,6 +3,6 @@ Package {
     name: "probe"
     src: "."
     caps: [.Scheduler]
-    deps: [Dep { name: "vein.cv" }, Dep { name: "vein", caps: [.Scheduler] }, Dep { name: "vein.heme", caps: [.Scheduler] }, Dep { name: "heme" }, Dep { name: "image" }]
+    deps: [Dep { name: "vein.cv" }, Dep { name: "vein.models" }, Dep { name: "vein", caps: [.Scheduler] }, Dep { name: "vein.heme", caps: [.Scheduler] }, Dep { name: "heme" }, Dep { name: "image" }]
     ffi: Ffi { symbols: ["probe_*"] }
 }

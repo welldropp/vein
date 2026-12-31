@@ -1,0 +1,22 @@
+name: Install Blood
+description: Downloads the pinned compiler for this machine, checks it and puts it on the PATH
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      run: |
+        version=0.0.28
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64) name=linux-x86_64 sum=6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b ;;
+          Linux-ARM64) name=linux-arm64 sum=657610f36a2c0b04148a651f2f1308f58ef304e11f2991a4b7e0ad2207db1bce ;;
+          macOS-ARM64) name=macos-arm64 sum=67037f4b13d6e8eacfd9f320dac2a02f9f6fe393263bed06d02ba281db2d9ee1 ;;
+          *) echo "no compiler for $RUNNER_OS-$RUNNER_ARCH"; exit 1 ;;
+        esac
+        cd "$RUNNER_TEMP"
+        f=blood-$version-$name.tar.gz
+        curl -fsSLO "https://github.com/anomalyco/blood/releases/download/v$version/$f"
+        echo "$sum  $f" | shasum -a 256 -c
+        mkdir -p blood && tar xzf "$f" -C blood
+        dirname "$(find "$PWD/blood" -name blood -type f | head -1)" >> "$GITHUB_PATH"
+        # The machines there are slower than the 30 seconds a test gets by default allow for.
+        echo BLOOD_TEST_TIMEOUT_MS=120000 >> "$GITHUB_ENV"

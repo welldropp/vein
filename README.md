@@ -4,7 +4,7 @@
 
 <br>
 
-[quick start](#quick-start) | [what works](docs/STATUS.md) | [benchmarks](docs/BENCHMARKS.md) | [model format](docs/FORMAT.md) | [plan](docs/BLUEPRINT.md)
+[quick start](#quick-start) | [manual](docs/manual/00-index.md) | [what works](docs/STATUS.md) | [benchmarks](docs/BENCHMARKS.md) | [model format](docs/FORMAT.md) | [plan](docs/BLUEPRINT.md)
 
 [![ci](https://github.com/welldropp/vein/actions/workflows/ci.yml/badge.svg)](https://github.com/welldropp/vein/actions/workflows/ci.yml)
 [![licence](https://img.shields.io/badge/licence-MIT-green)](#licence)
@@ -26,7 +26,7 @@ A computer-vision SDK written in [Blood](https://github.com/anomalyco/blood). Tr
 - **Made for video.** Filters, preprocessing, detection and tracking make no heap allocation once their buffers have grown.
 - **No C dependencies.** Codecs, filters, engines and model reader are all Blood.
 - **Same answer everywhere.** One photo gives the same detections from C, Python, WebAssembly and the command line.
-- **Small on the web.** The WebAssembly module is 493 KB, detection and tracking included.
+- **Small on the web.** The WebAssembly module is 495 KB, detection and tracking included.
 
 See [measured speed, including where Vein is slower](docs/BENCHMARKS.md).
 
@@ -35,12 +35,17 @@ See [measured speed, including where Vein is slower](docs/BENCHMARKS.md).
 You need [Blood 0.0.28](https://github.com/anomalyco/blood#get-started), Clang 16 or newer, and Python 3.9 or newer.
 
 ```sh
+git clone https://github.com/welldropp/vein.git && cd vein
 git submodule update --init
 mkdir -p build
 blood build vein.native --emit cdylib -o build/libvein.so    # libvein.dylib on macOS
-pip install -e "sdk/python[export]"
-python -m vein        # exports a network and compares Vein with PyTorch
+pip wheel --no-deps -w dist sdk/python
+pip install dist/vein-*.whl torch torchvision safetensors
 ```
+
+> `pip install vein` on its own installs another project that has this name on PyPI. Vein isn't on any package index yet, so install the wheel you built.
+
+**[The manual](docs/manual/00-index.md)** goes on from here, step by step: [a photo to detections](docs/manual/02-quickstart.md) from Python, C, the command line and the browser, [exporting from PyTorch](docs/manual/03-pytorch-to-vein.md), [data and video](docs/manual/04-dataloaders-video.md), [training](docs/manual/05-training-finetuning.md), [WebAssembly](docs/manual/06-webassembly-edge.md) and [a reference](docs/manual/07-api-reference.md). A test runs every block of it. Coding assistants read [llms.txt](docs/llms.txt) and [SKILL.md](docs/SKILL.md).
 
 ### Export from PyTorch and run
 
@@ -268,14 +273,15 @@ To use your own architecture, write a `layer` for `vein.CustomBlock`. A block bu
 | Decoding images, inference, small-scale training on a CPU | Vein |
 | Shipping to C, Python, Node.js and browsers | Vein |
 
-There is no GPU support yet.
+There is no GPU support yet; [GPU_HANDOVER.md](docs/GPU_HANDOVER.md) is the plan. On a CPU, ONNX Runtime and PyTorch run networks faster than Vein: see [the benchmarks](docs/BENCHMARKS.md).
 
 ## Development
 
 ```sh
 blood check && blood test
 pip install torch torchvision numpy safetensors pillow==13.0.0 opencv-python-headless==5.1.0.95 pycocotools pytest setuptools wheel onnx onnxruntime onnxscript gguf
-python -m pytest tests/python    # the demo's test also needs Node.js and Playwright
+python -m pytest tests/python    # the browser tests also need Node.js and Playwright
+scripts/verify_release.sh
 ```
 
 ## Licence

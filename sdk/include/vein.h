@@ -52,9 +52,9 @@ uint32_t vein_abi_version(void);
  * `file` may be freed afterwards. On failure *model is 0. */
 int32_t vein_model_load(const uint8_t *file, size_t file_len, vein_model *model);
 
-/* Which engine runs a model. Both give the same answers to about 1e-4. Core is the default and was
- * faster on every convolutional network measured; see docs/BENCHMARKS.md. A network Heme can't run,
- * such as one with a custom block, loads on core; ask vein_model_engine() which was used. */
+/* Which engine runs a model. Both give the same answers to about 1e-4. Core is the default. Heme is
+ * faster for some networks on several threads; see docs/BENCHMARKS.md. A network Heme can't run, such
+ * as one with a custom block, loads on core; ask vein_model_engine() which was used. */
 typedef enum vein_engine {
     VEIN_ENGINE_AUTO = 0,
     VEIN_ENGINE_CORE = 1,

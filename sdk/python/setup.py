@@ -4,8 +4,9 @@
     blood build vein.native --emit cdylib -o build/libvein.so       # libvein.dylib on macOS
     pip wheel --no-deps -w build/wheels sdk/python
 
-`VEIN_LIB` names a library elsewhere. The wheel works with every Python 3 from 3.9 on, because the
-library doesn't use Python's own interface.
+`VEIN_LIB` names a library elsewhere. `VEIN_DIST_NAME=vein-cv` gives the same package that name,
+for an index on which `vein` belongs to somebody else; the import stays `vein`. The wheel works with
+every Python 3 from 3.9 on, because the library doesn't use Python's own interface.
 """
 import os
 import platform
@@ -21,6 +22,9 @@ from setuptools.command.build_py import build_py
 
 ROOT = Path(__file__).resolve().parents[2]
 NAME = "libvein.dylib" if sys.platform == "darwin" else "libvein.so"
+DIST = os.environ.get("VEIN_DIST_NAME") or "vein"
+if DIST not in ("vein", "vein-cv"):
+    raise SystemExit("VEIN_DIST_NAME must be vein or vein-cv")
 LIBRARY = Path(os.environ.get("VEIN_LIB") or ROOT / "build" / NAME)
 
 
@@ -84,6 +88,10 @@ class Build(build_py):
 
 
 class Compiled(Distribution):
+    def parse_config_files(self, *args, **kwargs) -> None:
+        super().parse_config_files(*args, **kwargs)
+        self.metadata.name = DIST
+
     def has_ext_modules(self) -> bool:
         return True
 

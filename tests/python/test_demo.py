@@ -66,7 +66,7 @@ def camera(rgb, path):
     path.write_bytes(b"YUV4MPEG2 W%d H%d F30:1 Ip A1:1 C420jpeg\n" % (rgb.shape[1], rgb.shape[0]) + frame * 10)
 
 
-@pytest.fixture
+@pytest.fixture(scope="session")
 def modules():
     """Where Node finds Playwright."""
     path = os.environ.get("NODE_PATH") or subprocess.run(["npm", "root", "-g"], capture_output=True, text=True).stdout.strip()
