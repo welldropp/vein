@@ -10,8 +10,8 @@ pub fn main() needs { std.sys.Fs } fails { std.sys.IoError } {
         let labels: [u8] = [3, 1, 4, 1, 5, 9, 2, 6]
         let out = net.to_bytes()
         for v in x { out.push_u32_le(v.to_bits()) }
-        let t = hema.Tape.new()
-        let input = t.leaf(hema.Shape { n: 8, h: 28, w: 28, c: 1 }, move x)
+        let t = vein.Tape.new()
+        let input = t.leaf(vein.Shape { n: 8, h: 28, w: 28, c: 1 }, move x)
         let (logits, vars) = net.forward(mut t, input)
         let loss = t.cross_entropy(logits, labels)
         t.backward(loss)

@@ -22,8 +22,8 @@ priv fn accuracy(net: Net, d: Digits) -> f64 needs { std.tasks.Tasks } {
         let n = std.num.min(500, total - at)
         let picks: Vec<u64> = []
         for i in 0..n { picks.push(at + i) }
-        let t = hema.Tape.new()
-        let x = t.leaf(hema.Shape { n, h: 28, w: 28, c: 1 }, batch(d.pixels, picks))
+        let t = vein.Tape.new()
+        let x = t.leaf(vein.Shape { n, h: 28, w: 28, c: 1 }, batch(d.pixels, picks))
         let (logits, _) = net.forward(mut t, x)
         for i in 0..n { if argmax(t.value(logits)[i * 10..i * 10 + 10]) == d.labels[at + i].to_u64() { hits += 1 } }
         at += n
@@ -50,8 +50,8 @@ pub fn main() needs { std.sys.Fs, std.sys.Stdio, std.sys.Env } fails { std.sys.I
                 let picks = order[s * 64..s * 64 + 64]
                 let labels: Vec<u8> = []
                 for p in picks { labels.push(train.labels[p]) }
-                let t = hema.Tape.new()
-                let x = t.leaf(hema.Shape { n: 64, h: 28, w: 28, c: 1 }, batch(train.pixels, picks))
+                let t = vein.Tape.new()
+                let x = t.leaf(vein.Shape { n: 64, h: 28, w: 28, c: 1 }, batch(train.pixels, picks))
                 let (logits, vars) = net.forward(mut t, x)
                 let loss = t.cross_entropy(logits, labels)
                 t.backward(loss)

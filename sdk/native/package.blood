@@ -1,8 +1,8 @@
-/// `hema.native`: the full `libhema` for desktop and server: model and image functions.
+/// `vein.native`: the full `libvein` for desktop and server: model and image functions.
 Package {
-    name: "hema.native"
+    name: "vein.native"
     src: "."
     caps: [.Scheduler]
-    deps: [Dep { name: "hema", caps: [.Scheduler] }, Dep { name: "hema.cabi", caps: [.Scheduler] }, Dep { name: "image" }]
-    ffi: Ffi { symbols: ["hema_*"] }
+    deps: [Dep { name: "vein", caps: [.Scheduler] }, Dep { name: "vein.cabi", caps: [.Scheduler] }, Dep { name: "image" }]
+    ffi: Ffi { symbols: ["vein_*"] }
 }

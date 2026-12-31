@@ -1,4 +1,4 @@
-export class HemaError extends Error {
+export class VeinError extends Error {
   readonly status: number;
 }
 export interface Model {
@@ -9,7 +9,7 @@ export interface Model {
   run(input: Float32Array, batch?: number): Float32Array;
   free(): void;
 }
-export interface Hema {
+export interface Vein {
   load(safetensors: Uint8Array): Model;
 }
-export function instantiate(source: BufferSource | WebAssembly.Module): Promise<Hema>;
+export function instantiate(source: BufferSource | WebAssembly.Module): Promise<Vein>;

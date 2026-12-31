@@ -1,6 +1,6 @@
 /// A reverse-mode autograd tape over NHWC `f32` tensors. Blood has no trait objects and no stored
 /// capturing closures, so each recorded step is one variant of the closed `Op` enum.
-namespace hema
+namespace vein
 
 @derive(Copy, Eq, Show)
 pub struct Shape { pub n: u64, pub h: u64, pub w: u64, pub c: u64 }

@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 import torch
 from conftest import ROOT
-from hema import ExportError, HemaError, export_sequential
+from vein import ExportError, VeinError, export_sequential
 from PIL import Image
 from safetensors.torch import load_file
 from torch import nn
@@ -71,7 +71,7 @@ class Doubled(nn.ReLU):
     [Doubled(), nn.Flatten(), nn.Linear(1, 1)],
     [],
 ])
-def test_export_refuses_what_hema_cannot_run(tmp_path, layers):
+def test_export_refuses_what_vein_cannot_run(tmp_path, layers):
     with pytest.raises(ExportError):
         export_sequential(nn.Sequential(*layers), (1, 8, 8), tmp_path / "m")
     assert not (tmp_path / "m").exists()
@@ -81,7 +81,7 @@ def test_damaged_files_fail_cleanly(lib, tmp_path):
     export_sequential(cnn(), (1, 28, 28), tmp_path / "m")
     good = (tmp_path / "m").read_bytes()
     for cut in [0, 7, 8, 100, len(good) // 2, len(good) - 1]:
-        with pytest.raises(HemaError) as e:
+        with pytest.raises(VeinError) as e:
             lib.load(good[:cut])
         assert e.value.status == -7
     rng = np.random.default_rng(0)
@@ -91,7 +91,7 @@ def test_damaged_files_fail_cleanly(lib, tmp_path):
             bad[at] = rng.integers(0, 256)
         try:
             lib.load(bytes(bad)).close()
-        except HemaError as e:
+        except VeinError as e:
             assert e.status < 0, e  # refused, never trapped
 
 
@@ -103,7 +103,7 @@ def test_wrong_graphs(lib, tmp_path, old, new, status):
     export_sequential(cnn(), (1, 28, 28), tmp_path / "m")
     data = (tmp_path / "m").read_bytes()
     assert old in data
-    with pytest.raises(HemaError) as e:
+    with pytest.raises(VeinError) as e:
         lib.load(data.replace(old, new))
     assert e.value.status == status
 
@@ -113,7 +113,7 @@ def test_handles_and_buffers(lib, tmp_path):
     net = lib.load(tmp_path / "m")
     f32p = ct.POINTER(ct.c_float)
     x, out = np.zeros(784, np.float32), np.zeros(10, np.float32)
-    run = lambda h, n_in, batch, n_out: lib._c.hema_model_run(  # noqa: E731
+    run = lambda h, n_in, batch, n_out: lib._c.vein_model_run(  # noqa: E731
         h, x.ctypes.data_as(f32p), n_in, batch, out.ctypes.data_as(f32p), n_out)
     h = net._handle
     assert run(h, 784, 1, 10) == 1
@@ -122,18 +122,18 @@ def test_handles_and_buffers(lib, tmp_path):
     assert run(0, 784, 1, 10) == -2 and run(h ^ 1 << 40, 784, 1, 10) == -2
     net.close()
     net.close()
-    assert run(h, 784, 1, 10) == -2 and lib._c.hema_model_free(h) == -2
+    assert run(h, 784, 1, 10) == -2 and lib._c.vein_model_free(h) == -2
     with pytest.raises(ValueError):
         net.run(np.zeros((1, 1, 28, 28), np.float32))
 
 
 def test_a_trap_is_never_reported_as_success(lib):
     handle = ct.c_uint64(5)
-    status = lib._c.hema_model_load(None, 8, ct.byref(handle))  # NULL with a non-zero length
+    status = lib._c.vein_model_load(None, 8, ct.byref(handle))  # NULL with a non-zero length
     assert status == 0
     assert lib._c.blood_last_trap_msg()
-    with pytest.raises(HemaError, match="trapped"):
-        lib._call("hema_model_load", None, 8, ct.byref(handle))
+    with pytest.raises(VeinError, match="trapped"):
+        lib._call("vein_model_load", None, 8, ct.byref(handle))
 
 
 def test_threads_share_one_model(lib, tmp_path):
@@ -159,7 +159,7 @@ def test_images(lib):
     jpeg = (ROOT / "image/fixtures/jpeg/baseline.jpg").read_bytes()
     assert lib.decode_image(jpeg).shape[:2] == lib.image_size(jpeg)[::-1]
     for bad, status in [(png[:60], -8), (b"not an image at all", -9)]:
-        with pytest.raises(HemaError) as e:
+        with pytest.raises(VeinError) as e:
             lib.decode_image(bad, (4, 4))
         assert e.value.status == status
 
@@ -169,14 +169,14 @@ def test_header_matches_the_library(built, tmp_path):
     out, so = built
     cc = shutil.which("clang") or shutil.which("cc")
     names = [l.split("(")[0].split()[-1] for l in (out / "generated.h").read_text().splitlines()
-             if l.startswith("extern") and " hema_" in l]
-    ours = (ROOT / "sdk/include/hema.h").read_text()
+             if l.startswith("extern") and " vein_" in l]
+    ours = (ROOT / "sdk/include/vein.h").read_text()
     assert len(names) == 7 and all(f" {n}(" in ours for n in names)
     (tmp_path / "t.c").write_text(
-        f'#include "{ROOT}/sdk/include/hema.h"\n#include "{out}/generated.h"\n'
-        "int main(void) { hema_model m = 9; uint32_t d[6];\n"
-        "  return hema_abi_version() == HEMA_ABI_VERSION && hema_model_load(0, 0, &m) == HEMA_E_WEIGHTS\n"
-        "    && m == 0 && hema_model_shape(m, d, 6) == HEMA_E_HANDLE ? 0 : 1; }\n")
+        f'#include "{ROOT}/sdk/include/vein.h"\n#include "{out}/generated.h"\n'
+        "int main(void) { vein_model m = 9; uint32_t d[6];\n"
+        "  return vein_abi_version() == VEIN_ABI_VERSION && vein_model_load(0, 0, &m) == VEIN_E_WEIGHTS\n"
+        "    && m == 0 && vein_model_shape(m, d, 6) == VEIN_E_HANDLE ? 0 : 1; }\n")
     subprocess.run([cc, "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic", tmp_path / "t.c", so,
                     f"-Wl,-rpath,{out}", "-o", tmp_path / "t"], check=True)
     subprocess.run([tmp_path / "t"], check=True)

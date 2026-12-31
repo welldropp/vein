@@ -1,6 +1,6 @@
 # Third-party licences
 
-Hema's own code is `MIT OR Apache-2.0`. This file lists everything else. Update it in the same commit that adds, upgrades or removes a component, after reading the component's own licence file.
+Vein's own code is `MIT OR Apache-2.0`. This file lists everything else. Update it in the same commit that adds, upgrades or removes a component, after reading the component's own licence file.
 
 Allowed for anything linked, vendored or copied: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, Zlib, Unlicense, public domain.
 
@@ -12,7 +12,7 @@ Allowed for anything linked, vendored or copied: MIT, Apache-2.0, BSD-2-Clause, 
 | image-rs 0.24.8 (VP8 loop filters, YUV coefficients and upsampling follow it) | inside `image/vp8/` | MIT or Apache-2.0, used under MIT | PistonDevelopers and image-rs contributors |
 | Heme v0.3.0, commit `ae2f45c` | `third_party/heme`, submodule, unchanged | MIT | 2026 Cameron Lyons |
 
-Hema builds only `third_party/heme/heme`, which is Blood code with no C. Its GPU engines are not built. The CUDA one needs NVIDIA's proprietary libraries, which Hema doesn't allow.
+Vein builds only `third_party/heme/heme`, which is Blood code with no C. Its GPU engines are not built. The CUDA one needs NVIDIA's proprietary libraries, which Vein doesn't allow.
 
 Changes made to `image/`: the test library in `package.blood` is fetched from Blood's release, and fixture paths in five test files point to `image/` instead of `pkg/image/`.
 
@@ -42,7 +42,7 @@ Blood `pkg/blas` 0.0.28 (MIT, 2026 Anomaly) is fetched the same way, but Heme li
 | Pillow, pytest | tests | MIT-CMU, MIT |
 | OpenCV (headless), torchvision | tests | Apache-2.0 with bundled parts, BSD-3-Clause |
 
-The default PyTorch wheel for Linux also installs NVIDIA's proprietary CUDA libraries. Hema never links or ships them.
+The default PyTorch wheel for Linux also installs NVIDIA's proprietary CUDA libraries. Vein never links or ships them.
 
 ## Planned: check each licence file again before adding
 

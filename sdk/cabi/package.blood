@@ -1,7 +1,7 @@
-/// `hema.cabi`: argument checks, handles and status codes shared by the C and WebAssembly builds.
+/// `vein.cabi`: argument checks, handles and status codes shared by the C and WebAssembly builds.
 Package {
-    name: "hema.cabi"
+    name: "vein.cabi"
     src: "."
     caps: []
-    deps: [Dep { name: "hema" }]
+    deps: [Dep { name: "vein" }]
 }

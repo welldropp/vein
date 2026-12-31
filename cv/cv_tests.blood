@@ -1,4 +1,4 @@
-namespace hema.cv
+namespace vein.cv
 
 priv fn picture(w: u64, h: u64, seed: u64) -> Vec<u8> {
     let rng = std.rand.seeded(seed)

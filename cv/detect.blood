@@ -1,5 +1,5 @@
 /// Detection post-processing.
-namespace hema.cv
+namespace vein.cv
 
 /// Corners in pixels, `x0 <= x1` and `y0 <= y1`.
 @derive(Copy, Show)
@@ -28,8 +28,7 @@ pub fn nms(boxes: [Box2], scores: [f32], threshold: f32, mut order: Vec<u64>, mu
         if scores[a] > scores[b] { .Less } else if scores[a] < scores[b] { .Greater } else { a.cmp(b) }
     })
     for i in order {
-        let clear = true
-        for k in keep { if iou(boxes[i], boxes[k]) > threshold { clear = false; break } }
+        let clear = for k in keep { if iou(boxes[i], boxes[k]) > threshold { break false } } else { true }
         if clear { keep.push(i) }
     }
 }

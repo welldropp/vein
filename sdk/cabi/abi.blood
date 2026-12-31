@@ -2,8 +2,8 @@
 /// functions, so `sdk/native` and `sdk/wasm` each list their exports and call into this file.
 ///
 /// Status codes start at 1 on purpose. When Blood code traps, the C wrapper returns 0, so 0 can
-/// never mean success. `sdk/include/hema.h` documents the same table; change both together.
-namespace hema.cabi
+/// never mean success. `sdk/include/vein.h` documents the same table; change both together.
+namespace vein.cabi
 
 pub const TRAPPED: i32 = 0
 pub const OK: i32 = 1
@@ -24,7 +24,7 @@ pub const ABI_VERSION: u32 = 0x0000_0001
 /// One call may process at most this many input values (1 GiB of `f32`).
 priv const MAX_VALUES: u64 = 1 << 28
 
-priv fn load_status(e: hema.Error) -> i32 {
+priv fn load_status(e: vein.Error) -> i32 {
     match e {
         .BadGraph => E_GRAPH,
         .BadShape => E_SHAPE,
@@ -33,11 +33,11 @@ priv fn load_status(e: hema.Error) -> i32 {
     }
 }
 
-pub fn model_load(file: [u8], mut model: u64) -> i32 needs { hema.CustomBlock } {
+pub fn model_load(file: [u8], mut model: u64) -> i32 needs { vein.CustomBlock } {
     model = 0
-    let loaded: Result<hema.Sequential, hema.Error> = try { hema.Sequential.load(file)? }
+    let loaded: Result<vein.Sequential, vein.Error> = try { vein.Sequential.load(file)? }
     match move loaded {
-        .Ok(net) => match std.hot.try_box_new_shared<hema.Sequential>(move net) {
+        .Ok(net) => match std.hot.try_box_new_shared<vein.Sequential>(move net) {
             .Ok(h) => { model = h; OK }
             .Err(_) => E_LIMIT,
         },
@@ -48,7 +48,7 @@ pub fn model_load(file: [u8], mut model: u64) -> i32 needs { hema.CustomBlock } 
 /// Writes input height, width, channels, then output height, width, channels.
 pub fn model_shape(model: u64, mut dims: [u32]) -> i32 {
     if dims.len() < 6 { return E_BUFFER }
-    let got = std.hot.try_with_box<hema.Sequential, [u64; 6]>(model, |m: hema.Sequential| -> [u64; 6] {
+    let got = std.hot.try_with_box<vein.Sequential, [u64; 6]>(model, |m: vein.Sequential| -> [u64; 6] {
         [m.input.h, m.input.w, m.input.c, m.output.h, m.output.w, m.output.c]
     })
     let .Some(d) = got else { return E_HANDLE }
@@ -57,16 +57,16 @@ pub fn model_shape(model: u64, mut dims: [u32]) -> i32 {
 }
 
 /// `room` is the caller's output capacity in values.
-priv fn run(m: hema.Sequential, input: [f32], n: u64, room: u64) -> Result<Vec<f32>, i32> needs { std.tasks.Tasks, hema.CustomBlock } {
+priv fn run(m: vein.Sequential, input: [f32], n: u64, room: u64) -> Result<Vec<f32>, i32> needs { std.tasks.Tasks, vein.CustomBlock } {
     let each = m.input.len()
     if n == 0 || n > MAX_VALUES / each || input.len() != n * each { return .Err(E_ARGUMENT) }
     if room / m.output.len() < n { return .Err(E_BUFFER) }
     .Ok(m.predict(n, input.to_vec()))
 }
 
-pub fn model_run(model: u64, input: [f32], batch: u32, mut output: [f32]) -> i32 needs { std.tasks.Tasks, hema.CustomBlock } {
+pub fn model_run(model: u64, input: [f32], batch: u32, mut output: [f32]) -> i32 needs { std.tasks.Tasks, vein.CustomBlock } {
     let room = output.len()
-    let got = std.hot.try_with_box<hema.Sequential, Result<Vec<f32>, i32>>(model, |m: hema.Sequential| -> Result<Vec<f32>, i32> {
+    let got = std.hot.try_with_box<vein.Sequential, Result<Vec<f32>, i32>>(model, |m: vein.Sequential| -> Result<Vec<f32>, i32> {
         run(m, input, batch.to_u64(), room)
     })
     let .Some(result) = got else { return E_HANDLE }
@@ -80,5 +80,5 @@ pub fn model_run(model: u64, input: [f32], batch: u32, mut output: [f32]) -> i32
 }
 
 pub fn model_free(model: u64) -> i32 {
-    if std.hot.try_box_drop<hema.Sequential>(model) { OK } else { E_HANDLE }
+    if std.hot.try_box_drop<vein.Sequential>(model) { OK } else { E_HANDLE }
 }

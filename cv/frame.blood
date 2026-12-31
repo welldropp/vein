@@ -2,7 +2,7 @@
 ///
 /// A pipeline owns one `Frame` per stage. `fit` keeps the old allocation whenever it is large
 /// enough, so only the first frame (or a bigger one) allocates.
-namespace hema.cv
+namespace vein.cv
 
 @derive(Copy, Eq, Show)
 pub enum Error { BadSize, BadBuffer }

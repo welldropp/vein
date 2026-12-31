@@ -1,6 +1,6 @@
 /// Filters whose results equal OpenCV's byte for byte. Borders mirror without repeating the edge
 /// pixel (`BORDER_REFLECT_101`), OpenCV's default.
-namespace hema.cv
+namespace vein.cv
 
 /// Mirrors an index that is at most two steps outside `0..n`.
 @inline
@@ -34,7 +34,10 @@ pub fn blur5(src: Frame, mut rows: Vec<u16>, mut out: Frame) fails { Error } {
     let w = src.w
     let h = src.h
     out.fit(w, h, 1)?
-    while rows.len() < w * h { rows.push(0) }
+    if rows.len() < w * h {
+        rows.reserve(w * h - rows.len())
+        while rows.len() < w * h { rows.push(0) }
+    }
     let s: [u8] = src.data.view_of()
     let mid = rows.view_of_mut()
     for y in 0..h {

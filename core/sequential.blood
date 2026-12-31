@@ -4,7 +4,7 @@
 /// only known at run time is a `Vec<Layer>`. Your own architecture plugs in through the
 /// `CustomBlock` service: a block builds its output from tape operations, so its gradients come
 /// from the tape and need no hand-written backward pass.
-namespace hema
+namespace vein
 
 @derive(Copy, Eq, Show)
 pub enum Error { BadGraph, BadShape, MissingTensor, BadWeights }

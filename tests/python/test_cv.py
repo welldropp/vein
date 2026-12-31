@@ -1,4 +1,4 @@
-"""hema.cv against OpenCV and torchvision, on random pictures, flat pictures and awkward sizes."""
+"""vein.cv against OpenCV and torchvision, on random pictures, flat pictures and awkward sizes."""
 import ctypes as ct
 import sys
 
@@ -86,4 +86,4 @@ def test_report_speed(probe, capsys):
         cv2.add(cv2.convertScaleAbs(dx), cv2.convertScaleAbs(dy))
         best = min(best, time.perf_counter() - t)
     with capsys.disabled():
-        print(f"\nedges, 1280x720, one thread: hema.cv {ours:.2f} ms, OpenCV {best * 1e3:.2f} ms")
+        print(f"\nedges, 1280x720, one thread: vein.cv {ours:.2f} ms, OpenCV {best * 1e3:.2f} ms")

@@ -1,13 +1,13 @@
 /// The two libraries share a memory layout (NHWC images, `[k, k, in, out]` kernels), so weights
-/// loaded by `hema.Sequential.load` are used as they are.
-namespace hema.heme
+/// loaded by `vein.Sequential.load` are used as they are.
+namespace vein.heme
 
 /// A network compiled for one batch size. Heme graphs have fixed shapes and reuse their buffers.
 pub struct Engine { priv g: heme.Graph, priv x: heme.Node, priv out: heme.Node, priv shape: [u64; 4] }
 
 /// Builds the graph. Returns `None` for a network with custom blocks: those record tape operations,
-/// so run them with `hema.Sequential.predict`.
-pub fn Engine.new(net: hema.Sequential, n: u64) -> Option<Engine> fails { heme.Error } {
+/// so run them with `vein.Sequential.predict`.
+pub fn Engine.new(net: vein.Sequential, n: u64) -> Option<Engine> fails { heme.Error } {
     let g = heme.Graph.new()
     let shape: [u64; 4] = [n, net.input.h, net.input.w, net.input.c]
     let x = g.data(heme.Tensor.zeros(shape)?)

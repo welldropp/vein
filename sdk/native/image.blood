@@ -1,34 +1,34 @@
 /// Image exports. `sdk/wasm` leaves these out to stay small.
-namespace hema.native
+namespace vein.native
 
-/// The largest side `hema_image_decode_rgba` will resize to.
+/// The largest side `vein_image_decode_rgba` will resize to.
 priv const MAX_SIDE: u32 = 16384
 
 priv fn image_status(e: image.Error) -> i32 {
     match e {
-        .Malformed => hema.cabi.E_IMAGE,
-        .Unsupported => hema.cabi.E_UNSUPPORTED,
-        .PixelLimit { .. } => hema.cabi.E_LIMIT,
+        .Malformed => vein.cabi.E_IMAGE,
+        .Unsupported => vein.cabi.E_UNSUPPORTED,
+        .PixelLimit { .. } => vein.cabi.E_LIMIT,
     }
 }
 
 /// Reads the size from the header without decoding pixels.
-@export("hema_image_size")
+@export("vein_image_size")
 pub fn c_image_size(file: [u8], mut width: u32, mut height: u32) -> i32 {
     width = 0
     height = 0
     let got: Result<image.Header, image.Error> = try { image.inspect(file, image.Caps.default())? }
     match got {
-        .Ok(h) => { width = h.w; height = h.h; hema.cabi.OK }
+        .Ok(h) => { width = h.w; height = h.h; vein.cabi.OK }
         .Err(e) => image_status(e),
     }
 }
 
 /// Decodes any supported format to RGBA8, resized (bilinear) to `width` x `height`.
-@export("hema_image_decode_rgba")
+@export("vein_image_decode_rgba")
 pub fn c_image_decode(file: [u8], width: u32, height: u32, mut rgba: [u8]) -> i32 {
-    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE { return hema.cabi.E_ARGUMENT }
-    if rgba.len() < width.to_u64() * height.to_u64() * 4 { return hema.cabi.E_BUFFER }
+    if width == 0 || height == 0 || width > MAX_SIDE || height > MAX_SIDE { return vein.cabi.E_ARGUMENT }
+    if rgba.len() < width.to_u64() * height.to_u64() * 4 { return vein.cabi.E_BUFFER }
     let got: Result<image.Image, image.Error> = try {
         let full = image.decode(file, image.Caps.default())?
         if full.w == width && full.h == height { full } else { image.resample(full, width, height, .Bilinear)? }
@@ -36,7 +36,7 @@ pub fn c_image_decode(file: [u8], width: u32, height: u32, mut rgba: [u8]) -> i3
     match got {
         .Ok(img) => {
             for i in 0..img.pixels.len() { rgba[i] = img.pixels[i] }
-            hema.cabi.OK
+            vein.cabi.OK
         }
         .Err(e) => image_status(e),
     }

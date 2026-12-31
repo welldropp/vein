@@ -1,9 +1,9 @@
 /// Builds a `Sequential` from a safetensors file whose tensors keep their PyTorch names and layout.
 ///
 /// Two metadata entries describe the network, so the same file still loads in PyTorch:
-///   hema.input = "28 28 1"                          height width channels
-///   hema.graph = "conv2d W B;relu;maxpool2;linear W B;custom ID P.."   tensor names
-namespace hema
+///   vein.input = "28 28 1"                          height width channels
+///   vein.graph = "conv2d W B;relu;maxpool2;linear W B;custom ID P.."   tensor names
+namespace vein
 
 /// Largest accepted height, width or channel count.
 priv const MAX_DIM: u64 = 1 << 16
@@ -13,7 +13,7 @@ priv fn number(s: str) -> u64 fails { Error } {
 }
 
 /// Reads tensor `name`, checking its rank.
-priv fn tensor(st: hema.io.Safetensors, bytes: [u8], name: str, rank: u64) -> (Vec<u64>, Vec<f32>) fails { Error } {
+priv fn tensor(st: vein.io.Safetensors, bytes: [u8], name: str, rank: u64) -> (Vec<u64>, Vec<f32>) fails { Error } {
     let .Some(i) = st.find(name) else { fail Error.MissingTensor }
     if st.entries[i].shape.len() != rank { fail Error.BadShape }
     for d in st.entries[i].shape { if d == 0 { fail Error.BadShape } }
@@ -27,7 +27,7 @@ priv fn Sequential.add(mut net: Sequential, rows: u64, cols: u64, move data: Vec
     net.params.len() - 1
 }
 
-priv fn Sequential.add_bias(mut net: Sequential, st: hema.io.Safetensors, bytes: [u8], name: str, len: u64) -> u64 fails { Error } {
+priv fn Sequential.add_bias(mut net: Sequential, st: vein.io.Safetensors, bytes: [u8], name: str, len: u64) -> u64 fails { Error } {
     if name == "-" { return net.add(1, len, Vec.filled<f32>(len, 0.0)) }
     let (shape, data) = tensor(st, bytes, name, 1)?
     if shape[0] != len { fail Error.BadShape }
@@ -56,9 +56,9 @@ priv fn linear_weight(src: [f32], out_c: u64, s: Shape) -> Vec<f32> {
 
 /// Every shape is checked here, so `forward` cannot trap on a network that loaded.
 pub fn Sequential.load(bytes: [u8]) -> Sequential needs { CustomBlock } fails { Error } {
-    let st = hema.io.parse(bytes) catch { _ => fail Error.BadWeights }
-    let .Some(input) = st.metadata("hema.input") else { fail Error.BadGraph }
-    let .Some(graph) = st.metadata("hema.graph") else { fail Error.BadGraph }
+    let st = vein.io.parse(bytes) catch { _ => fail Error.BadWeights }
+    let .Some(input) = st.metadata("vein.input") else { fail Error.BadGraph }
+    let .Some(graph) = st.metadata("vein.graph") else { fail Error.BadGraph }
     let dims = std.text.split_whitespace(input)
     if dims.len() != 3 { fail Error.BadGraph }
     let at = Shape { n: 1, h: number(dims[0])?, w: number(dims[1])?, c: number(dims[2])? }

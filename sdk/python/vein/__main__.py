@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT OR Apache-2.0
-"""``python -m hema``: export an untrained network and compare Hema with PyTorch."""
+"""``python -m vein``: export an untrained network and compare Vein with PyTorch."""
 
 import tempfile
 from pathlib import Path

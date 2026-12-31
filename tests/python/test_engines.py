@@ -7,7 +7,7 @@ import numpy as np
 import pytest
 import torch
 from conftest import blood
-from hema import export_sequential
+from vein import export_sequential
 from torch import nn
 
 U8, F32 = (np.ctypeslib.ndpointer(t, flags="C") for t in (np.uint8, np.float32))

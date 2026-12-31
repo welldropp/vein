@@ -2,7 +2,7 @@
 /// borrowed from the caller's buffer and are copied only when they are converted to `f32`.
 ///
 /// Layout: `u64` little-endian header length, a JSON header, then the tensor data.
-namespace hema.io
+namespace vein.io
 
 pub const MAX_HEADER_BYTES: u64 = 100_000_000
 

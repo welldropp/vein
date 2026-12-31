@@ -6,8 +6,8 @@ priv fn copy_f32(values: [f32], mut out: [f32]) { for i in 0..values.len() { out
 /// fastest run, or 0 on failure. `input` is NHWC.
 @export("probe_engine_ns")
 pub fn p_engine(file: [u8], input: [f32], n: u32, engine: u32, reps: u32, mut out: [f32]) -> u64 {
-    provide { std.tasks.PoolTasks, hema.NoCustom } {
-        let loaded: Result<hema.Sequential, hema.Error> = try { hema.Sequential.load(file)? }
+    provide { std.tasks.PoolTasks, vein.NoCustom } {
+        let loaded: Result<vein.Sequential, vein.Error> = try { vein.Sequential.load(file)? }
         let net = match move loaded { .Ok(m) => move m, .Err(_) => { return 0 } }
         let best: u64 = std.u64.MAX
         if engine == 0 {
@@ -20,7 +20,7 @@ pub fn p_engine(file: [u8], input: [f32], n: u32, engine: u32, reps: u32, mut ou
             }
             return best
         }
-        let made: Result<Option<hema.heme.Engine>, heme.Error> = try { hema.heme.Engine.new(net, n.to_u64())? }
+        let made: Result<Option<vein.heme.Engine>, heme.Error> = try { vein.heme.Engine.new(net, n.to_u64())? }
         let maybe = match move made { .Ok(e) => move e, .Err(_) => { return 0 } }
         let .Some(e) = move maybe else { return 0 }
         for _ in 0..reps {

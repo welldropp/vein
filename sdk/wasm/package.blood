@@ -1,8 +1,8 @@
-/// `hema.wasm`: the WebAssembly module: model functions only.
+/// `vein.wasm`: the WebAssembly module: model functions only.
 Package {
-    name: "hema.wasm"
+    name: "vein.wasm"
     src: "."
     caps: [.Scheduler]
-    deps: [Dep { name: "hema", caps: [.Scheduler] }, Dep { name: "hema.cabi", caps: [.Scheduler] }]
-    ffi: Ffi { symbols: ["hema_*"] }
+    deps: [Dep { name: "vein", caps: [.Scheduler] }, Dep { name: "vein.cabi", caps: [.Scheduler] }]
+    ffi: Ffi { symbols: ["vein_*"] }
 }

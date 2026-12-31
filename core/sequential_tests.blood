@@ -1,4 +1,4 @@
-namespace hema
+namespace vein
 
 /// Block 7: a convolution and a ReLU, built only from tape operations.
 /// It has no backward code of its own.

@@ -3,9 +3,9 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "hema"
+name = "vein-cv"
 version = "0.0.1"
-description = "Run PyTorch-trained vision models in libhema"
+description = "Run PyTorch-trained vision models in libvein"
 requires-python = ">=3.9"
 license = "MIT OR Apache-2.0"
 dependencies = ["numpy>=1.22"]
@@ -15,7 +15,7 @@ export = ["torch>=2.0", "safetensors>=0.4"]
 test = ["torch>=2.0", "safetensors>=0.4", "pillow", "pytest"]
 
 [tool.setuptools]
-packages = ["hema"]
+packages = ["vein"]
 
 [tool.setuptools.package-data]
-hema = ["*.so", "*.dylib", "*.dll"]
+vein = ["*.so", "*.dylib", "*.dll"]
