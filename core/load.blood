@@ -341,7 +341,7 @@ priv fn open(bytes: [u8], move st: vein.io.Safetensors) -> Loader needs { Custom
     l
 }
 
-/// Loads a model file, plain or `.vein`, ready for inference.
+/// Loads a model file, plain or `.vein`, ready for inference. See `to_plain` for GGUF and ONNX.
 pub fn Model.load(bytes: [u8]) -> Model needs { CustomBlock } fails { Error } {
     let file = vein.io.unseal(bytes) catch { _ => fail Error.BadWeights }
     let st = vein.io.parse(file) catch { _ => fail Error.BadWeights }

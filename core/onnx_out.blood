@@ -1,0 +1,387 @@
+/// Writes a model file as ONNX, operator set 18. Weights keep their PyTorch names and layout.
+///
+/// ONNX puts channels first and Vein puts them last, and some operators exist for one order only.
+/// Each value is therefore kept in every order that something asked for, and converted once.
+namespace vein
+
+/// The orders of a value: `[n, c, h, w]`, `[n, h, w, c]`, and `[n, c]` for a single pixel.
+@derive(Copy, Eq, Show)
+priv enum Order { First, Last, Flat }
+
+priv fn slot(o: Order) -> u64 { match o { .First => 0, .Last => 1, .Flat => 2 } }
+
+priv struct Sketch {
+    w: vein.io.OnnxWriter
+    l: Loader
+    /// Per value and order, the name it has there, or "".
+    names: Vec<Vec<str>>
+    /// Which parameters have been written.
+    written: Vec<bool>
+    /// Numbers the names of what lies between two layers.
+    count: u64
+}
+
+/// -1 as the file stores it.
+priv const MINUS_ONE: u64 = std.u64.MAX
+
+priv fn fresh_name(mut s: Sketch) -> str {
+    s.count += 1
+    "vein.${s.count}"
+}
+
+priv fn op1(mut s: Sketch, kind: str, a: str) -> str { op_with(mut s, kind, [a.clone()], [], []) }
+priv fn op2(mut s: Sketch, kind: str, a: str, b: str) -> str { op_with(mut s, kind, [a.clone(), b.clone()], [], []) }
+
+priv fn op_with(mut s: Sketch, kind: str, inputs: [str], settings: [(str, vein.io.OnnxSetting)], ints: [(str, Vec<u64>)]) -> str {
+    let out = fresh_name(mut s)
+    s.w.node(kind, inputs, [out.clone()], settings, ints)
+    out
+}
+
+priv fn int(name: str, i: u64) -> (str, vein.io.OnnxSetting) { (name.clone(), .Int { i }) }
+priv fn float(name: str, f: f32) -> (str, vein.io.OnnxSetting) { (name.clone(), .Float { f }) }
+
+priv fn whole(mut s: Sketch, data: [u64]) -> str {
+    let name = fresh_name(mut s)
+    s.w.ints(name, data)
+    name
+}
+
+priv fn scalar(mut s: Sketch, x: f32) -> str {
+    let name = fresh_name(mut s)
+    s.w.floats(name, [], [x])
+    name
+}
+
+/// The stored tensor of parameter `i`, in PyTorch's shape. A missing one is written out.
+priv fn stored(mut s: Sketch, i: u64) -> str {
+    let name = if s.l.origins[i].form is .Absent { "vein.default.$i" } else { s.l.origins[i].name.clone() }
+    if !s.written[i] {
+        s.written[i] = true
+        if s.l.origins[i].form is .Absent {
+            s.w.floats(name, [s.l.m.params[i].len()], s.l.m.params[i])
+        } else {
+            let (shape, data) = unload(s.l.origins[i].form, s.l.m.params[i])
+            s.w.floats(name, shape, data)
+        }
+    }
+    name
+}
+
+priv fn is_absent(s: Sketch, i: u64) -> bool { s.l.origins[i].form is .Absent }
+
+/// One number per channel, shaped to meet a value in order `o`.
+priv fn per_channel(mut s: Sketch, i: u64, o: Order) -> str {
+    let name = stored(mut s, i)
+    if o != .First { return name }
+    let shape = whole(mut s, [1, s.l.m.params[i].len(), 1, 1])
+    op2(mut s, "Reshape", name, shape)
+}
+
+/// Value `v` in order `o`.
+priv fn take(mut s: Sketch, v: u64, o: Order) -> str {
+    if s.names[v][slot(o)].len() > 0 { return s.names[v][slot(o)].clone() }
+    let size = s.l.m.sizes[v]
+    let from: Order = if s.names[v][0].len() > 0 { .First } else if s.names[v][1].len() > 0 { .Last } else { .Flat }
+    let have = s.names[v][slot(from)].clone()
+    let made = if o == .Flat {
+        let shape = whole(mut s, [0, size.c])
+        op2(mut s, "Reshape", have, shape)
+    } else if from == .Flat {
+        let shape = whole(mut s, if o == .First { [0, size.c, 1, 1] } else { [0, 1, 1, size.c] })
+        op2(mut s, "Reshape", have, shape)
+    } else {
+        op_with(mut s, "Transpose", [have], [], [("perm", if o == .First { [0, 3, 1, 2] } else { [0, 2, 3, 1] })])
+    }
+    s.names[v][slot(o)] = made.clone()
+    made
+}
+
+/// An order that value `v` already has.
+priv fn order_of(s: Sketch, v: u64) -> Order {
+    if s.names[v][0].len() > 0 { .First } else if s.names[v][2].len() > 0 { .Flat } else { .Last }
+}
+
+priv fn channel_axis(o: Order) -> u64 { if o == .Last { 3 } else { 1 } }
+
+/// `x @ W + b` over the last axis, for a stored `[out, in]` matrix.
+priv fn apply_matrix(mut s: Sketch, x: str, w: u64, b: u64) -> str {
+    let kept = stored(mut s, w)
+    let turned = op_with(mut s, "Transpose", [kept], [], [("perm", [1, 0])])
+    let y = op2(mut s, "MatMul", x, turned)
+    if is_absent(s, b) { return y }
+    let shift = stored(mut s, b)
+    op2(mut s, "Add", y, shift)
+}
+
+priv fn window_ints(win: Window, dilated: bool) -> Vec<(str, Vec<u64>)> {
+    let out: Vec<(str, Vec<u64>)> = [("kernel_shape", [win.kh, win.kw]), ("strides", [win.sh, win.sw]), ("pads", [win.ph, win.pw, win.ph, win.pw])]
+    if dilated { out.push(("dilations", [win.dh, win.dw])) }
+    out
+}
+
+priv fn activation(mut s: Sketch, x: str, f: Act) -> str {
+    match f {
+        .Relu => op1(mut s, "Relu", x),
+        .Sigmoid => op1(mut s, "Sigmoid", x),
+        .Tanh => op1(mut s, "Tanh", x),
+        .Hardswish => op1(mut s, "HardSwish", x),
+        .Hardsigmoid => op_with(mut s, "HardSigmoid", [x.clone()], [float("alpha", 1.0 / 6.0), float("beta", 0.5)], []),
+        .Relu6 => {
+            let low = scalar(mut s, 0.0)
+            let high = scalar(mut s, 6.0)
+            op_with(mut s, "Clip", [x.clone(), low.clone(), high.clone()], [], [])
+        }
+        .Silu => {
+            let gate = op1(mut s, "Sigmoid", x)
+            op2(mut s, "Mul", x, gate)
+        }
+        // The operator Gelu came with set 20.
+        .Gelu => {
+            let root = scalar(mut s, 1.41421356)
+            let one = scalar(mut s, 1.0)
+            let half = scalar(mut s, 0.5)
+            let a = op2(mut s, "Div", x, root)
+            let e = op1(mut s, "Erf", a)
+            let p = op2(mut s, "Add", e, one)
+            let m = op2(mut s, "Mul", x, p)
+            op2(mut s, "Mul", m, half)
+        }
+        .GeluTanh => {
+            let k = scalar(mut s, 0.044715)
+            let r = scalar(mut s, 0.7978845608)
+            let one = scalar(mut s, 1.0)
+            let half = scalar(mut s, 0.5)
+            let sq = op2(mut s, "Mul", x, x)
+            let a = op2(mut s, "Mul", sq, k)
+            let b = op2(mut s, "Add", a, one)
+            let c = op2(mut s, "Mul", x, b)
+            let d = op2(mut s, "Mul", c, r)
+            let t = op1(mut s, "Tanh", d)
+            let p = op2(mut s, "Add", t, one)
+            let m = op2(mut s, "Mul", x, p)
+            op2(mut s, "Mul", m, half)
+        }
+    }
+}
+
+/// Averages `from` values to `to`, as `[from, to]` weights: PyTorch's uneven adaptive windows.
+priv fn averaging(from: u64, to: u64) -> Vec<f32> {
+    let out = Vec.filled<f32>(from * to, 0.0)
+    for j in 0..to {
+        let (a, b) = (j * from / to, ((j + 1) * from + to - 1) / to)
+        for i in a..b { out[i * to + j] = 1.0 / (b - a).to_f32() }
+    }
+    out
+}
+
+/// Adds the nodes of layer `i` and returns its output with the order that came out.
+priv fn sketch(mut s: Sketch, i: u64) -> (str, Order) fails { Error } {
+    let reads = s.l.m.reads[i].clone()
+    let v = reads[0]
+    let size = s.l.m.sizes[v]
+    let next = s.l.m.sizes[i + 1]
+    match s.l.m.layers[i].clone() {
+        .Conv2d { win, groups, w, b } => {
+            let inputs: Vec<str> = [take(mut s, v, .First), stored(mut s, w)]
+            if !is_absent(s, b) { inputs.push(stored(mut s, b)) }
+            (op_with(mut s, "Conv", inputs, [int("group", groups)], window_ints(win, true)), .First)
+        }
+        .Act { f } => {
+            let o = order_of(s, v)
+            let x = take(mut s, v, o)
+            (activation(mut s, x, f), o)
+        }
+        .MaxPool { win } => {
+            let x = take(mut s, v, .First)
+            (op_with(mut s, "MaxPool", [x], [], window_ints(win, true)), .First)
+        }
+        .AvgPool { win, count_pad } => {
+            let x = take(mut s, v, .First)
+            (op_with(mut s, "AveragePool", [x], [int("count_include_pad", if count_pad { 1 } else { 0 })], window_ints(win, false)), .First)
+        }
+        .AdaptiveAvg { h, w } => {
+            let x = take(mut s, v, .First)
+            if h == 1 && w == 1 { return (op1(mut s, "GlobalAveragePool", x), .First) }
+            let across = fresh_name(mut s)
+            s.w.floats(across, [size.w, w], averaging(size.w, w))
+            let down = fresh_name(mut s)
+            s.w.floats(down, [size.h, h], averaging(size.h, h))
+            let turned = op_with(mut s, "Transpose", [down], [], [("perm", [1, 0])])
+            let y = op2(mut s, "MatMul", x, across)
+            (op2(mut s, "MatMul", turned, y), .First)
+        }
+        .Affine { w, b } => {
+            let o = order_of(s, v)
+            let x = take(mut s, v, o)
+            if !is_absent(s, w) || is_absent(s, b) {
+                let by = per_channel(mut s, w, o)
+                x = op2(mut s, "Mul", x, by)
+            }
+            if !is_absent(s, b) {
+                let shift = per_channel(mut s, b, o)
+                x = op2(mut s, "Add", x, shift)
+            }
+            (move x, o)
+        }
+        .BatchNorm { w, b, mean, spread, eps, momentum } => {
+            let o: Order = if order_of(s, v) == .Flat { .Flat } else { .First }
+            let inputs: Vec<str> = [take(mut s, v, o), stored(mut s, w), stored(mut s, b), stored(mut s, mean), stored(mut s, spread)]
+            // ONNX's momentum is the share of the old statistics.
+            (op_with(mut s, "BatchNormalization", inputs, [float("epsilon", eps), float("momentum", 1.0 - momentum)], []), o)
+        }
+        .LayerNorm { w, b, eps } => {
+            let o: Order = if order_of(s, v) == .Flat { .Flat } else { .Last }
+            let inputs: Vec<str> = [take(mut s, v, o), stored(mut s, w)]
+            if !is_absent(s, b) { inputs.push(stored(mut s, b)) }
+            (op_with(mut s, "LayerNormalization", inputs, [int("axis", MINUS_ONE), float("epsilon", eps)], []), o)
+        }
+        .RmsNorm { w, eps } => {
+            let o: Order = if order_of(s, v) == .Flat { .Flat } else { .Last }
+            let x = take(mut s, v, o)
+            let axes = whole(mut s, [MINUS_ONE])
+            let small = scalar(mut s, eps)
+            let sq = op2(mut s, "Mul", x, x)
+            let mean = op2(mut s, "ReduceMean", sq, axes)
+            let sum = op2(mut s, "Add", mean, small)
+            let root = op1(mut s, "Sqrt", sum)
+            let y = op2(mut s, "Div", x, root)
+            let by = stored(mut s, w)
+            (op2(mut s, "Mul", y, by), o)
+        }
+        .Linear { w, b } => {
+            let x = if size.h == 1 && size.w == 1 { take(mut s, v, .Flat) } else {
+                let first = take(mut s, v, .First)
+                op_with(mut s, "Flatten", [first], [int("axis", 1)], [])
+            }
+            let inputs: Vec<str> = [x, stored(mut s, w)]
+            if !is_absent(s, b) { inputs.push(stored(mut s, b)) }
+            (op_with(mut s, "Gemm", inputs, [int("transB", 1)], []), .Flat)
+        }
+        .Dense { w, b } => {
+            let o: Order = if order_of(s, v) == .Flat { .Flat } else { .Last }
+            let x = take(mut s, v, o)
+            (apply_matrix(mut s, x, w, b), o)
+        }
+        .Add | .Mul => {
+            let same = for r in reads { if order_of(s, r) != order_of(s, v) { break false } } else { true }
+            let o: Order = if same { order_of(s, v) } else { .First }
+            let kind = if s.l.m.layers[i] is .Add { "Add" } else { "Mul" }
+            let y = take(mut s, v, o)
+            for r in reads[1..] {
+                let z = take(mut s, r, o)
+                y = op2(mut s, kind, y, z)
+            }
+            (move y, o)
+        }
+        .Concat => {
+            let same = for r in reads { if order_of(s, r) != order_of(s, v) { break false } } else { true }
+            let o: Order = if same { order_of(s, v) } else { .First }
+            let inputs: Vec<str> = []
+            for r in reads { inputs.push(take(mut s, r, o)) }
+            (op_with(mut s, "Concat", inputs, [int("axis", channel_axis(o))], []), o)
+        }
+        .AddParam { p } => {
+            let x = take(mut s, v, .Last)
+            let kept = stored(mut s, p)
+            let shape = whole(mut s, [1, size.h, size.w, size.c])
+            let y = op2(mut s, "Reshape", kept, shape)
+            (op2(mut s, "Add", x, y), .Last)
+        }
+        .Tokens => {
+            let x = take(mut s, v, .Last)
+            let shape = whole(mut s, [0, 1, size.h * size.w, size.c])
+            (op2(mut s, "Reshape", x, shape), .Last)
+        }
+        .Prepend { p } => {
+            let x = take(mut s, v, .Last)
+            let kept = stored(mut s, p)
+            let k = next.w - size.w
+            let shape = whole(mut s, [1, 1, k, size.c])
+            let one = op2(mut s, "Reshape", kept, shape)
+            // Repeated for every image of the batch.
+            let n = op_with(mut s, "Shape", [x.clone()], [int("start", 0), int("end", 1)], [])
+            let rest = whole(mut s, [1, k, size.c])
+            let to = op_with(mut s, "Concat", [n, rest], [int("axis", 0)], [])
+            let all = op2(mut s, "Expand", one, to)
+            (op_with(mut s, "Concat", [all, x], [int("axis", 2)], []), .Last)
+        }
+        .Take { at } => {
+            let x = take(mut s, v, .Last)
+            let which = whole(mut s, [at])
+            (op_with(mut s, "Gather", [x, which], [int("axis", 2)], []), .Last)
+        }
+        .Upsample { by, smooth } => {
+            let x = take(mut s, v, .First)
+            let scales = fresh_name(mut s)
+            s.w.floats(scales, [4], [1.0, 1.0, by.to_f32(), by.to_f32()])
+            let out = fresh_name(mut s)
+            let how: [(str, str)] = if smooth { [("mode", "linear"), ("coordinate_transformation_mode", "half_pixel")] }
+                else { [("mode", "nearest"), ("coordinate_transformation_mode", "asymmetric"), ("nearest_mode", "floor")] }
+            s.w.node_with_text("Resize", [x, "", scales], out, how)
+            (move out, .First)
+        }
+        .Attention { heads, qkv, qkv_b, out, out_b } => {
+            let x = take(mut s, v, .Last)
+            let d = size.c / heads
+            let all = apply_matrix(mut s, x, qkv, qkv_b)
+            let parts = [fresh_name(mut s), fresh_name(mut s), fresh_name(mut s)]
+            s.w.node("Split", [all], parts, [int("axis", 3), int("num_outputs", 3)], [])
+            let apart = whole(mut s, [0, size.w, heads, d])
+            let turned: Vec<str> = []
+            for k in 0..3u64 {
+                let r = op2(mut s, "Reshape", parts[k], apart)
+                // Keys are turned a second time, for the product.
+                turned.push(op_with(mut s, "Transpose", [r], [], [("perm", if k == 1 { [0, 2, 3, 1] } else { [0, 2, 1, 3] })]))
+            }
+            let raw = op2(mut s, "MatMul", turned[0], turned[1])
+            let root = scalar(mut s, d.to_f32().sqrt())
+            let scaled = op2(mut s, "Div", raw, root)
+            let share = op_with(mut s, "Softmax", [scaled], [int("axis", MINUS_ONE)], [])
+            let mixed = op2(mut s, "MatMul", share, turned[2])
+            let back = op_with(mut s, "Transpose", [mixed], [], [("perm", [0, 2, 1, 3])])
+            let shape = whole(mut s, [0, 1, size.w, size.c])
+            let joined = op2(mut s, "Reshape", back, shape)
+            (apply_matrix(mut s, joined, out, out_b), .Last)
+        }
+        .Softmax => {
+            let o = order_of(s, v)
+            let x = take(mut s, v, o)
+            (op_with(mut s, "Softmax", [x], [int("axis", channel_axis(o))], []), o)
+        }
+        // Only its author knows what it does.
+        .Custom { .. } => fail Error.Unsupported,
+    }
+}
+
+/// Turns a model file, such as `Net.to_bytes` returns, into ONNX. The input `input` is
+/// `[n, c, h, w]` for any batch size. The output `output` is `[n, c]` if it is one pixel large and
+/// `[n, c, h, w]` otherwise. `vein.pre` goes along as metadata. All weights are stored as `f32`.
+pub fn to_onnx(file: [u8]) -> Vec<u8> fails { Error } {
+    let bytes = vein.io.unseal(file) catch { _ => fail Error.BadWeights }
+    let st = vein.io.parse(bytes) catch { _ => fail Error.BadWeights }
+    if st.metadata("vein.lora") is .Some(_) { fail Error.Unsupported }
+    let graph = text_of(st, "vein.graph")?
+    let l = provide { NoCustom } { open(bytes, move st)? }
+    let input = l.m.input()
+    let output = l.m.output()
+    let count = l.m.params.len()
+    let pre = l.m.pre.clone()
+    let s = Sketch { w: vein.io.OnnxWriter.new(), l: move l, names: [["input", "", ""]], written: Vec.filled<bool>(count, false), count: 0 }
+    for i in 0..s.l.m.layers.len() {
+        let (name, o) = sketch(mut s, i)?
+        let names: Vec<str> = ["", "", ""]
+        names[slot(o)] = name
+        s.names.push(move names)
+    }
+    let flat = output.h == 1 && output.w == 1
+    let last = take(mut s, s.l.m.layers.len(), if flat { .Flat } else { .First })
+    s.w.node("Identity", [last], ["output"], [], [])
+    s.w.end("input", [0, input.c, input.h, input.w], false)
+    let shape: Vec<u64> = if flat { [0, output.c] } else { [0, output.c, output.h, output.w] }
+    s.w.end("output", shape, true)
+    s.w.metadata("vein.input", "${input.h} ${input.w} ${input.c}")
+    s.w.metadata("vein.graph", graph)
+    if pre.len() > 0 { s.w.metadata("vein.pre", pre) }
+    s.w.finish() catch { _ => fail Error.Unsupported }
+}

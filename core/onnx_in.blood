@@ -1,0 +1,567 @@
+/// Turns an ONNX network of ordinary image layers into a model file. Everything it can't follow
+/// exactly is refused with `Unsupported`: other operators, uneven padding, inputs of any size.
+///
+/// A file that `to_onnx` wrote also carries its own `vein.graph`. That description is used if
+/// writing it again gives the same file, so transformers come back too.
+namespace vein
+
+/// What is known about a name in the graph.
+@derive(Copy)
+priv enum Known {
+    /// A stored tensor, by its place in the file.
+    Stored { at: u64 },
+    /// The output of step `step`. `last`: ONNX sees `[n, h, w, c]`. `flat`: ONNX sees `[n, c*h*w]`.
+    Step { step: u64, last: bool, flat: bool },
+    /// Parts of the exact GELU of step `step`, which older files spell out:
+    /// `x / sqrt 2`, `erf(x / sqrt 2)`, that plus 1, that times `x`, and `x / 2`.
+    Shrunk { step: u64, last: bool, flat: bool },
+    Erf { step: u64, last: bool, flat: bool },
+    Raised { step: u64, last: bool, flat: bool },
+    Double { step: u64, last: bool, flat: bool },
+    Half { step: u64, last: bool, flat: bool },
+}
+
+priv struct Reader {
+    names: std.Map<str, Known>
+    /// Stored tensors, and what `Constant` nodes hold.
+    tensors: Vec<vein.io.OnnxTensor>
+    out: vein.io.Writer
+    /// What has been written, and under which name: the same tensor may be needed in two forms.
+    written: std.Map<str, str>
+    taken: std.Set<str>
+    steps: Vec<str>
+    /// The size of every step's output; 0 is the input.
+    sizes: Vec<Shape>
+}
+
+priv fn attribute(n: vein.io.OnnxNode, name: str) -> Option<u64> {
+    for i in 0..n.attributes.len() { if n.attributes[i].name == name { return .Some(i) } }
+    .None
+}
+priv fn int_of(n: vein.io.OnnxNode, name: str, default: u64) -> u64 {
+    match attribute(n, name) { .Some(i) => n.attributes[i].i, .None => default }
+}
+priv fn float_of(n: vein.io.OnnxNode, name: str, default: f32) -> f32 {
+    match attribute(n, name) { .Some(i) => n.attributes[i].f, .None => default }
+}
+priv fn text_attribute(n: vein.io.OnnxNode, name: str, default: str) -> str {
+    match attribute(n, name) { .Some(i) => n.attributes[i].s.clone(), .None => default.clone() }
+}
+priv fn ints_of(n: vein.io.OnnxNode, name: str, default: [u64]) -> Vec<u64> {
+    match attribute(n, name) { .Some(i) => n.attributes[i].ints.clone(), .None => default.to_vec() }
+}
+
+/// Input `i` of `n`, or "" if it is left out.
+priv fn wire(n: vein.io.OnnxNode, i: u64) -> str { if i < n.inputs.len() { n.inputs[i].clone() } else { "" } }
+
+priv fn Reader.look(r: Reader, name: str) -> Known fails { Error } {
+    let k = r.names.get(name) catch { _ => fail Error.BadGraph }
+    k
+}
+
+/// Input `i` as a stored tensor.
+priv fn stored_input(r: Reader, n: vein.io.OnnxNode, i: u64) -> u64 fails { Error } {
+    match r.look(wire(n, i))? { .Stored { at } => at, _ => fail Error.Unsupported }
+}
+
+/// Input `i` as a step, whether channels come last, and whether it is flattened.
+priv fn step_input(r: Reader, n: vein.io.OnnxNode, i: u64) -> (u64, bool, bool) fails { Error } {
+    match r.look(wire(n, i))? { .Step { step, last, flat } => (step, last, flat), _ => fail Error.Unsupported }
+}
+
+/// The only number of tensor `at`, if it has just one.
+priv fn single(r: Reader, file: [u8], at: u64) -> Option<f32> {
+    if r.tensors[at].kind != vein.io.ONNX_FLOAT || r.tensors[at].end - r.tensors[at].begin != 4 { return .None }
+    .Some(std.f32.from_bits(std.bytes.load_u32_le(file, r.tensors[at].begin)))
+}
+
+priv fn near(a: f32, b: f32) -> bool { (a - b).abs() <= 1.0e-6 * b.abs() }
+
+/// A name that the graph text can hold and that nothing else has.
+priv fn Reader.claim(mut r: Reader, name: str) -> str {
+    let clean: Vec<u8> = []
+    let from: [u8] = name
+    for b in from {
+        let fine = b >= 'a' && b <= 'z' || b >= 'A' && b <= 'Z' || b >= '0' && b <= '9' || b == '.' || b == '_' || b == ':' || b == '/'
+        clean.push(if fine { b } else { '_' })
+    }
+    let base = if clean.is_empty() { "tensor" } else { std.text.from_utf8_lossy(clean) }
+    let made = base.clone()
+    let k: u64 = 1
+    // Names starting with "vein." are Vein's own.
+    if made.starts_with("vein.") { made = "_$base" }
+    while !r.taken.insert(made.clone()) { k += 1; made = "$base.$k" }
+    made
+}
+
+/// Writes floats once under `key` and returns their name in the new file.
+priv fn Reader.keep(mut r: Reader, at: u64, form: str, shape: [u64], data: [f32]) -> str fails { Error } {
+    let key = "$at $form"
+    if r.written.lookup(key) is .Some(name) { return name }
+    let name = r.claim(r.tensors[at].name)
+    r.out.add_f32(name, shape, data) catch { _ => fail Error.BadWeights }
+    r.written.insert(key, name.clone())
+    name
+}
+
+priv fn Reader.floats(r: Reader, file: [u8], at: u64) -> Vec<f32> fails { Error } {
+    let v = r.tensors[at].to_f32(file) catch { _ => fail Error.Unsupported }
+    v
+}
+
+/// Tensor `at` as it is.
+priv fn as_is(mut r: Reader, file: [u8], at: u64) -> str fails { Error } {
+    let data = r.floats(file, at)?
+    let shape = r.tensors[at].shape.clone()
+    r.keep(at, "as is", shape, data)?
+}
+
+/// A matrix with rows and columns exchanged.
+priv fn exchanged(mut r: Reader, file: [u8], at: u64) -> str fails { Error } {
+    let data = r.floats(file, at)?
+    if r.tensors[at].shape.len() != 2 { fail Error.Unsupported }
+    let (rows, cols) = (r.tensors[at].shape[0], r.tensors[at].shape[1])
+    let out = Vec.with_capacity<f32>(data.len())
+    for c in 0..cols { for k in 0..rows { out.push(data[k * cols + c]) } }
+    r.keep(at, "turned", [cols, rows], out)?
+}
+
+@derive(Copy, Eq)
+priv enum Change { None, Negate, Invert }
+
+/// A tensor with one number, or one per channel, for a value of `c` channels.
+priv fn channels(mut r: Reader, file: [u8], at: u64, c: u64, last: bool, change: Change) -> str fails { Error } {
+    let data = r.floats(file, at)?
+    let shape = r.tensors[at].shape.clone()
+    if data.len() != 1 {
+        // Broadcasting lines up the last dimensions, so the channels must sit where the value has them.
+        let behind = if last { 0u64 } else { 2 }
+        if data.len() != c || shape.len() <= behind || shape[shape.len() - 1 - behind] != c { fail Error.Unsupported }
+    }
+    let out = Vec.with_capacity<f32>(c)
+    for i in 0..c {
+        let x = data[if data.len() == 1 { 0 } else { i }]
+        out.push(match change { .None => x, .Negate => 0.0 - x, .Invert => 1.0 / x })
+    }
+    let form = match change { .None => "channels $c", .Negate => "negated $c", .Invert => "inverted $c" }
+    r.keep(at, form, [c], out)?
+}
+
+/// Adds a step reading `from` with an output of size `s`, and returns its number.
+priv fn Reader.step(mut r: Reader, text: str, from: [u64], s: Shape) -> u64 fails { Error } {
+    if !s.sane() { fail Error.BadShape }
+    let line = text.clone()
+    for f in from { line = "$line @$f" }
+    r.steps.push(move line)
+    r.sizes.push(s)
+    r.steps.len()
+}
+
+/// `h,w` pairs of a window. Padding must be the same on both sides.
+priv fn read_window(n: vein.io.OnnxNode, k: [u64], s: Shape) -> (Window, str) fails { Error } {
+    let stride = ints_of(n, "strides", [1, 1])
+    let pads = ints_of(n, "pads", [0, 0, 0, 0])
+    let gap = ints_of(n, "dilations", [1, 1])
+    if k.len() != 2 || stride.len() != 2 || pads.len() != 4 || gap.len() != 2 { fail Error.Unsupported }
+    let auto = text_attribute(n, "auto_pad", "NOTSET")
+    if auto == "VALID" { pads = [0, 0, 0, 0] } else if auto != "NOTSET" { fail Error.Unsupported }
+    if pads[0] != pads[2] || pads[1] != pads[3] { fail Error.Unsupported }
+    let win = Window { kh: k[0], kw: k[1], sh: stride[0], sw: stride[1], ph: pads[0], pw: pads[1], dh: gap[0], dw: gap[1] }
+    if !win.output(s).sane() { fail Error.BadShape }
+    if int_of(n, "ceil_mode", 0) != 0 {
+        // Fine as long as rounding up changes nothing.
+        let reach_h = win.dh * (win.kh - 1) + 1
+        let reach_w = win.dw * (win.kw - 1) + 1
+        if (s.h + 2 * win.ph - reach_h) % win.sh != 0 || (s.w + 2 * win.pw - reach_w) % win.sw != 0 { fail Error.Unsupported }
+    }
+    (win, "s=${win.sh},${win.sw} p=${win.ph},${win.pw}")
+}
+
+/// Axes, which newer files store as an input and older ones as an attribute.
+priv fn axes_of(r: Reader, n: vein.io.OnnxNode, i: u64) -> Vec<u64> fails { Error } {
+    if wire(n, i) == "" { return ints_of(n, "axes", []) }
+    let at = stored_input(r, n, i)?
+    r.tensors[at].ints.clone()
+}
+
+/// The place of axis `a`, which may count from the end, among `rank`.
+priv fn axis_at(a: u64, rank: u64) -> u64 fails { Error } {
+    if a < rank { return a }
+    let from_end = 0u64.wrapping_sub(a)
+    if from_end == 0 || from_end > rank { fail Error.BadGraph }
+    rank - from_end
+}
+
+/// Follows one node. Its output is stored in `names`.
+priv fn Reader.node(mut r: Reader, file: [u8], n: vein.io.OnnxNode) fails { Error } {
+    if n.domain != "" && n.domain != "ai.onnx" { fail Error.Unsupported }
+    if n.outputs.is_empty() { fail Error.BadGraph }
+    let kind = n.op.clone()
+    // Further outputs, such as a dropout mask, must stay unused.
+    if n.outputs.len() > 1 && kind != "Dropout" && kind != "MaxPool" && kind != "BatchNormalization" { fail Error.Unsupported }
+    let result = if kind == "Constant" { constant(mut r, n)? }
+        else if kind == "Identity" || kind == "Dropout" { r.look(wire(n, 0))? }
+        else if kind == "Add" || kind == "Sub" || kind == "Mul" || kind == "Div" || kind == "Sum" { arithmetic(mut r, file, n)? }
+        else if kind == "Erf" { match r.look(wire(n, 0))? { .Shrunk { step, last, flat } => Known.Erf { step, last, flat }, _ => fail Error.Unsupported } }
+        else { layer_node(mut r, file, n)? }
+    if r.names.contains(n.outputs[0]) { fail Error.BadGraph }
+    r.names.insert(n.outputs[0].clone(), result)
+}
+
+priv fn constant(mut r: Reader, n: vein.io.OnnxNode) -> Known fails { Error } {
+    let .Some(i) = attribute(n, "value") else { fail Error.Unsupported }
+    if n.attributes[i].tensors.len() != 1 { fail Error.BadGraph }
+    let t = n.attributes[i].tensors[0].clone()
+    t.name = n.outputs[0].clone()
+    r.tensors.push(move t)
+    .Stored { at: r.tensors.len() - 1 }
+}
+
+priv fn arithmetic(mut r: Reader, file: [u8], n: vein.io.OnnxNode) -> Known fails { Error } {
+    let kind = n.op.clone()
+    if n.inputs.len() < 2 { fail Error.Unsupported }
+    let a = r.look(wire(n, 0))?
+    let b = r.look(wire(n, 1))?
+    let both = kind == "Add" || kind == "Mul" || kind == "Sum"
+    // A stored number always goes second.
+    if a is .Stored { .. } {
+        if !both { fail Error.Unsupported }
+        let c = a
+        a = b
+        b = c
+    }
+    if b is .Stored { at } {
+        if n.inputs.len() != 2 { fail Error.Unsupported }
+        let one = single(r, file, at)
+        match a {
+            .Erf { step, last, flat } => { if (kind == "Add") && one == .Some(1.0) { return Known.Raised { step, last, flat } } }
+            .Double { step, last, flat } => {
+                if kind == "Mul" && one == .Some(0.5) || kind == "Div" && one == .Some(2.0) {
+                    let s = r.sizes[step]
+                    return Known.Step { step: r.step("gelu", [step], s)?, last, flat }
+                }
+            }
+            .Step { step, last, flat } => {
+                if one is .Some(x) {
+                    if kind == "Div" && near(x, 1.41421356) || kind == "Mul" && near(x, 0.70710678) { return Known.Shrunk { step, last, flat } }
+                    if kind == "Mul" && x == 0.5 || kind == "Div" && x == 2.0 { return Known.Half { step, last, flat } }
+                }
+                return scaled(mut r, file, kind, step, last, flat, at)?
+            }
+            _ => {}
+        }
+        fail Error.Unsupported
+    }
+    // x * (1 + erf(x / sqrt 2)), with the half taken before or after.
+    if kind == "Mul" {
+        for swap in [false, true] {
+            let (p, q) = if swap { (b, a) } else { (a, b) }
+            if q is .Raised { step, last, flat } {
+                if p is .Step { step: k, .. } { if k == step { return Known.Double { step, last, flat } } }
+                if p is .Half { step: k, .. } {
+                    if k == step { let s = r.sizes[step]; return Known.Step { step: r.step("gelu", [step], s)?, last, flat } }
+                }
+            }
+        }
+    }
+    if !both { fail Error.Unsupported }
+    let from: Vec<u64> = []
+    let order = (false, false)
+    for i in 0..n.inputs.len() {
+        let (step, last, flat) = settled(mut r, wire(n, i))?
+        if i == 0 { order = (last, flat) }
+        if order.0 != last || order.1 != flat { fail Error.Unsupported }
+        from.push(step)
+    }
+    let s = r.sizes[from[0]]
+    if kind == "Mul" {
+        // One value per channel may come first in ONNX.
+        let t = r.sizes[from[1]]
+        if s.h * s.w < t.h * t.w { from.swap(0, 1); s = t }
+    }
+    .Step { step: r.step(if kind == "Mul" { "mul" } else { "add" }, from, s)?, last: order.0, flat: order.1 }
+}
+
+/// A value as a step. Half of a value that turned out not to belong to a GELU becomes a layer.
+priv fn settled(mut r: Reader, name: str) -> (u64, bool, bool) fails { Error } {
+    match r.look(name)? {
+        .Step { step, last, flat } => (step, last, flat),
+        .Half { step, last, flat } => (scale_by(mut r, step, 0.5)?, last, flat),
+        .Shrunk { step, last, flat } => (scale_by(mut r, step, 0.70710678)?, last, flat),
+        _ => fail Error.Unsupported,
+    }
+}
+
+priv fn scale_by(mut r: Reader, step: u64, by: f32) -> u64 fails { Error } {
+    let s = r.sizes[step]
+    let name = r.claim("scale")
+    r.out.add_f32(name, [s.c], Vec.filled<f32>(s.c, by)) catch { _ => fail Error.BadWeights }
+    r.step("affine $name -", [step], s)?
+}
+
+/// A value and a stored number per channel.
+priv fn scaled(mut r: Reader, file: [u8], kind: str, step: u64, last: bool, flat: bool, at: u64) -> Known fails { Error } {
+    let s = r.sizes[step]
+    if flat && s.h * s.w != 1 { fail Error.Unsupported }
+    let change: Change = if kind == "Sub" { .Negate } else if kind == "Div" { .Invert } else { .None }
+    let name = channels(mut r, file, at, s.c, last || flat, change)?
+    let text = if kind == "Mul" || kind == "Div" { "affine $name -" } else { "affine - $name" }
+    .Step { step: r.step(text, [step], s)?, last, flat }
+}
+
+priv fn layer_node(mut r: Reader, file: [u8], n: vein.io.OnnxNode) -> Known fails { Error } {
+    let (step, last, flat) = settled(mut r, wire(n, 0))?
+    let s = r.sizes[step]
+    let kind = n.op.clone()
+    // Layers that treat every number alike.
+    let same = match kind {
+        "Relu" => "relu", "Sigmoid" => "sigmoid", "Tanh" => "tanh", "HardSwish" => "hardswish",
+        "HardSigmoid" => { if !near(float_of(n, "alpha", 0.2), 1.0 / 6.0) || float_of(n, "beta", 0.5) != 0.5 { fail Error.Unsupported }; "hardsigmoid" }
+        "Gelu" => if text_attribute(n, "approximate", "none") == "tanh" { "gelutanh" } else { "gelu" },
+        "Clip" => {
+            let low = single(r, file, stored_input(r, n, 1)?)
+            let high = single(r, file, stored_input(r, n, 2)?)
+            if low != .Some(0.0) || high != .Some(6.0) { fail Error.Unsupported }
+            "relu6"
+        }
+        _ => "",
+    }
+    if same.len() > 0 { return Known.Step { step: r.step(same, [step], s)?, last, flat } }
+    let single_pixel = s.h == 1 && s.w == 1
+    match kind {
+        "Gemm" => {
+            if float_of(n, "alpha", 1.0) != 1.0 || float_of(n, "beta", 1.0) != 1.0 || int_of(n, "transA", 0) != 0 || !flat { fail Error.Unsupported }
+            let w = stored_input(r, n, 1)?
+            if r.tensors[w].shape.len() != 2 { fail Error.BadShape }
+            let straight = int_of(n, "transB", 0) != 0
+            let out = r.tensors[w].shape[if straight { 0 } else { 1 }]
+            let name = if straight { as_is(mut r, file, w)? } else { exchanged(mut r, file, w)? }
+            let bias = if wire(n, 2) == "" { "-" } else {
+                let b = stored_input(r, n, 2)?
+                channels(mut r, file, b, out, true, .None)?
+            }
+            .Step { step: r.step("linear $name $bias", [step], Shape { n: 1, h: 1, w: 1, c: out })?, last: false, flat: true }
+        }
+        "MatMul" => {
+            if !last && !flat { fail Error.Unsupported }
+            let w = stored_input(r, n, 1)?
+            let name = exchanged(mut r, file, w)?
+            let out = r.tensors[w].shape[1]
+            if flat { return Known.Step { step: r.step("linear $name -", [step], Shape { n: 1, h: 1, w: 1, c: out })?, last, flat } }
+            .Step { step: r.step("dense $name -", [step], Shape { c: out, ..s })?, last, flat }
+        }
+        "LayerNormalization" => {
+            if !last && !(flat && single_pixel) { fail Error.Unsupported }
+            if axis_at(int_of(n, "axis", MINUS_ONE), if flat { 2 } else { 4 })? != (if flat { 1 } else { 3 }) { fail Error.Unsupported }
+            let w = stored_input(r, n, 1)?
+            let scale = channels(mut r, file, w, s.c, true, .None)?
+            let shift = if wire(n, 2) == "" { "-" } else {
+                let b = stored_input(r, n, 2)?
+                channels(mut r, file, b, s.c, true, .None)?
+            }
+            .Step { step: r.step("layernorm $scale $shift eps=${float_of(n, "epsilon", 1.0e-5)}", [step], s)?, last, flat }
+        }
+        "Softmax" => {
+            let axis = axis_at(int_of(n, "axis", MINUS_ONE), if flat { 2 } else { 4 })?
+            if axis != (if last { 3 } else { 1 }) || flat && !single_pixel { fail Error.Unsupported }
+            .Step { step: r.step("softmax", [step], s)?, last, flat }
+        }
+        "Concat" => {
+            let from: Vec<u64> = [step]
+            let c = s.c
+            for i in 1..n.inputs.len() {
+                let (k, l, f) = settled(mut r, wire(n, i))?
+                if l != last || f != flat { fail Error.Unsupported }
+                from.push(k)
+                c += r.sizes[k].c
+            }
+            let axis = axis_at(int_of(n, "axis", 0), if flat { 2 } else { 4 })?
+            if axis != (if last { 3 } else { 1 }) || flat && !single_pixel { fail Error.Unsupported }
+            // Joining a single value changes nothing.
+            if from.len() == 1 { return Known.Step { step, last, flat } }
+            .Step { step: r.step("concat", from, Shape { c, ..s })?, last, flat }
+        }
+        "Transpose" => {
+            let perm = ints_of(n, "perm", [])
+            if !flat && !last && perm == [0, 2, 3, 1] { return Known.Step { step, last: true, flat } }
+            if !flat && last && perm == [0, 3, 1, 2] { return Known.Step { step, last: false, flat } }
+            fail Error.Unsupported
+        }
+        "Flatten" => {
+            if flat { return Known.Step { step, last, flat } }
+            if int_of(n, "axis", 1) != 1 || last && !single_pixel { fail Error.Unsupported }
+            .Step { step, last: false, flat: true }
+        }
+        "Reshape" | "Squeeze" => {
+            let t = stored_input(r, n, 1)?
+            let to = r.tensors[t].ints.clone()
+            let fine = if kind == "Squeeze" { to == [2, 3] && !last && !flat && single_pixel }
+                else { to.len() == 2 && (to[0] == 0 || to[0] == MINUS_ONE || to[0] == 1) && (to[1] == s.len() || to[1] == MINUS_ONE && to[0] != MINUS_ONE) }
+            if !fine || last && !single_pixel { fail Error.Unsupported }
+            .Step { step, last: false, flat: true }
+        }
+        "ReduceMean" => {
+            if flat { fail Error.Unsupported }
+            let axes = axes_of(r, n, 1)?
+            if axes.len() != 2 { fail Error.Unsupported }
+            let (a, b) = (axis_at(axes[0], 4)?, axis_at(axes[1], 4)?)
+            let low = if last { 1u64 } else { 2 }
+            if std.num.min(a, b) != low || std.num.max(a, b) != low + 1 { fail Error.Unsupported }
+            let keep = int_of(n, "keepdims", 1) != 0
+            .Step { step: r.step("adaptiveavg", [step], Shape { n: 1, h: 1, w: 1, c: s.c })?, last: last && keep, flat: !keep }
+        }
+        _ => {
+            // The rest only knows `[n, c, h, w]`.
+            if last || flat && !(single_pixel && kind == "BatchNormalization") { fail Error.Unsupported }
+            image_node(mut r, file, n, step, flat)?
+        }
+    }
+}
+
+priv fn image_node(mut r: Reader, file: [u8], n: vein.io.OnnxNode, step: u64, flat: bool) -> Known fails { Error } {
+    let s = r.sizes[step]
+    match n.op {
+        "Conv" => {
+            let w = stored_input(r, n, 1)?
+            if r.tensors[w].shape.len() != 4 { fail Error.Unsupported }
+            let k: Vec<u64> = r.tensors[w].shape[2..4].to_vec()
+            let c = r.tensors[w].shape[0]
+            let (win, text) = read_window(n, k, s)?
+            let name = as_is(mut r, file, w)?
+            let bias = if wire(n, 2) == "" { "-" } else { as_is(mut r, file, stored_input(r, n, 2)?)? }
+            .Step { step: r.step("conv2d $name $bias $text d=${win.dh},${win.dw} g=${int_of(n, "group", 1)}", [step], Shape { c, ..win.output(s) })?, last: false, flat: false }
+        }
+        "BatchNormalization" => {
+            if int_of(n, "training_mode", 0) != 0 { fail Error.Unsupported }
+            let names = ""
+            for i in 1..5u64 { names = "$names ${as_is(mut r, file, stored_input(r, n, i)?)?}" }
+            let rate = 1.0 - float_of(n, "momentum", 0.9)
+            if !(rate >= 0.0 && rate <= 1.0) { fail Error.BadGraph }
+            .Step { step: r.step("batchnorm$names eps=${float_of(n, "epsilon", 1.0e-5)} momentum=$rate", [step], s)?, last: false, flat }
+        }
+        "MaxPool" | "AveragePool" => {
+            let k = ints_of(n, "kernel_shape", [])
+            let (win, text) = read_window(n, k, s)?
+            let size = "k=${win.kh},${win.kw} $text"
+            let line = if n.op == "MaxPool" { "maxpool $size d=${win.dh},${win.dw}" } else {
+                if win.dh != 1 || win.dw != 1 { fail Error.Unsupported }
+                "avgpool $size pad=${int_of(n, "count_include_pad", 0)}"
+            }
+            .Step { step: r.step(line, [step], win.output(s))?, last: false, flat: false }
+        }
+        "GlobalAveragePool" => Known.Step { step: r.step("adaptiveavg", [step], Shape { n: 1, h: 1, w: 1, c: s.c })?, last: false, flat: false },
+        "Resize" => {
+            let by: u64 = 0
+            if wire(n, 3) != "" {
+                let to = r.tensors[stored_input(r, n, 3)?].ints.clone()
+                if to.len() != 4 || to[1] != s.c || to[2] % s.h != 0 { fail Error.Unsupported }
+                by = to[2] / s.h
+                if by > 64 || to[3] != s.w * by { fail Error.Unsupported }
+            } else {
+                let f = r.floats(file, stored_input(r, n, 2)?)?
+                if f.len() != 4 || f[0] != 1.0 || f[1] != 1.0 || f[2] != f[3] || !(f[2] >= 1.0 && f[2] <= 64.0) { fail Error.Unsupported }
+                by = f[2].to_u64()
+                if by.to_f32() != f[2] { fail Error.Unsupported }
+            }
+            if by == 0 { fail Error.Unsupported }
+            let mode = text_attribute(n, "mode", "nearest")
+            let place = text_attribute(n, "coordinate_transformation_mode", "half_pixel")
+            let round = text_attribute(n, "nearest_mode", "round_prefer_floor")
+            let centred = place == "half_pixel" || place == "pytorch_half_pixel" && s.h * by > 1 && s.w * by > 1
+            // For whole factors both ways of picking the nearest pixel agree.
+            let nearest = mode == "nearest" && (place == "asymmetric" && round == "floor" || centred && round == "round_prefer_floor")
+            if !nearest && !(mode == "linear" && centred) { fail Error.Unsupported }
+            .Step { step: r.step("upsample by=$by smooth=${if nearest { 0u64 } else { 1u64 }}", [step], Shape { h: s.h * by, w: s.w * by, ..s })?, last: false, flat: false }
+        }
+        _ => fail Error.Unsupported,
+    }
+}
+
+/// A file that Vein wrote, if the description it carries is still true.
+priv fn own(m: vein.io.Onnx, file: [u8]) -> Option<Vec<u8>> {
+    let w = vein.io.Writer.new()
+    let described = false
+    for i in 0..m.meta.len() {
+        if m.meta[i].0 == "vein.graph" { described = true }
+        w.metadata(m.meta[i].0, m.meta[i].1)
+    }
+    if !described { return .None }
+    let made: Result<Vec<u8>, Error> = try {
+        for t in m.tensors {
+            if t.name.starts_with("vein.") { continue }
+            let data = t.to_f32(file) catch { _ => fail Error.BadWeights }
+            w.add_f32(t.name, t.shape, data) catch { _ => fail Error.BadWeights }
+        }
+        let plain = w.finish()
+        if to_onnx(plain)? != file { fail Error.BadGraph }
+        move plain
+    }
+    match made { .Ok(v) => .Some(v), .Err(_) => .None }
+}
+
+/// Reads an ONNX file (operator sets 13 to 21, weights inside) and returns a model file.
+pub fn from_onnx(file: [u8]) -> Vec<u8> fails { Error } {
+    let m = vein.io.parse_onnx(file) catch { _ => fail Error.BadWeights }
+    if own(m, file) is .Some(v) { return v }
+    if m.opset < 13 || m.opset > 21 { fail Error.Unsupported }
+    let r = Reader { names: std.Map.new(), tensors: [], out: vein.io.Writer.new(), written: std.Map.new(), taken: std.Set.new(), steps: [], sizes: [] }
+    for t in m.tensors {
+        if r.names.contains(t.name) { fail Error.BadGraph }
+        r.names.insert(t.name.clone(), Known.Stored { at: r.tensors.len() })
+        r.tensors.push(t.clone())
+    }
+    // Old files list stored tensors among the inputs.
+    let image: Option<u64> = .None
+    for i in 0..m.inputs.len() {
+        if r.names.contains(m.inputs[i].name) { continue }
+        if image is .Some(_) { fail Error.Unsupported }
+        image = .Some(i)
+    }
+    let .Some(first) = image else { fail Error.BadGraph }
+    let size = m.inputs[first].shape.clone()
+    if size.len() != 4 || size[1] == 0 || size[2] == 0 || size[3] == 0 { fail Error.Unsupported }
+    let s = Shape { n: 1, h: size[2], w: size[3], c: size[1] }
+    if !s.sane() { fail Error.BadShape }
+    r.sizes.push(s)
+    r.names.insert(m.inputs[first].name.clone(), Known.Step { step: 0, last: false, flat: false })
+    for n in m.nodes { r.node(file, n)? }
+    if m.outputs.len() != 1 || r.steps.is_empty() { fail Error.Unsupported }
+    let (end, last, flat) = settled(mut r, m.outputs[0].name)?
+    let _ = last
+    // Vein flattens with channels last, so a flattened picture as the result would be shuffled.
+    if flat && r.sizes[end].h * r.sizes[end].w != 1 { fail Error.Unsupported }
+    // The output is the last step.
+    if end != r.steps.len() { fail Error.Unsupported }
+    r.out.metadata("vein.input", "${s.h} ${s.w} ${s.c}")
+    r.out.metadata("vein.graph", std.text.join(r.steps, ";"))
+    for i in 0..m.meta.len() { if m.meta[i].0 == "vein.pre" { r.out.metadata("vein.pre", m.meta[i].1) } }
+    let out = r.out.finish()
+    // Everything is checked once more, as in any other file.
+    provide { NoCustom } {
+        let st = vein.io.parse(out) catch { _ => fail Error.BadWeights }
+        let _ = open(out, move st)?
+    }
+    out
+}
+
+/// A GGUF or ONNX file as a model file. Empty if `file` is one already, plain or `.vein`.
+///
+/// `Model.load` doesn't call this, because it would add 170 KB to the WebAssembly module.
+pub fn converted(file: [u8]) -> Vec<u8> fails { Error } {
+    if vein.io.is_gguf(file) {
+        let v = vein.io.gguf_to_safetensors(file) catch { _ => fail Error.BadWeights }
+        return v
+    }
+    // A safetensors file starts with the length of its header. In an ONNX file the same eight bytes
+    // are field numbers and text, which make a length no header may have.
+    if vein.io.is_sealed(file) || file.len() < 8 || std.bytes.load_u64_le(file, 0) <= vein.io.MAX_HEADER_BYTES { return [] }
+    from_onnx(file)?
+}
+
+/// Any model file as a plain one, for `Model.load` or `Net.load`. Reads `.vein`, GGUF and ONNX.
+pub fn to_plain(file: [u8]) -> Vec<u8> fails { Error } {
+    let v = converted(file)?
+    if v.len() > 0 { return v }
+    let inside = vein.io.unseal(file) catch { _ => fail Error.BadWeights }
+    inside.to_vec()
+}

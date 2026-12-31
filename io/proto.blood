@@ -1,0 +1,85 @@
+/// The part of the protocol buffer wire format that ONNX files use.
+namespace vein.io
+
+/// One field of a message. Numbers are in `value`; strings, bytes and messages are the bytes from
+/// `begin` to `end`.
+@derive(Copy)
+priv struct Field { id: u64, wire: u64, value: u64, begin: u64, end: u64 }
+
+priv const VARINT: u64 = 0
+priv const FIXED64: u64 = 1
+priv const BYTES: u64 = 2
+priv const FIXED32: u64 = 5
+
+/// Reads a number of 1 to 10 bytes and moves `at` behind it.
+priv fn varint(b: [u8], mut at: u64, end: u64) -> u64 fails { Error } {
+    let out: u64 = 0
+    for i in 0..10u64 {
+        if at >= end { fail Error.Truncated }
+        let x = b[at].to_u64()
+        at += 1
+        if i == 9 && x > 1 { fail Error.BadHeader }
+        out = out | (x & 127) << (7 * i)
+        if x < 128 { return out }
+    }
+    fail Error.BadHeader
+}
+
+/// The field at `at`, which moves behind it. `end` must be within `b`.
+priv fn next_field(b: [u8], mut at: u64, end: u64) -> Field fails { Error } {
+    let key = varint(b, mut at, end)?
+    let f = Field { id: key >> 3, wire: key & 7, value: 0, begin: at, end: at }
+    if f.id == 0 { fail Error.BadHeader }
+    if f.wire == VARINT {
+        f.value = varint(b, mut at, end)?
+    } else {
+        let n = if f.wire == BYTES { varint(b, mut at, end)? } else if f.wire == FIXED32 { 4 } else if f.wire == FIXED64 { 8 } else { fail Error.BadHeader }
+        if n > end - at { fail Error.Truncated }
+        f.begin = at
+        f.end = at + n
+        at = f.end
+        if f.wire == FIXED32 { f.value = std.bytes.load_u32_le(b, f.begin).to_u64() }
+        if f.wire == FIXED64 { f.value = std.bytes.load_u64_le(b, f.begin) }
+    }
+    f
+}
+
+priv fn text_in(b: [u8], f: Field) -> str fails { Error } {
+    if f.wire != BYTES { fail Error.BadHeader }
+    let s = std.text.from_utf8_slice(b[f.begin..f.end]) catch { _ => fail Error.BadHeader }
+    s.clone()
+}
+
+/// A repeated number: one, or many packed together. Negative ones arrive as two's complement.
+priv fn numbers_in(b: [u8], f: Field, mut out: Vec<u64>) fails { Error } {
+    if f.wire == VARINT { out.push(f.value); return }
+    if f.wire != BYTES { fail Error.BadHeader }
+    let at = f.begin
+    while at < f.end { out.push(varint(b, mut at, f.end)?) }
+}
+
+priv fn put_varint(mut out: Vec<u8>, value: u64) {
+    let v = value
+    while v >= 128 {
+        out.push((v & 127 | 128).to_u8())
+        v = v >> 7
+    }
+    out.push(v.to_u8())
+}
+
+priv fn put_number(mut out: Vec<u8>, id: u64, value: u64) {
+    put_varint(mut out, id << 3)
+    put_varint(mut out, value)
+}
+
+/// A string, bytes or a finished message.
+priv fn put_bytes(mut out: Vec<u8>, id: u64, data: [u8]) {
+    put_varint(mut out, id << 3 | BYTES)
+    put_varint(mut out, data.len())
+    for x in data { out.push(x) }
+}
+
+priv fn put_float(mut out: Vec<u8>, id: u64, x: f32) {
+    put_varint(mut out, id << 3 | FIXED32)
+    out.push_u32_le(x.to_bits())
+}

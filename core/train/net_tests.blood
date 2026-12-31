@@ -1,0 +1,212 @@
+namespace vein
+
+/// Convolution, normalisation, a skip and a linear layer over a 4x4 picture, with a tensor the
+/// graph doesn't use.
+priv fn sample() -> Vec<u8> fails { vein.io.Error } {
+    let rng = std.rand.seeded(8)
+    let w = vein.io.Writer.new()
+    w.add_f32("a.weight", [3, 2, 3, 3], normal(Dims.of([54]), 0.4, mut rng))?
+    w.add_f32("bn.weight", [3], [1.0f32, 0.8, 1.2])?
+    w.add_f32("bn.bias", [3], [0.1f32, 0.0, -0.1])?
+    w.add_f32("bn.running_mean", [3], [0.0f32, 0.2, -0.1])?
+    w.add_f32("bn.running_var", [3], [1.0f32, 0.5, 2.0])?
+    w.add_f32("head.weight", [5, 48], normal(Dims.of([240]), 0.2, mut rng))?
+    w.add_f32("head.bias", [5], normal(Dims.of([5]), 0.2, mut rng))?
+    w.add_raw("counter", "I64", [], [3u8, 0, 0, 0, 0, 0, 0, 0])?
+    w.metadata("vein.input", "4 4 2")
+    w.metadata("vein.graph", "conv2d a.weight - p=1;batchnorm bn.weight bn.bias bn.running_mean bn.running_var;silu;add @3 @1;linear head.weight head.bias")
+    w.metadata("vein.pre", "mean 0.5")
+    w.finish()
+}
+
+priv fn answer(net: Net, x: [f32]) -> Vec<f32> needs { std.tasks.Tasks, CustomBlock } {
+    let t = Tape.inference()
+    let vars = net.params.record(mut t)
+    let v = t.input(Dims.of([x.len() / 32, 4, 4, 2]), x.to_vec())
+    let y = net.forward(mut t, v, vars)
+    t.value(y).to_vec()
+}
+
+/// One step towards class 1.
+priv fn learn(mut net: Net, mut s: State, x: [f32]) needs { std.tasks.Tasks, CustomBlock } {
+    let t = Tape.new()
+    let vars = net.params.record(mut t)
+    let v = t.input(Dims.of([x.len() / 32, 4, 4, 2]), x.to_vec())
+    let y = net.forward(mut t, v, vars)
+    let loss = t.cross_entropy(t.flatten(y), Vec.filled<u32>(x.len() / 32, 1), 0.0)
+    t.backward(loss)
+    net.params.keep_stats(t, vars)
+    let g = Grads.new()
+    g.add(t, vars, 1.0)
+    s.optimizer.update(mut net.params, g, 0.05)
+    s.average.update(net.params)
+}
+
+priv fn close_to(a: [f32], b: [f32]) -> bool {
+    if a.len() != b.len() || a.len() == 0 { return false }
+    for i in 0..a.len() { if (a[i] - b[i]).abs() > 1.0e-5 { return false } }
+    true
+}
+
+test "a network that wasn't trained is written back unchanged" {
+    provide { std.tasks.PoolTasks, NoCustom } {
+        let file = sample()?
+        let net = Net.load(file)?
+        let back = net.to_bytes(.F32)?
+        let (a, b) = (vein.io.parse(file)?, vein.io.parse(back)?)
+        assert a.entries.len() == b.entries.len()
+        for i in 0..a.entries.len() {
+            let k = b.find(a.entries[i].name) ?? 99
+            assert a.entries[i].shape == b.entries[k].shape && a.entries[i].label == b.entries[k].label
+            assert a.raw(file, i) == b.raw(back, k)
+        }
+        for key in ["vein.input", "vein.graph", "vein.pre"] { assert a.metadata(key) == b.metadata(key) }
+        // The tape, the merged copy and the loaded file agree.
+        let x = normal(Dims.of([96]), 1.0, mut std.rand.seeded(1))
+        let y = answer(net, x)
+        let direct = Infer.new(net.to_model())
+        assert close_to(direct.run(3, x), y)
+        let loaded = Infer.new(Model.load(file)?)
+        assert close_to(loaded.run(3, x), y)
+    }
+}
+
+test "freezing, adapters and a new head train only what they should" {
+    provide { std.tasks.PoolTasks, NoCustom } {
+        let rng = std.rand.seeded(2)
+        let net = Net.load(sample()?)?
+        let x = normal(Dims.of([128]), 1.0, mut rng)
+        let first = answer(net, x)
+        assert net.freeze("") == 7 && net.freeze("") == 0
+        assert net.unfreeze("bn.") == 4
+        assert net.params.items[net.params.find("bn.running_mean") ?? 99].role == .Buffer
+        assert net.freeze("bn") == 4
+        assert net.add_lora("a", Lora { rank: 2 }, mut rng)? == 1
+        assert net.add_lora("a", Lora { rank: 2 }, mut rng)? == 0
+        // A new adapter changes nothing yet.
+        assert close_to(answer(net, x), first)
+        net.new_head(3, mut rng)?
+        assert net.output().c == 3 && answer(net, x).len() == 12
+        let s = State.new(Rule.adamw(0.0), 0.9)
+        let before: Vec<Vec<f32>> = []
+        for p in net.params.items { before.push(p.data.clone()) }
+        for _ in 0..3 { learn(mut net, mut s, x) }
+        for i in 0..net.params.items.len() {
+            let name = net.params.items[i].name.clone()
+            let moves = name.contains("lora") || name.starts_with("head")
+            assert (net.params.items[i].data != before[i]) == moves
+        }
+        // The merged file gives the adapted answers, and holds no adapter.
+        let file = net.to_bytes(.F32)?
+        assert vein.io.parse(file)?.entries.len() == 8
+        assert close_to(answer(Net.load(file)?, x), answer(net, x))
+        // A saved run can be used directly too.
+        let saved = Infer.new(Model.load(net.save(s)?)?)
+        assert close_to(saved.run(4, x), answer(net, x))
+    }
+}
+
+test "training goes on from a saved file bit for bit" {
+    provide { std.tasks.PoolTasks, NoCustom } {
+        let rng = std.rand.seeded(4)
+        let x = normal(Dims.of([128]), 1.0, mut rng)
+        for rule in [Rule.adamw(0.01), Rule.Sgd { momentum: 0.9, nesterov: true, decay: 0.0 }] {
+            let net = Net.load(sample()?)?
+            let s = State.new(rule, 0.9)
+            let _ = net.add_lora("head", Lora {}, mut rng)?
+            for _ in 0..2 { learn(mut net, mut s, x) }
+            let (other, t) = Net.resume(net.save(s)?)?
+            for _ in 0..3 {
+                learn(mut net, mut s, x)
+                learn(mut other, mut t, x)
+            }
+            assert net.save(s)? == other.save(t)?
+        }
+    }
+}
+
+test "what a network can't do is an error" {
+    provide { NoCustom } {
+        let rng = std.rand.seeded(5)
+        let net = Net.load(sample()?)?
+        assert (try { net.new_head(0, mut rng)? }) is .Err(.BadShape)
+        assert (try { let _ = net.add_lora("", Lora { rank: 0 }, mut rng)? }) is .Err(.BadShape)
+        let _ = net.add_lora("head", Lora {}, mut rng)?
+        assert (try { net.new_head(3, mut rng)? }) is .Err(.Unsupported)
+        // Adapters must be merged first.
+        assert (try { let _ = to_onnx(net.save(State.new(Rule.adamw(0.0), 0.0))?)? }) is .Err(.Unsupported)
+    }
+}
+
+test "ONNX and back gives the same network" {
+    provide { std.tasks.PoolTasks, NoCustom } {
+        let file = sample()?
+        let onnx = to_onnx(file)?
+        let x = normal(Dims.of([64]), 1.0, mut std.rand.seeded(6))
+        let want = answer(Net.load(file)?, x)
+        assert close_to(answer(Net.load(to_plain(onnx)?)?, x), want)
+        // Without the description, the nodes say it.
+        let m = vein.io.parse_onnx(onnx)?
+        assert m.nodes[0].op == "Conv"
+        let blind = onnx.clone()
+        for i in 0..blind.len() - 10 { if blind[i..i + 10] == std.bytes.of_str("vein.graph") { blind[i] = 'V' } }
+        assert blind != onnx
+        assert close_to(answer(Net.load(to_plain(blind)?)?, x), want)
+    }
+}
+
+test "two half batches give the gradient of the whole one" {
+    provide { std.tasks.PoolTasks, NoCustom } {
+        let net = Net.load(sample()?)?
+        // Batch normalisation would see other statistics in each half.
+        for p in mut net.params.items { if p.role == .Buffer { p.role = .Frozen } }
+        let x = normal(Dims.of([128]), 1.0, mut std.rand.seeded(7))
+        let labels: [u32; 4] = [0, 3, 1, 4]
+        let (whole, parts) = (Grads.new(), Grads.new())
+        for (from, to, whole_batch) in [(0u64, 4u64, true), (0, 2, false), (2, 4, false)] {
+            let t = Tape.new()
+            let vars = net.params.record(mut t)
+            let v = t.input(Dims.of([to - from, 4, 4, 2]), x[from * 32..to * 32].to_vec())
+            let y = net.forward(mut t, v, vars)
+            let loss = t.cross_entropy(t.flatten(y), labels[from..to], 0.0)
+            t.backward(loss)
+            if whole_batch { whole.add(t, vars, 1.0) } else { parts.add(t, vars, 0.5) }
+        }
+        assert whole.norm() > 0.1
+        for i in 0..net.params.items.len() { if net.params.items[i].role == .Trained { assert close_to(parts.of(i), whole.of(i)) } }
+    }
+}
+
+test "a network with extreme settings is refused or runs" (seed: u64) {
+    provide { std.tasks.PoolTasks, NoCustom } {
+        let rng = std.rand.seeded(seed)
+        let hard: [u64; 12] = [0, 1, 2, 3, 5, 64, 65535, 65536, 65537, 1 << 32, 1 << 63, std.u64.MAX]
+        let ran: u64 = 0
+        for _ in 0..400 {
+            let v: Vec<u64> = []
+            // Mostly ordinary numbers, so that some networks load.
+            for _ in 0..8 { v.push(if rng.next() % 4 == 0 { hard[rng.next() % 12] } else { 1 + rng.next() % 2 }) }
+            let step = match rng.next() % 5 {
+                0 => "conv2d k - s=${v[0]},${v[1]} p=${v[2]},${v[3]} d=${v[4]},${v[5]} g=${v[6]}",
+                1 => "maxpool k=${v[0]},${v[1]} s=${v[2]},${v[3]} p=${v[4]},${v[5]} d=${v[6]},${v[7]}",
+                2 => "avgpool k=${v[0]},${v[1]} s=${v[2]},${v[3]} p=${v[4]},${v[5]} pad=${v[6]}",
+                3 => "adaptiveavg o=${v[0]},${v[1]}",
+                _ => "upsample by=${v[0]} smooth=${v[1]}",
+            }
+            let w = vein.io.Writer.new()
+            w.add_f32("k", [2, 2, 3, 3], Vec.filled<f32>(36, 0.1))?
+            w.metadata("vein.input", "4 4 2")
+            w.metadata("vein.graph", "$step;relu")
+            let file = w.finish()
+            let loaded: Result<Net, Error> = try { Net.load(file)? }
+            if loaded is .Ok(net) {
+                if net.output().len() > 65536 { continue }
+                let y = answer(net, Vec.filled<f32>(64, 0.5))
+                let direct = Infer.new(Model.load(file)?)
+                assert close_to(direct.run(2, Vec.filled<f32>(64, 0.5)), y)
+                ran += 1
+            }
+        }
+        assert ran > 20
+    }
+}

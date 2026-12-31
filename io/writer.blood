@@ -2,10 +2,10 @@
 namespace vein.io
 
 /// Builds one file in memory. Add tensors and metadata in any order, then call `finish`.
-pub struct Writer { priv names: Vec<str>, priv keys: Vec<str>, priv tensors: std.bytes.Bytes, priv meta: std.bytes.Bytes, priv data: Vec<u8> }
+pub struct Writer { priv names: std.Set<str>, priv keys: std.Set<str>, priv tensors: std.bytes.Bytes, priv meta: std.bytes.Bytes, priv data: Vec<u8> }
 
 pub fn Writer.new() -> Writer {
-    Writer { names: [], keys: [], tensors: std.bytes.Bytes.new(), meta: std.bytes.Bytes.new(), data: [] }
+    Writer { names: std.Set.new(), keys: std.Set.new(), tensors: std.bytes.Bytes.new(), meta: std.bytes.Bytes.new(), data: [] }
 }
 
 /// Adds an `F32` tensor. Fails if the name is taken or reserved, or if `shape` doesn't match `data`.
@@ -38,8 +38,7 @@ priv fn enter(mut w: Writer, name: str, label: str, shape: [u64], size: u64) fai
     let each = width(label)
     if each == 0 { fail Error.UnsupportedDtype }
     if byte_len(shape, each) != .Some(size) || name == "__metadata__" { fail Error.BadTensor }
-    for n in w.names { if n == name { fail Error.BadTensor } }
-    w.names.push(name.clone())
+    if !w.names.insert(name.clone()) { fail Error.BadTensor }
     let begin = w.data.len()
     if w.tensors.len() > 0 { w.tensors.push_str(",") }
     std.json.push_str(mut w.tensors, name)
@@ -53,8 +52,7 @@ priv fn enter(mut w: Writer, name: str, label: str, shape: [u64], size: u64) fai
 
 /// Adds one metadata entry. A key that was already added is ignored.
 pub fn Writer.metadata(mut w: Writer, key: str, value: str) {
-    for k in w.keys { if k == key { return } }
-    w.keys.push(key.clone())
+    if !w.keys.insert(key.clone()) { return }
     if w.meta.len() > 0 { w.meta.push_str(",") }
     std.json.push_str(mut w.meta, key)
     w.meta.push_str(":")

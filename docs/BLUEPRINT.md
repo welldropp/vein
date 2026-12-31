@@ -7,11 +7,11 @@ Vein is a vision SDK: a photo or video frame goes in, a finished answer comes ou
 | Source | Used for | How |
 |---|---|---|
 | Blood `pkg/image` | Decoding, encoding, resizing | Copied, unchanged |
-| [Heme](https://github.com/Cameron-Lyons/heme) v0.3.0 | A second native engine; later training, ONNX and GPU | Pinned submodule, reached only through `engine/heme` |
+| [Heme](https://github.com/Cameron-Lyons/heme) v0.3.0 | A second native engine; later GPU | Pinned submodule, reached only through `engine/heme` |
 | [BloodSpark](https://github.com/gl00mt1t4n/bloodspark) | The idea of reusing memory instead of allocating per step | Idea only. Its pool holds `f32` and `f64`; Vein keeps one pixel buffer per pipeline stage |
 | [BloodTorch](https://github.com/ismailferdi/BloodTorch) | The discipline of testing each function against a reference | Idea only. See `tests/python/test_cv.py` |
 
-Two engines run the same model. The core engine is the default everywhere: it was faster in every measurement, keeps the WebAssembly module at 367 KB and runs custom blocks. Heme can be selected in `libvein`; it checks our answers and leads to training, ONNX and GPU features later. They share one memory layout, so the same loaded weights serve both.
+Two engines run the same model. The core engine is the default everywhere: it was faster in every measurement, keeps the WebAssembly module at 436 KB and runs custom blocks. Heme can be selected in `libvein`; it checks our answers and leads to GPU features later. They share one memory layout, so the same loaded weights serve both.
 
 ## How the prototype is reused
 
@@ -19,9 +19,9 @@ The prototype has two parts: a small neural-network proof in `app/`, and a copy 
 
 | Prototype file | What it proves | What Vein does with it |
 |---|---|---|
-| `app/tape.blood` | Reverse-mode gradients with a closed `Op` enum, no stored closures | **Moved** to `core/train/tape.blood`; only the namespace line changed. New operations are new `Op` variants. Needed next: an inference path without the tape |
+| `app/tape.blood` | Reverse-mode gradients with a closed `Op` enum, no stored closures | **Moved** to `core/train/tape.blood`; only the namespace line changed. New operations are new `Op` variants |
 | `app/gemm.blood` | Packed 6×16 multiply with FMA, split over cores | **Moved** to `core/gemm.blood`, same change. Serves WebAssembly and custom blocks. Convolution already goes through it |
-| `app/net.blood` | Convolution, pooling, dense, Adam, weight file | Stays as the MNIST example. Larger training goes through PyTorch or Heme. The private weight file gives way to safetensors |
+| `app/net.blood` | Convolution, pooling, dense, Adam, weight file | Stays as the MNIST example. Larger training goes through PyTorch. The private weight file gives way to safetensors |
 | `app/gradcheck.blood` | Gradients agree with PyTorch | Now a test: `tests/python/test_gradients.py` |
 | `app/predict.blood` | Image file to answer, and a C function with one fixed network | Its C function is generalised by `sdk/`, which loads any supported network |
 | `image/decode.blood` | One entry point for nine formats, with pixel limits | Used unchanged by `vein_image_decode_rgba`. `decode_into` reuses its buffer, so the M2 data path builds on it |
@@ -41,14 +41,16 @@ vein/
 ├── README.md  LICENSE-MIT  LICENSE-APACHE  THIRD_PARTY_LICENSES.md        ✓
 ├── workspace.blood  package.lock          compiler pin and members        ✓
 ├── core/                                  no C code, no host access
-│   ├── tape.blood  gemm.blood             autograd and matrix multiply    ✓
+│   ├── gemm.blood                        matrix multiply                 ✓
 │   ├── model.blood                        Layer enum, graph, CustomBlock  ✓
 │   ├── load.blood                         safetensors file to network     ✓
 │   ├── infer.blood  vmath.blood           inference without the tape      ✓
-│   ├── train/                             optimisers, LoRA, losses        M3
+│   ├── train/                             tape, losses, optimisers, LoRA  ✓
+│   ├── onnx_in.blood  onnx_out.blood      ONNX to and from a network      ✓
 │   └── *_tests.blood
 ├── io/
-│   └── safetensors.blood                  reader                          ✓
+│   ├── safetensors  writer  sealed        safetensors and .vein           ✓
+│   └── proto  onnx  gguf                  other containers                ✓
 ├── image/                                 Blood's codecs and resizers     ✓
 │   ├── decode.blood  resize/  resample/  png/  jpeg/  webp/  ...
 │   └── LICENSE                            MIT only, copyright Anomaly
@@ -64,14 +66,14 @@ vein/
 │   ├── cabi/                              logic shared by both exports    ✓
 │   ├── native/                            libvein export list             ✓
 │   ├── wasm/                              vein.wasm exports, vein.mjs     ✓
-│   ├── python/vein/                       bridge.py, export_fx.py         ✓
+│   ├── python/vein/                       bridge, export_fx, hub          ✓
 │   ├── wasm/demo/                         camera detector page            M5
 │   └── cli/                               the vein command                M5
 ├── app/                                   MNIST example and gradient dump ✓
 ├── jpg/                                   JPEG speed test                 ✓
 ├── examples/                              custom_block (M4), c/ (M5)
 ├── tests/python/                          PyTorch, OpenCV, C, WebAssembly ✓
-├── tools/probe/                           lets tests call Blood directly   ✓
+├── tools/probe/  tools/parity/            let tests call Blood directly    ✓
 ├── .github/workflows/ci.yml               every test on each push          ✓
 └── docs/
     ├── BLUEPRINT.md  STATUS.md                                            ✓
@@ -89,7 +91,7 @@ PyTorch on GPU ── export_sequential ──► model.safetensors ◄── al
                  │
       Model: a graph of layers ── CustomBlock (yours)
                  │
-        core/tape + gemm   or   engine/heme
+       core/infer + gemm   or   engine/heme
                  │
              sdk/cabi
             ┌────┴─────────┐

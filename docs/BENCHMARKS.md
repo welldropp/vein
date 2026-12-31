@@ -59,6 +59,6 @@ Two photos of 640×426 and 586×640 in turns, 100 pictures, same machine. The us
 
 | | Bytes |
 |---|---|
-| `vein.wasm`, core engine | 367,761 |
-| `libvein.so`, both engines and image codecs | 4,279,208 |
+| `vein.wasm`, core engine | 435,973 |
+| `libvein.so`, both engines and image codecs | 4,473,064 |
 | A trial module with the Heme engine instead | 1,644,931 |

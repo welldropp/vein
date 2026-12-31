@@ -1,0 +1,163 @@
+/// GGUF versions 2 and 3, the container of llama.cpp and ggml, to and from safetensors. Names,
+/// shapes, numbers and text entries survive the trip. Quantised tensors are refused.
+namespace vein.io
+
+priv const GGUF_ALIGN: u64 = 32
+/// ggml's limits: 4 dimensions, and names of 63 bytes.
+priv const GGUF_RANK: u64 = 4
+priv const GGUF_NAME: u64 = 63
+
+pub fn is_gguf(b: [u8]) -> bool { b.len() >= 4 && b[0..4] == std.bytes.of_str("GGUF") }
+
+/// The safetensors name of a ggml type.
+priv fn from_ggml(kind: u32) -> Option<str> {
+    match kind { 0 => .Some("F32"), 1 => .Some("F16"), 24 => .Some("I8"), 25 => .Some("I16"), 26 => .Some("I32"), 27 => .Some("I64"), 28 => .Some("F64"), 30 => .Some("BF16"), _ => .None }
+}
+
+priv fn to_ggml(label: str) -> Option<u32> {
+    match label { "F32" => .Some(0), "F16" => .Some(1), "I8" => .Some(24), "I16" => .Some(25), "I32" => .Some(26), "I64" => .Some(27), "F64" => .Some(28), "BF16" => .Some(30), _ => .None }
+}
+
+priv fn need(b: [u8], at: u64, n: u64) fails { Error } { if at > b.len() || n > b.len() - at { fail Error.Truncated } }
+
+priv fn take_u32(b: [u8], mut at: u64) -> u32 fails { Error } {
+    need(b, at, 4)?
+    at += 4
+    std.bytes.load_u32_le(b, at - 4)
+}
+
+priv fn take_u64(b: [u8], mut at: u64) -> u64 fails { Error } {
+    need(b, at, 8)?
+    at += 8
+    std.bytes.load_u64_le(b, at - 8)
+}
+
+priv fn take_text(b: [u8], mut at: u64) -> str fails { Error } {
+    let n = take_u64(b, mut at)?
+    need(b, at, n)?
+    let s = std.text.from_utf8_slice(b[at..at + n]) catch { _ => fail Error.BadHeader }
+    at += n
+    s.clone()
+}
+
+/// Bytes of a metadata value of a fixed size; 0 for text (8), arrays (9) and unknown types.
+priv fn gguf_width(kind: u32) -> u64 {
+    match kind { 0 | 1 | 7 => 1, 2 | 3 => 2, 4 | 5 | 6 => 4, 10 | 11 | 12 => 8, _ => 0 }
+}
+
+/// Moves `at` behind a value of type `kind`.
+priv fn skip_value(b: [u8], mut at: u64, kind: u32) fails { Error } {
+    if kind == 8 { let _ = take_text(b, mut at)?; return }
+    if kind != 9 {
+        let n = gguf_width(kind)
+        if n == 0 { fail Error.BadHeader }
+        need(b, at, n)?
+        at += n
+        return
+    }
+    let of = take_u32(b, mut at)?
+    let n = take_u64(b, mut at)?
+    let each = gguf_width(of)
+    if of == 8 {
+        // Each text takes at least 8 bytes, so a false count ends quickly.
+        for _ in 0..n { let _ = take_text(b, mut at)? }
+    } else if each == 0 || n > b.len() / each {
+        fail Error.BadHeader
+    } else {
+        need(b, at, n * each)?
+        at += n * each
+    }
+}
+
+pub fn gguf_to_safetensors(b: [u8]) -> Vec<u8> fails { Error } {
+    if !is_gguf(b) { fail Error.BadHeader }
+    let at: u64 = 4
+    let version = take_u32(b, mut at)?
+    if version != 2 && version != 3 { fail Error.BadHeader }
+    let tensors = take_u64(b, mut at)?
+    let entries = take_u64(b, mut at)?
+    // The smallest entry of either kind takes more than 8 bytes.
+    if tensors > b.len() / 8 || entries > b.len() / 8 { fail Error.BadHeader }
+    let w = Writer.new()
+    let align = GGUF_ALIGN
+    for _ in 0..entries {
+        let key = take_text(b, mut at)?
+        let kind = take_u32(b, mut at)?
+        if kind == 8 {
+            w.metadata(key, take_text(b, mut at)?)
+        } else if key == "general.alignment" && kind == 4 {
+            align = take_u32(b, mut at)?.to_u64()
+        } else {
+            skip_value(b, mut at, kind)?
+        }
+    }
+    if align == 0 || align % 8 != 0 || align > 65536 { fail Error.BadHeader }
+    let found: Vec<Entry> = []
+    for _ in 0..tensors {
+        let name = take_text(b, mut at)?
+        let rank = take_u32(b, mut at)?.to_u64()
+        if rank > GGUF_RANK { fail Error.BadTensor }
+        // The fastest dimension comes first.
+        let shape = Vec.filled<u64>(rank, 0)
+        for i in 0..rank { shape[rank - 1 - i] = take_u64(b, mut at)? }
+        let .Some(label) = from_ggml(take_u32(b, mut at)?) else { fail Error.UnsupportedDtype }
+        let begin = take_u64(b, mut at)?
+        let .Some(size) = byte_len(shape, width(label)) else { fail Error.BadTensor }
+        if begin % align != 0 || begin > b.len() || size > b.len() - begin { fail Error.BadTensor }
+        found.push(Entry { name: move name, dtype: .Other, label, shape: move shape, begin, end: begin + size })
+    }
+    let data = (at + align - 1) / align * align
+    // Two tensors on the same bytes would let a small file ask for a lot of memory.
+    let total: u64 = 0
+    for e in found {
+        if data > b.len() || e.end > b.len() - data { fail Error.Truncated }
+        total += e.end - e.begin
+        if total > b.len() { fail Error.BadTensor }
+        w.add_raw(e.name, e.label, e.shape, b[data + e.begin..data + e.end])?
+    }
+    w.finish()
+}
+
+priv fn put_u64(mut out: Vec<u8>, x: u64) { for k in 0..8u64 { out.push((x >> (8 * k) & 255).to_u8()) } }
+
+priv fn put_text(mut out: Vec<u8>, s: str) {
+    let b: [u8] = s
+    put_u64(mut out, b.len())
+    for x in b { out.push(x) }
+}
+
+/// Fails for a tensor that GGUF or ggml can't hold: more than 4 dimensions, a name over 63 bytes,
+/// or unsigned and Boolean numbers.
+pub fn safetensors_to_gguf(b: [u8]) -> Vec<u8> fails { Error } {
+    let s = parse(b)?
+    let out: Vec<u8> = []
+    for x in std.bytes.of_str("GGUF") { out.push(x) }
+    out.push_u32_le(3)
+    put_u64(mut out, s.entries.len())
+    let named = s.metadata("general.architecture") is .Some(_)
+    put_u64(mut out, s.meta.len() + if named { 0 } else { 1 })
+    if !named { put_text(mut out, "general.architecture"); out.push_u32_le(8); put_text(mut out, "vein") }
+    for i in 0..s.meta.len() {
+        put_text(mut out, s.meta[i].0)
+        out.push_u32_le(8)
+        put_text(mut out, s.meta[i].1)
+    }
+    let begin: u64 = 0
+    for e in s.entries {
+        let name: [u8] = e.name
+        if name.len() > GGUF_NAME || e.shape.len() > GGUF_RANK { fail Error.BadTensor }
+        let .Some(kind) = to_ggml(e.label) else { fail Error.UnsupportedDtype }
+        put_text(mut out, e.name)
+        out.push_u32_le(e.shape.len().to_u32())
+        for i in 0..e.shape.len() { put_u64(mut out, e.shape[e.shape.len() - 1 - i]) }
+        out.push_u32_le(kind)
+        put_u64(mut out, begin)
+        begin = (begin + e.end - e.begin + GGUF_ALIGN - 1) / GGUF_ALIGN * GGUF_ALIGN
+    }
+    for i in 0..s.entries.len() {
+        while out.len() % GGUF_ALIGN != 0 { out.push(0) }
+        for x in s.raw(b, i) { out.push(x) }
+    }
+    while out.len() % GGUF_ALIGN != 0 { out.push(0) }
+    out
+}

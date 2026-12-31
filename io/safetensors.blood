@@ -128,8 +128,11 @@ pub fn Safetensors.raw(s: Safetensors, bytes: [u8], i: u64) -> [u8] from { bytes
 
 /// Tensor `i` as `f32`, widening `F16` and `BF16` exactly.
 pub fn Safetensors.to_f32(s: Safetensors, bytes: [u8], i: u64) -> Vec<f32> fails { Error } {
-    let src = s.raw(bytes, i)
-    match s.entries[i].dtype {
+    numbers_of(s.raw(bytes, i), s.entries[i].dtype)?
+}
+
+priv fn numbers_of(src: [u8], kind: Dtype) -> Vec<f32> fails { Error } {
+    match kind {
         .F32 => {
             let out = Vec.with_capacity<f32>(src.len() / 4)
             for k in 0..src.len() / 4 { out.push(std.f32.from_bits(std.bytes.load_u32_le(src, k * 4))) }

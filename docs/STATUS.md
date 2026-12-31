@@ -10,15 +10,39 @@ Every test also passes on GitHub's Linux machines, except the two that need down
 
 | Works | Proof |
 |---|---|
-| Vein's 507 Blood tests: image codecs (471), vision, engines, model reader, custom block gradients | `blood test` (also runs Heme's own) |
+| Vein's 553 Blood tests: image codecs (471), vision, engines, model reader, custom block gradients | `blood test` (also runs Heme's own) |
 | Gradients of the MNIST network within 1e-5 of PyTorch | `pytest tests/python/test_gradients.py` |
-| MNIST after two epochs of training: 98.44% (97.92% after one), about 6,030 images per second | `app/`, run by hand with the dataset |
+| MNIST after two epochs of training: 98.38% (97.90% after one), about 12,000 images per second | `app/`, run by hand with the dataset |
 | ResNet-18 and MobileNetV2 with **pretrained weights** on 100 COCO photos: every top class as PyTorch. Largest difference, relative to the largest output: 1.6e-5 with the core engine, 2.3e-5 with Heme | `python tools/fetch_pretrained.py`, then `pytest tests/python/test_pretrained.py` |
 | ResNet-18 and 50, MobileNetV2 and V3, VGG-11, SqueezeNet, DenseNet-121 and a small Vision Transformer, exported with `torch.fx`: both engines within 1e-4 of PyTorch, relative to the largest output | `pytest tests/python/test_export.py` |
 | The exporter refuses what Vein can't reproduce; 3,000 damaged network descriptions are refused or run, and none traps | same |
 | F16 and BF16 files; 300 damaged model files are refused without a trap; `vein.h` agrees with the compiler's header | `pytest tests/python/test_bridge.py` |
 | Both engines within 1e-5 of PyTorch | `pytest tests/python/test_engines.py` |
-| WebAssembly module, 367,761 bytes, same answers in Node.js | `pytest tests/python/test_wasm.py` |
+| WebAssembly module, 435,973 bytes, same answers in Node.js | `pytest tests/python/test_wasm.py` |
+
+## Training and fine-tuning
+
+| Works | Proof |
+|---|---|
+| Gradients of every layer in `docs/FORMAT.md` within 1e-5 of PyTorch, and checked by finite differences | `pytest tests/python/test_parity.py`, `blood test core/train` |
+| Cross-entropy, focal, smooth L1, IoU, CIoU and Dice losses; SGD with momentum and Nesterov, Adam, AdamW; warm-up, cosine, clipping and averaged weights, all within 1e-5 of PyTorch; accumulating two half batches gives the gradient of the whole | same |
+| One training step on ResNet-18, MobileNetV3, a small Vision Transformer and two test networks: gradients and batch statistics within 1e-5 of PyTorch in `f64` | `pytest tests/python/test_training.py` |
+| A network trained in PyTorch, fine-tuned in Vein with LoRA, a new head and frozen layers, loads back in PyTorch with the same outputs, within 1e-5 of the largest | same |
+| A run resumed from a `.vein` file writes the same bytes as an uninterrupted one | same, `blood test core/train` |
+| `f16` storage while training, with loss scaling, and `f16` files | same |
+| Settings such as strides and padding of any size are refused or run, and none traps | `blood test core/train` |
+
+## Model files
+
+| Works | Proof |
+|---|---|
+| ONNX files for every layer except custom blocks pass `onnx.checker` and agree with ONNX Runtime within 1e-4, for ResNet-18, MobileNetV3, DenseNet-121, a small Vision Transformer and three test networks; reading them back gives the same tensors | `pytest tests/python/test_files.py` |
+| ONNX files from both of PyTorch's exporters run in Vein within 1e-4: ResNet-18, VGG-11, SqueezeNet, MobileNetV2 and V3, EfficientNet-B0, ConvNeXt, DenseNet-121 (EfficientNet, VGG, SqueezeNet, MobileNetV2 and ConvNeXt with the older exporter only) | same |
+| GGUF files hold the same bytes for the reference reader, and files from the reference writer load | same |
+| `vein.hub`: local folder first, downloads only when asked, SHA-256 checked, no pickle files | `pytest tests/python/test_hub.py` |
+| Ten minutes of damaged files for each reader, without a trap: 65.0 million safetensors, 17.6 million `.vein`, 19.8 million GGUF and 14.2 million ONNX. Networks that still loaded were converted, and some also trained for one step | `blood build vein.parity.main -o build/parity`, `build/parity fuzz 101 600 FILE...` |
+
+Vein has its own ONNX and GGUF readers although Heme has some. Heme's build Heme's own graph, which only `engine/heme` may use, and training files must also be readable without it. ONNX's checker, ONNX Runtime and the `gguf` package check ours instead.
 
 ## Vision
 
@@ -53,6 +77,8 @@ Sizes include 1x1, 1xN, Nx1 and odd ones; contents are random, extreme and flat.
 - `raster`, `ndimage` and `skimage` from blood-numerics could not be opened from here, so the filters are Vein's own.
 - ONNX Runtime is 2 to 3 times faster; see `BENCHMARKS.md`.
 - C and Python reach image decoding, preparing and networks. The rest of `vein.cv` is for Blood programs until C interface 1.0 (M5).
-- Training on the tape covers same-size convolution, ReLU, 2x2 max pooling, linear layers and custom blocks. The other layers run but don't train yet.
+- Training runs on the CPU only, and from Blood only. Python and C load and run the results.
+- ONNX transformers from other programs are refused, and so is ConvNeXt from PyTorch's newer exporter. Quantised GGUF tensors are refused.
+- The browser module reads safetensors and `.vein`, not GGUF or ONNX.
 - A model has one input and one output. A detector with several outputs must join them first.
 - `VEIN_E_HANDLE` doesn't distinguish a freed model from a busy one.

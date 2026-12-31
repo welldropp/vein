@@ -14,16 +14,18 @@
 
 # Vein
 
-A computer-vision SDK written in [Blood](https://github.com/anomalyco/blood). Train in PyTorch, then ship image decoding, vision filters and the network as one library for C, Python, Node.js and the browser.
+A computer-vision SDK written in [Blood](https://github.com/anomalyco/blood). Train in PyTorch, fine-tune in PyTorch or Vein, then ship image decoding, vision filters and the network as one library for C, Python, Node.js and the browser.
 
 > **Early stage.** ResNet, MobileNet and small Vision Transformers run today. See [what works](docs/STATUS.md) and [what is planned](docs/BLUEPRINT.md). Blood itself is pre-alpha, so the compiler version is pinned to 0.0.28.
 
 - **One model file.** Vein reads a safetensors file that keeps PyTorch's names and layout, so the same file still loads in PyTorch.
-- **Checked against PyTorch.** Outputs and gradients are tested to 1e-5.
+- **Fine-tuning built in.** Frozen layers, new heads and LoRA, with results that load back in PyTorch.
+- **Reads and writes ONNX and GGUF** as well.
+- **Checked against PyTorch.** Gradients of every layer are tested to 1e-5.
 - **Checked against OpenCV.** Filters, thresholds, Canny, morphology, labelling and warps give the same bytes.
 - **Made for video.** Filters, preprocessing, detection and tracking make no heap allocation once their buffers have grown.
 - **No C dependencies.** Codecs, filters, engines and model reader are all Blood.
-- **Small on the web.** The WebAssembly module is 368 KB.
+- **Small on the web.** The WebAssembly module is 436 KB.
 
 See [measured speed, including where Vein is slower](docs/BENCHMARKS.md).
 
@@ -67,6 +69,16 @@ with Library().load("mobilenet.safetensors") as net:
     scores = net.run(net.prepare(open("photo.jpg", "rb").read()))
 ```
 
+### Files by name
+
+```python
+import vein
+
+net = vein.hub.load("mobilenet.safetensors")    # looks in ~/.cache/vein
+```
+
+Nothing is downloaded unless you pass `url`, `sha256` and `download=True`. `load` takes safetensors, `.vein`, GGUF and ONNX files.
+
 ### From C
 
 ```c
@@ -109,6 +121,39 @@ pub fn score(file: [u8], n: u64, pixels: [f32]) -> Vec<f32> needs { std.tasks.Ta
     }
 }
 ```
+
+### Fine-tuning
+
+```blood
+/// Teaches a trained network new classes. `pixels` is NHWC. The result loads in PyTorch.
+pub fn fine_tune(file: [u8], pixels: [f32], labels: [u32], classes: u64) -> Vec<u8> needs { std.tasks.Tasks } fails { vein.Error } {
+    provide { vein.NoCustom } {
+        let rng = std.rand.seeded(1)
+        let net = vein.Net.load(file)?
+        let _ = net.freeze("")
+        net.new_head(classes, mut rng)?
+        let _ = net.add_lora("", vein.Lora { rank: 8 }, mut rng)?
+        let s = vein.State.new(vein.Rule.adamw(0.01), 0.999)
+        let size = net.input()
+        let shape = vein.Dims.of([labels.len(), size.h, size.w, size.c])
+        for _ in 0..100 {
+            let t = vein.Tape.new()
+            let vars = net.params.record(mut t)
+            let x = t.input(shape, pixels.to_vec())
+            let y = net.forward(mut t, x, vars)
+            let loss = t.cross_entropy(t.flatten(y), labels, 0.0)
+            t.backward(loss)
+            net.params.keep_stats(t, vars)
+            let g = vein.Grads.new()
+            g.add(t, vars, 1.0)
+            s.optimizer.update(mut net.params, g, 0.001)
+        }
+        net.to_bytes(.F32)?
+    }
+}
+```
+
+`net.save(s)` writes a `.vein` file to continue from later, and `vein.to_onnx` turns a model file into ONNX.
 
 ### Edges on video
 
@@ -169,7 +214,7 @@ There is no GPU support yet.
 
 ```sh
 blood check && blood test
-pip install torch torchvision numpy safetensors pillow==13.0.0 opencv-python-headless==5.1.0.95 pycocotools pytest
+pip install torch torchvision numpy safetensors pillow==13.0.0 opencv-python-headless==5.1.0.95 pycocotools pytest onnx onnxruntime onnxscript gguf
 python -m pytest tests/python
 ```
 

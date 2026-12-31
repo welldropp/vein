@@ -114,7 +114,7 @@ pub fn Shape.sane(s: Shape) -> bool {
 
 /// Output length of one window axis, or 0 if the window doesn't fit.
 priv fn slide(n: u64, k: u64, stride: u64, pad: u64, dilation: u64) -> u64 {
-    if k == 0 || stride == 0 || dilation == 0 || k > MAX_DIM || pad > MAX_DIM || dilation > MAX_DIM { return 0 }
+    if k == 0 || stride == 0 || dilation == 0 || k > MAX_DIM || stride > MAX_DIM || pad > MAX_DIM || dilation > MAX_DIM { return 0 }
     let reach = dilation * (k - 1) + 1
     if n + 2 * pad < reach { 0 } else { (n + 2 * pad - reach) / stride + 1 }
 }
@@ -139,11 +139,11 @@ pub fn Model.push(mut m: Model, move layer: Layer, reads: [u64]) needs { CustomB
         }
         .Act { .. } | .Softmax => s,
         .MaxPool { win } => {
-            if 2 * win.ph > win.kh || 2 * win.pw > win.kw { fail Error.BadShape }
+            if win.ph > win.kh / 2 || win.pw > win.kw / 2 { fail Error.BadShape }
             win.output(s)
         }
         .AvgPool { win, .. } => {
-            if 2 * win.ph > win.kh || 2 * win.pw > win.kw || win.dh != 1 || win.dw != 1 { fail Error.BadShape }
+            if win.ph > win.kh / 2 || win.pw > win.kw / 2 || win.dh != 1 || win.dw != 1 { fail Error.BadShape }
             win.output(s)
         }
         .AdaptiveAvg { h, w } => Shape { h, w, ..s },

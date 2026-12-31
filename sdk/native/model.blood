@@ -12,15 +12,23 @@ priv struct HemeModel { net: vein.Model, engine: Option<vein.heme.Engine>, batch
 pub fn c_abi_version() -> u32 { vein.cabi.ABI_VERSION }
 
 @export("vein_model_load")
-pub fn c_model_load(file: [u8], mut model: u64) -> i32 {
-    provide { vein.NoCustom } { vein.cabi.model_load(file, mut model) }
-}
+pub fn c_model_load(file: [u8], mut model: u64) -> i32 { c_model_load_engine(file, 1, mut model) }
 
 /// Networks Heme cannot run, such as those with custom blocks, load on the core engine instead.
 @export("vein_model_load_engine")
 pub fn c_model_load_engine(file: [u8], engine: u32, mut model: u64) -> i32 {
     model = 0
     if engine > 2 { return vein.cabi.E_ARGUMENT }
+    // GGUF and ONNX files are turned into Vein's own first.
+    let other: Result<Vec<u8>, vein.Error> = try { vein.converted(file)? }
+    match move other {
+        .Ok(v) => if v.len() > 0 { return load(v, engine, mut model) },
+        .Err(e) => { return vein.cabi.status(e) }
+    }
+    load(file, engine, mut model)
+}
+
+priv fn load(file: [u8], engine: u32, mut model: u64) -> i32 {
     provide { vein.NoCustom } {
         if engine != 2 { return vein.cabi.model_load(file, mut model) }
         let loaded: Result<vein.Model, vein.Error> = try { vein.Model.load(file)? }

@@ -1,0 +1,100 @@
+/// Loads damaged copies of a file for a while. A trap ends the program with an error, so reaching
+/// the end is the result.
+///
+///   parity fuzz SEED SECONDS FILE...
+namespace vein.parity
+
+/// Numbers that tend to break size calculations.
+priv const HARD: [u64; 8] = [0, 1, 127, 128, 0xffffffff, 1 << 32, 1 << 63, 0xffffffffffffffff]
+
+/// Writes a large or small number over a digit of a safetensors header and corrects its length, so
+/// the rest still makes sense.
+priv fn renumber(good: [u8], mut rng: std.rand.Rng) -> Vec<u8> {
+    if good.len() < 9 { return good.to_vec() }
+    let length = std.bytes.load_u64_le(good, 0)
+    if length == 0 || length > good.len() - 8 { return good.to_vec() }
+    let at = 8 + rng.next() % length
+    for i in at..std.num.min(at + 400, 8 + length) {
+        if good[i] < '0' || good[i] > '9' { continue }
+        let digits: str = "${HARD[rng.next() % 8]}"
+        let text: [u8] = digits
+        let out: Vec<u8> = []
+        out.push_u64_le(length + text.len() - 1)
+        out.push_bytes(good[8..i])
+        out.push_bytes(text)
+        out.push_bytes(good[i + 1..])
+        return out
+    }
+    good.to_vec()
+}
+
+priv fn spoil(good: [u8], mut rng: std.rand.Rng) -> Vec<u8> {
+    if rng.next() % 4 == 0 { return renumber(good, mut rng) }
+    let bad = good.to_vec()
+    for _ in 0..1 + rng.next() % 4 {
+        if bad.is_empty() { return bad }
+        // Mostly near the start or the end, where headers are.
+        let n = bad.len()
+        let near = std.num.min(n, 4096)
+        let at = match rng.next() % 3 { 0 => rng.next() % n, 1 => rng.next() % near, _ => n - 1 - rng.next() % near }
+        match rng.next() % 7 {
+            0 => { bad[at] = (rng.next() & 255).to_u8() }
+            1 => { bad[at] = bad[at] ^ (1u8 << (rng.next() & 7).to_u8()) }
+            2 => {
+                let x = HARD[rng.next() % 8]
+                for i in 0..8u64 { if at + i < n { bad[at + i] = (x >> (8 * i) & 255).to_u8() } }
+            }
+            3 => { for i in at..std.num.min(at + 1 + rng.next() % 10, n) { bad[i] = 255 } }
+            4 => bad.truncate(at),
+            // A piece of the file again, somewhere else.
+            5 => {
+                let from = rng.next() % n
+                for i in 0..std.num.min(rng.next() % 64, n - std.num.max(at, from)) { bad[at + i] = good[(from + i) % good.len()] }
+            }
+            // Another digit, for numbers written as text.
+            _ => { for i in at..std.num.min(at + 400, n) { if bad[i] >= '0' && bad[i] <= '9' { bad[i] = '0' + (rng.next() % 10).to_u8(); break } } }
+        }
+    }
+    bad
+}
+
+pub fn fuzz(args: [str]) needs { std.tasks.Tasks, std.sys.Fs, std.sys.Clock, std.sys.Stdio, vein.CustomBlock } fails { std.sys.IoError } {
+    let rng = std.rand.seeded(step_of(args[1]))
+    let files: Vec<Vec<u8>> = []
+    for a in args[3..] { files.push(std.sys.Fs.read(a)?) }
+    let from = std.sys.Clock.now()
+    let until = step_of(args[2]) * 1000000000
+    let tried: u64 = 0
+    let fine: u64 = 0
+    let refused: u64 = 0
+    while true {
+        if tried % 64 == 0 && std.sys.Clock.now() - from >= until { break }
+        let good: [u8] = files[tried % files.len()]
+        let bad = if vein.io.is_sealed(good) && rng.next() % 8 != 0 {
+            // Past the checksum, which would catch nearly everything.
+            vein.io.seal(spoil(good[16..], mut rng))
+        } else { spoil(good, mut rng) }
+        tried += 1
+        // A network that still loads must also run.
+        if (try { vein.Net.load(vein.to_plain(bad)?)? }) is .Ok(net) {
+            fine += 1
+            let s = net.input()
+            if s.len() < 4096 && net.output().len() < 4096 && fine % 4 == 0 {
+                // One training step on two pictures.
+                let t = vein.Tape.new()
+                let vars = net.params.record(mut t)
+                let x = t.input(vein.Dims.of([2, s.h, s.w, s.c]), Vec.filled<f32>(2 * s.len(), 0.5))
+                let y = net.forward(mut t, x, vars)
+                let loss = t.cross_entropy(t.flatten(y), [0u32, 0], 0.0)
+                t.backward(loss)
+            }
+            if (try { let _ = vein.to_onnx(vein.to_plain(bad)?)? }) is .Err(_) { refused += 1 }
+        }
+        if (try { let _ = vein.Model.load(vein.to_plain(bad)?)? }) is .Err(_) { refused += 1 }
+        if vein.io.is_sealed(bad) {
+            if (try { let _ = vein.Net.resume(bad)? }) is .Err(_) { refused += 1 }
+            if (try { let _ = vein.Checkpoint.from_bytes(bad)? }) is .Err(_) { refused += 1 }
+        }
+    }
+    std.sys.Stdio.write_out("$tried damaged files, $fine still loaded, $refused other calls refused, no trap\n")?
+}

@@ -41,6 +41,25 @@ vein.graph = "conv2d a.weight a.bias s=2 p=3;batchnorm b.weight b.bias b.running
 
 `F32`, `F16` and `BF16` tensors are read; all are widened to `f32`. Input and output are NHWC.
 
+## Other files
+
+| File | Read by | Written by |
+|---|---|---|
+| Safetensors, as above | everything | `export_model`, `Net.to_bytes` (`F32` or `F16`) |
+| `.vein` | everything | `Net.save`, `vein.io.seal` |
+| GGUF 2 and 3 | `libvein`, `vein.to_plain` | `vein.io.safetensors_to_gguf` |
+| ONNX, opset 13 to 21 | `libvein`, `vein.to_plain` | `vein.to_onnx`, opset 18 |
+
+The browser module reads only the first two, which keeps it small. In Blood, call `vein.to_plain` before `Model.load` or `Net.load`. PyTorch's pickle files (`.pt`, `.pth`) are never read, because opening one can run code.
+
+**`.vein`** is a safetensors file behind 16 bytes: `VEIN`, version 1, the CRC-32 of the file, and a zero, each a little-endian `u32`. A changed byte is an error. `Net.save` also stores the optimiser, the averaged weights, the loss scale and any LoRA adapters, and the file still runs as an ordinary network.
+
+**GGUF** holds the same tensors and the same metadata. Tensors have at most 4 dimensions and names of at most 63 bytes. Quantised tensors are refused.
+
+**ONNX** files take `[n, 3, h, w]` like PyTorch, for any `n`, and pass `onnx.checker`. Weights are `F32`, unused integer tensors are left out, and `vein.pre` is kept as metadata. Networks with custom blocks or unmerged adapters are refused.
+
+Reading ONNX covers ordinary image networks with one input of fixed size and one output: convolution, batch and layer normalisation, activations, pooling, resizing by whole numbers, joining, adding, scaling, and fully connected layers. Any other operator, or a setting Vein can't reproduce, is an error. Transformers are read only from files that Vein wrote.
+
 ## Preparing pictures
 
 `vein.pre` says how a picture becomes the input. `Model.prepare` in Python, `vein_model_prepare` in C and `vein.cv.Preprocess` in Blood run it.

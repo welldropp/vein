@@ -1,0 +1,336 @@
+/// Reads and writes the containers of an ONNX file: nodes, stored tensors, inputs and metadata.
+/// `core/onnx_in.blood` and `core/onnx_out.blood` give the nodes their meaning.
+///
+/// Integers are kept as `u64`, so -1 is `std.u64.MAX`, as the file stores it.
+namespace vein.io
+
+pub const ONNX_FLOAT: u64 = 1
+pub const ONNX_INT64: u64 = 7
+pub const ONNX_FLOAT16: u64 = 10
+pub const ONNX_BFLOAT16: u64 = 16
+
+/// Numbers are in `ints`, or in the file from `begin` to `end`.
+pub struct OnnxTensor { pub name: str, pub shape: Vec<u64>, pub kind: u64, pub ints: Vec<u64>, pub begin: u64, pub end: u64 }
+
+pub struct OnnxAttribute { pub name: str, pub f: f32, pub i: u64, pub s: str, pub ints: Vec<u64>, pub tensors: Vec<OnnxTensor> }
+
+pub struct OnnxNode { pub op: str, pub domain: str, pub inputs: Vec<str>, pub outputs: Vec<str>, pub attributes: Vec<OnnxAttribute> }
+
+/// An input or output of the graph. A size that isn't fixed is 0.
+pub struct OnnxValue { pub name: str, pub kind: u64, pub shape: Vec<u64> }
+
+pub struct Onnx {
+    /// The version of the standard operators.
+    pub opset: u64
+    pub nodes: Vec<OnnxNode>
+    pub tensors: Vec<OnnxTensor>
+    pub inputs: Vec<OnnxValue>
+    pub outputs: Vec<OnnxValue>
+    pub meta: Vec<(str, str)>
+}
+
+priv fn need_bytes(f: Field) fails { Error } { if f.wire != BYTES { fail Error.BadHeader } }
+
+/// The bytes that `t` takes per number, or 0 for a type this reader has no use for.
+priv fn onnx_width(kind: u64) -> u64 {
+    match kind { 1 => 4, 7 => 8, 10 | 16 => 2, _ => 0 }
+}
+
+priv fn read_tensor(b: [u8], from: u64, end: u64) -> OnnxTensor fails { Error } {
+    let t = OnnxTensor { name: "", shape: [], kind: 0, ints: [], begin: 0, end: 0 }
+    let at = from
+    while at < end {
+        let f = next_field(b, mut at, end)?
+        match f.id {
+            1 => numbers_in(b, f, mut t.shape)?,
+            2 => { t.kind = f.value }
+            // Raw bytes, or packed floats, which look the same.
+            4 | 9 => {
+                need_bytes(f)?
+                if t.end > t.begin { fail Error.BadTensor }
+                t.begin = f.begin
+                t.end = f.end
+            }
+            7 => numbers_in(b, f, mut t.ints)?,
+            8 => { t.name = text_in(b, f)? }
+            // Data in another file.
+            13 => fail Error.UnsupportedDtype,
+            14 => { if f.value != 0 { fail Error.UnsupportedDtype } }
+            _ => {}
+        }
+    }
+    if t.shape.len() > 16 { fail Error.BadTensor }
+    let each = onnx_width(t.kind)
+    if each == 0 { return t }
+    let .Some(size) = byte_len(t.shape, each) else { fail Error.BadTensor }
+    let have = if t.ints.len() > 0 { t.ints.len() * each } else { t.end - t.begin }
+    if have != size { fail Error.BadTensor }
+    if t.kind == ONNX_INT64 && t.ints.is_empty() {
+        for i in 0..size / 8 { t.ints.push(std.bytes.load_u64_le(b, t.begin + 8 * i)) }
+    }
+    t
+}
+
+priv fn read_attribute(b: [u8], from: u64, end: u64) -> OnnxAttribute fails { Error } {
+    let a = OnnxAttribute { name: "", f: 0.0, i: 0, s: "", ints: [], tensors: [] }
+    let at = from
+    while at < end {
+        let f = next_field(b, mut at, end)?
+        match f.id {
+            1 => { a.name = text_in(b, f)? }
+            2 => { if f.wire != FIXED32 { fail Error.BadHeader }; a.f = std.f32.from_bits((f.value & 0xffffffff).to_u32()) }
+            3 => { a.i = f.value }
+            // A string attribute may hold any bytes. Only names matter here.
+            4 => { need_bytes(f)?; a.s = std.text.from_utf8_lossy(b[f.begin..f.end]) }
+            5 => { need_bytes(f)?; a.tensors.push(read_tensor(b, f.begin, f.end)?) }
+            8 => numbers_in(b, f, mut a.ints)?,
+            _ => {}
+        }
+    }
+    a
+}
+
+priv fn read_node(b: [u8], from: u64, end: u64) -> OnnxNode fails { Error } {
+    let n = OnnxNode { op: "", domain: "", inputs: [], outputs: [], attributes: [] }
+    let at = from
+    while at < end {
+        let f = next_field(b, mut at, end)?
+        match f.id {
+            1 => n.inputs.push(text_in(b, f)?),
+            2 => n.outputs.push(text_in(b, f)?),
+            4 => { n.op = text_in(b, f)? }
+            5 => { need_bytes(f)?; n.attributes.push(read_attribute(b, f.begin, f.end)?) }
+            7 => { n.domain = text_in(b, f)? }
+            _ => {}
+        }
+    }
+    n
+}
+
+/// Follows one path of field numbers down to a message; `None` if a step is missing.
+priv fn inner(b: [u8], from: u64, end: u64, id: u64) -> Option<(u64, u64)> fails { Error } {
+    let at = from
+    let found: Option<(u64, u64)> = .None
+    while at < end {
+        let f = next_field(b, mut at, end)?
+        if f.id == id { need_bytes(f)?; found = .Some((f.begin, f.end)) }
+    }
+    found
+}
+
+priv fn read_value(b: [u8], from: u64, end: u64) -> OnnxValue fails { Error } {
+    let v = OnnxValue { name: "", kind: 0, shape: [] }
+    let at = from
+    while at < end {
+        let f = next_field(b, mut at, end)?
+        if f.id == 1 { v.name = text_in(b, f)? }
+        if f.id != 2 { continue }
+        need_bytes(f)?
+        let .Some(t) = inner(b, f.begin, f.end, 1)? else { continue }
+        let k = t.0
+        while k < t.1 {
+            let g = next_field(b, mut k, t.1)?
+            if g.id == 1 { v.kind = g.value }
+            if g.id != 2 { continue }
+            need_bytes(g)?
+            let d = g.begin
+            while d < g.end {
+                let h = next_field(b, mut d, g.end)?
+                need_bytes(h)?
+                let size: u64 = 0
+                let e = h.begin
+                while e < h.end { let x = next_field(b, mut e, h.end)?; if x.id == 1 && x.wire == VARINT { size = x.value } }
+                v.shape.push(size)
+            }
+        }
+    }
+    v
+}
+
+priv fn read_pair(b: [u8], from: u64, end: u64) -> (str, str) fails { Error } {
+    let key = ""
+    let value = ""
+    let at = from
+    while at < end {
+        let f = next_field(b, mut at, end)?
+        if f.id == 1 { key = text_in(b, f)? }
+        if f.id == 2 { value = text_in(b, f)? }
+    }
+    (move key, move value)
+}
+
+/// Reads a whole file. Every size is checked against the file before anything is allocated for it.
+pub fn parse_onnx(b: [u8]) -> Onnx fails { Error } {
+    let m = Onnx { opset: 0, nodes: [], tensors: [], inputs: [], outputs: [], meta: [] }
+    let at: u64 = 0
+    let graphs: u64 = 0
+    while at < b.len() {
+        let f = next_field(b, mut at, b.len())?
+        match f.id {
+            7 => {
+                need_bytes(f)?
+                graphs += 1
+                let k = f.begin
+                while k < f.end {
+                    let g = next_field(b, mut k, f.end)?
+                    match g.id {
+                        1 => { need_bytes(g)?; m.nodes.push(read_node(b, g.begin, g.end)?) }
+                        5 => { need_bytes(g)?; m.tensors.push(read_tensor(b, g.begin, g.end)?) }
+                        11 => { need_bytes(g)?; m.inputs.push(read_value(b, g.begin, g.end)?) }
+                        12 => { need_bytes(g)?; m.outputs.push(read_value(b, g.begin, g.end)?) }
+                        // Sparse tensors.
+                        15 => fail Error.UnsupportedDtype,
+                        _ => {}
+                    }
+                }
+            }
+            8 => {
+                need_bytes(f)?
+                let domain = ""
+                let version: u64 = 0
+                let k = f.begin
+                while k < f.end {
+                    let g = next_field(b, mut k, f.end)?
+                    if g.id == 1 { domain = text_in(b, g)? }
+                    if g.id == 2 { version = g.value }
+                }
+                if domain == "" || domain == "ai.onnx" { m.opset = version }
+            }
+            14 => { need_bytes(f)?; m.meta.push(read_pair(b, f.begin, f.end)?) }
+            _ => {}
+        }
+    }
+    if graphs != 1 || m.opset == 0 { fail Error.BadHeader }
+    m
+}
+
+/// Tensor `t` as `f32`; `file` is what was parsed.
+pub fn OnnxTensor.to_f32(t: OnnxTensor, file: [u8]) -> Vec<f32> fails { Error } {
+    let b = file[t.begin..t.end]
+    match t.kind {
+        1 => numbers_of(b, .F32)?,
+        10 => numbers_of(b, .F16)?,
+        16 => numbers_of(b, .Bf16)?,
+        _ => fail Error.UnsupportedDtype,
+    }
+}
+
+/// Builds an ONNX file, node by node.
+pub struct OnnxWriter { priv nodes: Vec<u8>, priv tensors: Vec<u8>, priv ends: Vec<u8>, priv meta: Vec<u8> }
+
+pub fn OnnxWriter.new() -> OnnxWriter { OnnxWriter { nodes: [], tensors: [], ends: [], meta: [] } }
+
+@derive(Copy)
+pub enum OnnxSetting { Int { i: u64 }, Float { f: f32 } }
+
+/// Adds a node. `ints` holds the attributes that are lists.
+pub fn OnnxWriter.node(mut w: OnnxWriter, op: str, inputs: [str], outputs: [str], settings: [(str, OnnxSetting)], ints: [(str, Vec<u64>)]) {
+    let n: Vec<u8> = []
+    for s in inputs { put_bytes(mut n, 1, s) }
+    for s in outputs { put_bytes(mut n, 2, s) }
+    // Every node needs a name of its own; what it writes is one.
+    put_bytes(mut n, 3, outputs[0])
+    put_bytes(mut n, 4, op)
+    for (name, x) in settings {
+        let a: Vec<u8> = []
+        put_bytes(mut a, 1, name)
+        match x {
+            .Int { i } => { put_number(mut a, 3, i); put_number(mut a, 20, 2) }
+            .Float { f } => { put_float(mut a, 2, f); put_number(mut a, 20, 1) }
+        }
+        put_bytes(mut n, 5, a)
+    }
+    for k in 0..ints.len() {
+        let a: Vec<u8> = []
+        put_bytes(mut a, 1, ints[k].0)
+        for i in ints[k].1 { put_number(mut a, 8, i) }
+        put_number(mut a, 20, 7)
+        put_bytes(mut n, 5, a)
+    }
+    put_bytes(mut w.nodes, 1, n)
+}
+
+/// Adds a node with one text attribute, such as `mode`.
+pub fn OnnxWriter.node_with_text(mut w: OnnxWriter, op: str, inputs: [str], output: str, texts: [(str, str)]) {
+    let n: Vec<u8> = []
+    for s in inputs { put_bytes(mut n, 1, s) }
+    put_bytes(mut n, 2, output)
+    put_bytes(mut n, 3, output)
+    put_bytes(mut n, 4, op)
+    for (name, x) in texts {
+        let a: Vec<u8> = []
+        put_bytes(mut a, 1, name)
+        put_bytes(mut a, 4, x)
+        put_number(mut a, 20, 3)
+        put_bytes(mut n, 5, a)
+    }
+    put_bytes(mut w.nodes, 1, n)
+}
+
+priv fn OnnxWriter.tensor(mut w: OnnxWriter, name: str, shape: [u64], kind: u64, raw: [u8]) {
+    let t: Vec<u8> = []
+    for d in shape { put_number(mut t, 1, d) }
+    put_number(mut t, 2, kind)
+    put_bytes(mut t, 8, name)
+    put_bytes(mut t, 9, raw)
+    put_bytes(mut w.tensors, 5, t)
+}
+
+pub fn OnnxWriter.floats(mut w: OnnxWriter, name: str, shape: [u64], data: [f32]) {
+    let raw = Vec.with_capacity<u8>(data.len() * 4)
+    for x in data { raw.push_u32_le(x.to_bits()) }
+    w.tensor(name, shape, ONNX_FLOAT, raw)
+}
+
+/// A list of integers, for the shapes and axes that nodes read.
+pub fn OnnxWriter.ints(mut w: OnnxWriter, name: str, data: [u64]) {
+    let raw: Vec<u8> = []
+    for x in data { for k in 0..8u64 { raw.push((x >> (8 * k) & 255).to_u8()) } }
+    w.tensor(name, [data.len()], ONNX_INT64, raw)
+}
+
+/// Names an input or output of the graph. A size of 0 is any batch size.
+pub fn OnnxWriter.end(mut w: OnnxWriter, name: str, shape: [u64], output: bool) {
+    let dims: Vec<u8> = []
+    for d in shape {
+        let one: Vec<u8> = []
+        if d == 0 { put_bytes(mut one, 2, "n") } else { put_number(mut one, 1, d) }
+        put_bytes(mut dims, 1, one)
+    }
+    let t: Vec<u8> = []
+    put_number(mut t, 1, ONNX_FLOAT)
+    put_bytes(mut t, 2, dims)
+    let kind: Vec<u8> = []
+    put_bytes(mut kind, 1, t)
+    let v: Vec<u8> = []
+    put_bytes(mut v, 1, name)
+    put_bytes(mut v, 2, kind)
+    put_bytes(mut w.ends, if output { 12 } else { 11 }, v)
+}
+
+pub fn OnnxWriter.metadata(mut w: OnnxWriter, key: str, value: str) {
+    let p: Vec<u8> = []
+    put_bytes(mut p, 1, key)
+    put_bytes(mut p, 2, value)
+    put_bytes(mut w.meta, 14, p)
+}
+
+/// The whole file, for operator set 18. Fails above the format's limit of 2 GiB.
+pub fn OnnxWriter.finish(w: OnnxWriter) -> Vec<u8> fails { Error } {
+    let graph: Vec<u8> = []
+    for b in w.nodes { graph.push(b) }
+    put_bytes(mut graph, 2, "vein")
+    for b in w.tensors { graph.push(b) }
+    for b in w.ends { graph.push(b) }
+    if graph.len() >= (1 << 31) - w.meta.len() - 64 { fail Error.BadTensor }
+    let out: Vec<u8> = []
+    put_number(mut out, 1, 8)
+    put_bytes(mut out, 2, "vein")
+    put_bytes(mut out, 7, graph)
+    let set: Vec<u8> = []
+    put_bytes(mut set, 1, "")
+    put_number(mut set, 2, 18)
+    put_bytes(mut out, 8, set)
+    for b in w.meta { out.push(b) }
+    out
+}
