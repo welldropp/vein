@@ -2,14 +2,14 @@
 
 A computer-vision SDK written in [Blood](https://github.com/anomalyco/blood). Train in PyTorch, then ship image decoding, vision filters and the network as one library for C, Python, Node.js and the browser.
 
-> **Early stage.** Small convolutional networks run end to end today. See [what works](docs/STATUS.md) and [what is planned](docs/BLUEPRINT.md). Blood itself is pre-alpha, so the compiler version is pinned to 0.0.28.
+> **Early stage.** ResNet, MobileNet and small Vision Transformers run today. See [what works](docs/STATUS.md) and [what is planned](docs/BLUEPRINT.md). Blood itself is pre-alpha, so the compiler version is pinned to 0.0.28.
 
 - **One model file.** Vein reads a safetensors file that keeps PyTorch's names and layout, so the same file still loads in PyTorch.
 - **Checked against PyTorch.** Outputs and gradients are tested to 1e-5.
 - **Checked against OpenCV.** Grey conversion, blur and Sobel edges give the same bytes.
 - **Made for video.** The edge pipeline makes no heap allocation after its first frame.
 - **No C dependencies.** Codecs, filters, engines and model reader are all Blood.
-- **Small on the web.** The WebAssembly module is 253 KB.
+- **Small on the web.** The WebAssembly module is 367 KB.
 
 See [measured speed, including where Vein is slower](docs/BENCHMARKS.md).
 
@@ -28,23 +28,18 @@ python -m vein        # exports a network and compares Vein with PyTorch
 ### Export from PyTorch and run
 
 ```python
-import torch
-from torch import nn
+import torch, torchvision
 from vein import Library, export_model
 
-model = nn.Sequential(
-    nn.Conv2d(1, 8, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
-    nn.Flatten(), nn.Linear(8 * 14 * 14, 10),
-)
-# ... train it on a GPU as usual ...
-export_model(model, (1, 28, 28), "digits.safetensors")
+model = torchvision.models.mobilenet_v2(weights="DEFAULT")    # or your own trained model
+export_model(model, (3, 224, 224), "mobilenet.safetensors")
 
-images = torch.rand(4, 1, 28, 28)
-with Library().load("digits.safetensors") as net:
+images = torch.rand(4, 3, 224, 224)
+with Library().load("mobilenet.safetensors") as net:
     scores = net.run(images.permute(0, 2, 3, 1).numpy())    # Vein takes NHWC
 ```
 
-The exporter raises `ExportError` for a layer Vein can't run yet, rather than write a file that gives different answers.
+The exporter raises `ExportError` for a layer Vein can't run yet, rather than write a file that gives different answers. [docs/FORMAT.md](docs/FORMAT.md) lists every layer.
 
 ### From C
 
@@ -81,10 +76,10 @@ net.free();
 
 ```blood
 /// Returns one row of scores per image. `pixels` is NHWC.
-pub fn score(file: [u8], n: u64, move pixels: Vec<f32>) -> Vec<f32> needs { std.tasks.Tasks } fails { vein.Error } {
+pub fn score(file: [u8], n: u64, pixels: [f32]) -> Vec<f32> needs { std.tasks.Tasks } fails { vein.Error } {
     provide { vein.NoCustom } {
-        let net = vein.Sequential.load(file)?
-        net.predict(n, move pixels)
+        let net = vein.Infer.new(vein.Model.load(file)?)
+        net.run(n, pixels).to_vec()
     }
 }
 ```
@@ -99,7 +94,7 @@ pub fn next(mut edges: vein.cv.Edges, rgb: [u8], w: u64, h: u64) -> [u8] from { 
 }
 ```
 
-To use your own architecture, write a `layer` for `vein.CustomBlock`. A block built from tape operations gets its gradients for free; see [`core/sequential_tests.blood`](core/sequential_tests.blood).
+To use your own architecture, write a `layer` for `vein.CustomBlock`. A block built from tape operations gets its gradients for free; see [`core/model_tests.blood`](core/model_tests.blood).
 
 ## PyTorch and Vein together
 

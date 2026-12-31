@@ -40,6 +40,7 @@ Blood `pkg/blas` 0.0.28 (MIT, 2026 Anomaly) is fetched the same way, but Heme li
 | PyTorch | exporting, tests | BSD-3-Clause, with bundled parts under Apache-2.0, BSD-2-Clause, BSL-1.0, ISC, MIT and Zlib |
 | safetensors | exporting, tests | Apache-2.0 |
 | Pillow, pytest | tests | MIT-CMU, MIT |
+| ONNX, ONNX Script, ONNX Runtime | `tools/bench_models.py` | Apache-2.0, MIT, MIT |
 | OpenCV (headless), torchvision | tests | Apache-2.0 with bundled parts, BSD-3-Clause |
 
 The default PyTorch wheel for Linux also installs NVIDIA's proprietary CUDA libraries. Vein never links or ships them.

@@ -7,11 +7,11 @@ Vein is a vision SDK: a photo or video frame goes in, a finished answer comes ou
 | Source | Used for | How |
 |---|---|---|
 | Blood `pkg/image` | Decoding, encoding, resizing | Copied, unchanged |
-| [Heme](https://github.com/Cameron-Lyons/heme) v0.3.0 | Fast native inference; later training, ONNX and GPU | Pinned submodule, reached only through `engine/heme` |
+| [Heme](https://github.com/Cameron-Lyons/heme) v0.3.0 | A second native engine; later training, ONNX and GPU | Pinned submodule, reached only through `engine/heme` |
 | [BloodSpark](https://github.com/gl00mt1t4n/bloodspark) | The idea of reusing memory instead of allocating per step | Idea only. Its pool holds `f32` and `f64`; Vein keeps one pixel buffer per pipeline stage |
 | [BloodTorch](https://github.com/ismailferdi/BloodTorch) | The discipline of testing each function against a reference | Idea only. See `tests/python/test_cv.py` |
 
-Two engines, because one can't do both jobs. Heme is faster on native builds but makes the WebAssembly module about 1.6 MB; the core engine keeps it at 253 KB and runs custom blocks. They share one memory layout, so the same loaded weights serve both.
+Two engines run the same model. The core engine is the default everywhere: it was faster in every measurement, keeps the WebAssembly module at 367 KB and runs custom blocks. Heme can be selected in `libvein`; it checks our answers and leads to training, ONNX and GPU features later. They share one memory layout, so the same loaded weights serve both.
 
 ## How the prototype is reused
 
@@ -34,7 +34,7 @@ Moving the tape and the multiply was necessary, because Blood does not let a pac
 
 ## Repository tree
 
-`✓` exists and is tested. `M1` to `M5` is the milestone that adds it.
+`✓` exists and is tested. `M2` to `M6` is the milestone that adds it.
 
 ```text
 vein/
@@ -42,10 +42,10 @@ vein/
 ├── workspace.blood  package.lock          compiler pin and members        ✓
 ├── core/                                  no C code, no host access
 │   ├── tape.blood  gemm.blood             autograd and matrix multiply    ✓
-│   ├── sequential.blood                   Layer enum, CustomBlock hook    ✓
+│   ├── model.blood                        Layer enum, graph, CustomBlock  ✓
 │   ├── load.blood                         safetensors file to network     ✓
-│   ├── infer.blood                        inference without the tape      M1
-│   ├── graph.blood                        branches for real models         M1
+│   ├── infer.blood  vmath.blood           inference without the tape      ✓
+│   ├── train/                             optimisers, LoRA, losses        M3
 │   └── *_tests.blood
 ├── io/
 │   └── safetensors.blood                  reader                          ✓
@@ -63,20 +63,20 @@ vein/
 │   ├── cabi/                              logic shared by both exports    ✓
 │   ├── native/                            libvein export list             ✓
 │   ├── wasm/                              vein.wasm exports, vein.mjs     ✓
-│   ├── python/vein/                       bridge.py; exporter in M1       ✓
-│   ├── wasm/demo/                         camera detector page            M4
-│   └── cli/                               the vein command                M4
+│   ├── python/vein/                       bridge.py, export_fx.py         ✓
+│   ├── wasm/demo/                         camera detector page            M5
+│   └── cli/                               the vein command                M5
 ├── app/                                   MNIST example and gradient dump ✓
 ├── jpg/                                   JPEG speed test                 ✓
-├── examples/                              custom_block (M3), c/ (M4)
+├── examples/                              custom_block (M4), c/ (M5)
 ├── tests/python/                          PyTorch, OpenCV, C, WebAssembly ✓
 ├── tools/probe/                           lets tests call Blood directly   ✓
 ├── .github/workflows/ci.yml               every test on each push          ✓
 └── docs/
     ├── BLUEPRINT.md  STATUS.md                                            ✓
     ├── BENCHMARKS.md                      measured numbers and scripts    ✓
-    ├── manual/                            the user manual                 M5
-    └── llms.txt  SKILL.md                 guides for coding assistants    M5
+    ├── manual/                            the user manual                 M6
+    └── llms.txt  SKILL.md                 guides for coding assistants    M6
 ```
 
 ## How the parts connect
@@ -86,9 +86,9 @@ PyTorch on GPU ── export_sequential ──► model.safetensors ◄── al
                                               │
              core/load ◄── io/safetensors ────┘
                  │
-      Sequential of Layer values ── CustomBlock (yours)
+      Model: a graph of layers ── CustomBlock (yours)
                  │
-        core/tape + gemm   or   engine/heme (from M1)
+        core/tape + gemm   or   engine/heme
                  │
              sdk/cabi
             ┌────┴─────────┐
@@ -98,19 +98,4 @@ PyTorch on GPU ── export_sequential ──► model.safetensors ◄── al
 
 ## The model file
 
-An ordinary safetensors file with two metadata entries. Tensor names and layout are PyTorch's.
-
-```text
-vein.input = "28 28 1"                                     height width channels
-vein.graph = "conv2d 0.weight 0.bias;relu;maxpool2;linear 3.weight 3.bias"
-```
-
-| Step | Meaning |
-|---|---|
-| `conv2d W B` | Odd square kernel, stride 1, same-size zero padding. `-` for no bias |
-| `relu` | |
-| `maxpool2` | 2×2, stride 2 |
-| `linear W B` | Flattens its input in PyTorch's channel-first order |
-| `custom ID P...` | Handed to `CustomBlock` with those tensors, in file layout |
-
-A straight list is enough until M1, which adds branches for residual networks.
+An ordinary safetensors file whose metadata describes the network. See [FORMAT.md](FORMAT.md).

@@ -144,3 +144,48 @@ def test_refusals(tmp_path, f):
     with pytest.raises(ExportError):
         export_model(Fn(f), (3, 8, 8), tmp_path / "m")
     assert not (tmp_path / "m").exists()
+
+
+def test_mutated_graphs_never_trap(lib, tmp_path):
+    """Random edits to a valid graph must be refused or run; a status of 0 would mean a trap."""
+    import json
+    import random
+
+    from vein import VeinError
+
+    torch.manual_seed(3)
+    vit = tv.VisionTransformer(image_size=16, patch_size=8, num_layers=1, num_heads=2, hidden_dim=12, mlp_dim=16, num_classes=5)
+    rng = random.Random(0)
+    ran = refused = 0
+    for model, shape in [(Mixed().eval(), (3, 16, 12)), (vit.eval(), (3, 16, 16))]:
+        export_model(model, shape, tmp_path / "m")
+        data = (tmp_path / "m").read_bytes()
+        n = int.from_bytes(data[:8], "little")
+        header, body = json.loads(data[8 : 8 + n]), data[8 + n :]
+        graph = header["__metadata__"]["vein.graph"]
+        words = sorted(set(graph.replace(";", " ").split())) + ["@0", "@99", "-", "p=65536", "s=0", "k=0", "k=9,1", "by=64", "heads=5",
+                 "g=3", "d=70000", "o=0", "o=9000", "i=4", "eps=nan", "s=18446744073709551615", "upsample", "tokens", "concat @0 @0"]
+        for _ in range(1500):
+            steps = [s.split() for s in graph.split(";")]
+            for _ in range(rng.choice([1, 1, 2, 3])):
+                s = rng.choice(steps)
+                what = rng.random()
+                if what < 0.5:
+                    s[rng.randrange(len(s))] = rng.choice(words)
+                elif what < 0.7:
+                    s.append(rng.choice(words))
+                elif what < 0.85 and len(steps) > 1:
+                    steps.remove(s)
+                else:
+                    steps.insert(rng.randrange(len(steps)), list(rng.choice(steps)))
+            header["__metadata__"]["vein.graph"] = ";".join(map(" ".join, steps))
+            text = json.dumps(header).encode()
+            try:
+                with lib.load(len(text).to_bytes(8, "little") + text + body) as net:
+                    if np.prod(net.output_shape) < 1e6:
+                        net.run(np.ones((2, *net.input_shape), np.float32))
+                ran += 1
+            except VeinError as e:
+                assert e.status < 0, f"{e}: {header['__metadata__']['vein.graph']}"
+                refused += 1
+    assert ran > 100 and refused > 100
