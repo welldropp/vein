@@ -1,0 +1,74 @@
+namespace vein.cv
+
+priv fn noisy(w: u64, h: u64, c: u64, seed: u64) -> Frame {
+    let rng = std.rand.seeded(seed)
+    let data: Vec<u8> = []
+    for _ in 0..w * h * c { data.push((rng.next() & 255).to_u8()) }
+    Frame { w, h, c, data: move data }
+}
+
+/// Every stage that can run on video, with its buffers.
+priv struct Stages {
+    blur: Blur, wide: Blur, median: Median, morph: Morph, canny: Canny, labels: Labels,
+    a: Frame, b: Frame, c: Frame, d: Frame, e: Frame, f: Frame, g: Frame,
+}
+
+priv fn stages() -> Stages fails { Error } {
+    Stages {
+        blur: Blur.new(5, 0.0)?, wide: Blur.new(9, 2.0)?, median: Median.new(5)?, morph: Morph.new(5, 3)?, canny: Canny.new(),
+        labels: Labels.new(), a: Frame.new(), b: Frame.new(), c: Frame.new(), d: Frame.new(), e: Frame.new(), f: Frame.new(), g: Frame.new(),
+    }
+}
+
+priv fn Stages.run(mut s: Stages, im: Frame) fails { Error } {
+    s.blur.run(im, mut s.a)?
+    s.wide.run(s.a, mut s.b)?
+    s.median.run(s.b, mut s.c)?
+    s.morph.erode(s.c, mut s.d)?
+    s.morph.dilate(s.d, mut s.e)?
+    equalize(s.e, mut s.f)?
+    s.canny.run(s.f, 100, 200)?
+    s.labels.run(s.canny.out, true)?
+    warp(s.f, Matrix.rotation(20.0, 10.0, 30.0, 1.1), im.w, im.h, .Bilinear, 0, mut s.g)?
+    threshold(s.g, otsu(s.g)?, .Binary, mut s.f)?
+}
+
+test "no stage allocates once it has seen the largest frame" {
+    let big = noisy(97, 61, 1, 1)
+    let small = noisy(40, 30, 1, 2)
+    let s = stages()?
+    s.run(big)?
+    s.run(small)?
+    let before = std.perf.heap_allocs()
+    for _ in 0..10 {
+        s.run(big)?
+        s.run(small)?
+    }
+    assert std.perf.heap_allocs() == before
+}
+
+test "used buffers give the same answers as fresh ones" {
+    let small = noisy(40, 30, 1, 2)
+    let used = stages()?
+    used.run(noisy(97, 61, 1, 1))?
+    used.run(small)?
+    let fresh = stages()?
+    fresh.run(small)?
+    assert used.e.data == fresh.e.data
+    assert used.g.data == fresh.g.data
+    assert used.canny.out.data == fresh.canny.out.data
+    assert used.labels.map == fresh.labels.map
+    assert used.labels.regions.len() > 1
+}
+
+test "frames whose fields disagree are refused" {
+    let out = Frame.new()
+    let short = Frame { w: 4, h: 4, c: 1, data: [1, 2, 3] }
+    let empty = Frame.new()
+    let blur = Blur.new(3, 0.0)?
+    assert (try { blur.run(short, mut out)? }) is .Err(.BadBuffer)
+    assert (try { blur.run(empty, mut out)? }) is .Err(.BadSize)
+    assert (try { sobel(short, mut out)? }) is .Err(.BadBuffer)
+    assert (try { warp(short, Matrix.rotation(0.0, 0.0, 0.0, 1.0), 4, 4, .Nearest, 0, mut out)? }) is .Err(.BadBuffer)
+    assert (try { warp(noisy(4, 4, 1, 1), Matrix.rotation(0.0, 0.0, 0.0, 1.0), 0, 4, .Nearest, 0, mut out)? }) is .Err(.BadSize)
+}

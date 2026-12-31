@@ -1,0 +1,57 @@
+/// Erosion and dilation with a rectangle, equal to OpenCV's `erode` and `dilate`.
+namespace vein.cv
+
+/// Keeps its row buffers between frames. Pixels beyond the border are ignored, as in OpenCV.
+pub struct Morph { priv kw: u64, priv kh: u64, priv line: Vec<u8>, priv rows: Vec<u8> }
+
+/// A rectangle of `kw` x `kh` pixels anchored at its middle. Each side is 1 to 255.
+pub fn Morph.new(kw: u64, kh: u64) -> Morph fails { Error } {
+    if kw == 0 || kh == 0 || kw > 255 || kh > 255 { fail Error.BadSize }
+    Morph { kw, kh, line: [], rows: [] }
+}
+
+priv fn keep_min(from: [u8], mut to: [u8]) {
+    if from.len() != to.len() { return }
+    for i in 0..to.len() { to[i] = if from[i] < to[i] { from[i] } else { to[i] } }
+}
+
+priv fn keep_max(from: [u8], mut to: [u8]) {
+    if from.len() != to.len() { return }
+    for i in 0..to.len() { to[i] = if from[i] > to[i] { from[i] } else { to[i] } }
+}
+
+/// The smallest value under the rectangle.
+pub fn Morph.erode(mut m: Morph, src: Frame, mut out: Frame) fails { Error } { slide(mut m, src, true, mut out)? }
+
+/// The largest value under the rectangle.
+pub fn Morph.dilate(mut m: Morph, src: Frame, mut out: Frame) fails { Error } { slide(mut m, src, false, mut out)? }
+
+priv fn slide(mut m: Morph, src: Frame, low: bool, mut out: Frame) fails { Error } {
+    check(src)?
+    out.fit(src.w, src.h, src.c)?
+    let n = src.w * src.c
+    let none: u8 = if low { 255 } else { 0 }
+    grow<u8>(mut m.rows, m.kh * n, 0)
+    let above = m.kh / 2
+    let below = m.kh - 1 - above
+    let ready: u64 = 0
+    for y in 0..src.h {
+        while ready < src.h && ready <= y + below {
+            pad_row(src.data[ready * n..(ready + 1) * n], src.c, m.kw / 2, m.kw - 1 - m.kw / 2, .Fill(none), mut m.line)
+            let to = m.rows.slice_mut(ready % m.kh * n, (ready % m.kh + 1) * n)
+            let _ = std.slice.copy_bytes(mut to, m.line[0..n])
+            for i in 1..m.kw {
+                let from = m.line[i * src.c..i * src.c + n]
+                if low { keep_min(from, mut to) } else { keep_max(from, mut to) }
+            }
+            ready += 1
+        }
+        let to = out.data.slice_mut(y * n, (y + 1) * n)
+        let first = if y > above { y - above } else { 0 }
+        let _ = std.slice.copy_bytes(mut to, m.rows[first % m.kh * n..(first % m.kh + 1) * n])
+        for row in first + 1..std.num.min(src.h, y + below + 1) {
+            let from = m.rows[row % m.kh * n..(row % m.kh + 1) * n]
+            if low { keep_min(from, mut to) } else { keep_max(from, mut to) }
+        }
+    }
+}

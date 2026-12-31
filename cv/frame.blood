@@ -24,3 +24,22 @@ pub fn Frame.fit(mut f: Frame, w: u64, h: u64, c: u64) fails { Error } {
     f.h = h
     f.c = c
 }
+
+/// Copies packed pixels in.
+pub fn Frame.set(mut f: Frame, src: [u8], w: u64, h: u64, c: u64) fails { Error } {
+    f.fit(w, h, c)?
+    if src.len() != w * h * c { fail Error.BadBuffer }
+    put(mut f.data, 0, src)
+}
+
+/// The fields are public, so every filter checks that they agree before it trusts them.
+priv fn check(f: Frame) fails { Error } {
+    if f.w == 0 || f.h == 0 || f.w > MAX_SIDE || f.h > MAX_SIDE || f.c == 0 || f.c > 4 { fail Error.BadSize }
+    if f.data.len() != f.w * f.h * f.c { fail Error.BadBuffer }
+}
+
+/// Copies `from` into `v`, starting at `at`.
+priv fn put(mut v: Vec<u8>, at: u64, from: [u8]) {
+    let to = v.slice_mut(at, at + from.len())
+    let _ = std.slice.copy_bytes(mut to, from)
+}

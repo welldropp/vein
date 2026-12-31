@@ -1,0 +1,142 @@
+/// Affine and perspective warps, equal to OpenCV 5.1's own code (Intel's IPP, which some builds call
+/// instead, rounds a few pixels differently). A matrix maps each output pixel to
+/// the input position it shows (`WARP_INVERSE_MAP`); use `invert` for the other direction.
+namespace vein.cv
+
+@derive(Copy, Eq, Show)
+pub enum Sampling { Nearest, Bilinear }
+
+/// Three rows of a 3x3 matrix. An affine map has 0, 0, 1 in the last row.
+@derive(Show)
+pub struct Matrix { pub m: [f64; 9] }
+
+pub fn Matrix.affine(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> Matrix { Matrix { m: [a, b, c, d, e, f, 0.0, 0.0, 1.0] } }
+
+/// Turns counter-clockwise by `degrees` around a centre and scales: `getRotationMatrix2D`. It maps
+/// input to output, so invert it before warping.
+pub fn Matrix.rotation(cx: f64, cy: f64, degrees: f64, scale: f64) -> Matrix {
+    let turn = degrees * std.f64.PI / 180.0
+    let a = std.f64.cos(turn) * scale
+    let b = std.f64.sin(turn) * scale
+    Matrix.affine(a, b, (1.0 - a) * cx - b * cy, -b, a, b * cx + (1.0 - a) * cy)
+}
+
+/// `None` when the matrix flattens the picture or holds a value that is not finite.
+pub fn Matrix.invert(x: Matrix) -> Option<Matrix> {
+    let m = x.m
+    let c0 = m[4] * m[8] - m[5] * m[7]
+    let c1 = m[5] * m[6] - m[3] * m[8]
+    let c2 = m[3] * m[7] - m[4] * m[6]
+    let det = m[0] * c0 + m[1] * c1 + m[2] * c2
+    let k = 1.0 / det
+    if !(k.abs() < std.f64.INFINITY) || k == 0.0 { return .None }
+    .Some(Matrix { m: [
+        c0 * k, (m[2] * m[7] - m[1] * m[8]) * k, (m[1] * m[5] - m[2] * m[4]) * k,
+        c1 * k, (m[0] * m[8] - m[2] * m[6]) * k, (m[2] * m[3] - m[0] * m[5]) * k,
+        c2 * k, (m[1] * m[6] - m[0] * m[7]) * k, (m[0] * m[4] - m[1] * m[3]) * k,
+    ] })
+}
+
+/// The matrix that takes point `i` of `from` to point `i` of `to`: `getPerspectiveTransform`.
+/// `None` when three points lie on one line.
+pub fn Matrix.from_corners(from: [(f64, f64); 4], to: [(f64, f64); 4]) -> Option<Matrix> {
+    let .Some(a) = square_to(from).invert() else { return .None }
+    let b = square_to(to)
+    if b.invert() is .None { return .None }
+    let out = [0.0f64; 9]
+    for r in 0..3 {
+        for c in 0..3 { out[r * 3 + c] = b.m[r * 3] * a.m[c] + b.m[r * 3 + 1] * a.m[3 + c] + b.m[r * 3 + 2] * a.m[6 + c] }
+    }
+    let k = 1.0 / out[8]
+    if !(k.abs() < std.f64.INFINITY) { return .None }
+    for i in 0..9 { out[i] *= k }
+    .Some(Matrix { m: out })
+}
+
+/// Takes the corners (0,0), (1,0), (1,1), (0,1) of the unit square to `p`.
+priv fn square_to(p: [(f64, f64); 4]) -> Matrix {
+    let sx = p[0].0 - p[1].0 + p[2].0 - p[3].0
+    let sy = p[0].1 - p[1].1 + p[2].1 - p[3].1
+    let ax = p[1].0 - p[2].0
+    let ay = p[1].1 - p[2].1
+    let bx = p[3].0 - p[2].0
+    let by = p[3].1 - p[2].1
+    let det = ax * by - bx * ay
+    let g = (sx * by - bx * sy) / det
+    let h = (ax * sy - sx * ay) / det
+    Matrix { m: [
+        p[1].0 - p[0].0 + g * p[1].0, p[3].0 - p[0].0 + h * p[3].0, p[0].0,
+        p[1].1 - p[0].1 + g * p[1].1, p[3].1 - p[0].1 + h * p[3].1, p[0].1,
+        g, h, 1.0,
+    ] }
+}
+
+/// `a * x + b * y + c`, rounded where OpenCV rounds it: one way for whole groups of 16 pixels and
+/// another for the rest of the row. They differ in about one pixel in 100,000, by one grey level.
+@inline
+priv fn place(a: f32, b: f32, c: f32, x: f32, y: f32, whole: bool) -> f32 {
+    if whole { std.f32.fma(a, x, b * y + c) } else { std.f32.fma(a, x, b * y) + c }
+}
+
+/// Draws `src` into `out`, `w` x `h` pixels. Positions outside the input read as `fill`.
+@overflow(wrap)
+pub fn warp(src: Frame, matrix: Matrix, w: u64, h: u64, how: Sampling, fill: u8, mut out: Frame) fails { Error } {
+    check(src)?
+    out.fit(w, h, src.c)?
+    let m = matrix.m
+    let g = [0.0f32; 9]
+    for i in 0..9 { g[i] = m[i].to_f32() }
+    let flat = m[6] == 0.0 && m[7] == 0.0 && m[8] == 1.0
+    let c = src.c
+    let sw = src.w.to_i64()
+    let sh = src.h.to_i64()
+    let s: [u8] = src.data.view_of()
+    let to = out.data.view_of_mut()
+    let edge = fill.to_f32()
+    for y in 0..h {
+        let fy = y.to_f32()
+        for x in 0..w {
+            let fx = x.to_f32()
+            let at = (y * w + x) * c
+            let whole = x < w / 16 * 16
+            let qx = place(g[0], g[1], g[2], fx, fy, whole)
+            let qy = place(g[3], g[4], g[5], fx, fy, whole)
+            if !flat {
+                let z = place(g[6], g[7], g[8], fx, fy, whole)
+                qx /= z
+                qy /= z
+            }
+            // The comparisons are false for NaN, which then counts as outside.
+            if !(qx >= -1.0 && qy >= -1.0 && qx < sw.to_f32() && qy < sh.to_f32()) {
+                for k in 0..c { to[at + k] = fill }
+                continue
+            }
+            if how == .Nearest {
+                let ix = std.f32.round_ties_even(qx).to_i64()
+                let iy = std.f32.round_ties_even(qy).to_i64()
+                let inside = ix >= 0 && iy >= 0 && ix < sw && iy < sh
+                for k in 0..c { to[at + k] = if inside { s[(iy * sw + ix).to_u64() * c + k] } else { fill } }
+                continue
+            }
+            let ix = std.f32.floor(qx).to_i64()
+            let iy = std.f32.floor(qy).to_i64()
+            let a = qx - ix.to_f32()
+            let b = qy - iy.to_f32()
+            let l = ix >= 0 && ix < sw
+            let r = ix + 1 >= 0 && ix + 1 < sw
+            let t = iy >= 0 && iy < sh
+            let d = iy + 1 >= 0 && iy + 1 < sh
+            let p = (iy * sw + ix) * c.to_i64()
+            let down = sw * c.to_i64()
+            for k in 0..c.to_i64() {
+                let v00 = if l && t { s[(p + k).to_u64()].to_f32() } else { edge }
+                let v01 = if r && t { s[(p + c.to_i64() + k).to_u64()].to_f32() } else { edge }
+                let v10 = if l && d { s[(p + down + k).to_u64()].to_f32() } else { edge }
+                let v11 = if r && d { s[(p + down + c.to_i64() + k).to_u64()].to_f32() } else { edge }
+                let v0 = std.f32.fma(a, v01 - v00, v00)
+                let v1 = std.f32.fma(a, v11 - v10, v10)
+                to[at + k.to_u64()] = std.f32.round_ties_even(std.f32.fma(b, v1 - v0, v0)).to_u8()
+            }
+        }
+    }
+}

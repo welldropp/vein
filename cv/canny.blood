@@ -1,0 +1,115 @@
+/// Canny edges, equal to OpenCV's `Canny` with a 3x3 Sobel and `L2gradient=False`.
+namespace vein.cv
+
+pub struct Canny {
+    priv line: Vec<u8>, priv lines: Vec<u8>, priv dx: Vec<i16>, priv dy: Vec<i16>, priv size: Vec<i16>,
+    priv mark: Vec<u8>, priv stack: Vec<u64>, pub out: Frame,
+}
+
+pub fn Canny.new() -> Canny {
+    Canny { line: [], lines: [], dx: [], dy: [], size: [], mark: [], stack: [], out: Frame.new() }
+}
+
+@overflow(wrap)
+priv fn slopes(tl: [u8], t: [u8], tr: [u8], l: [u8], r: [u8], bl: [u8], b: [u8], br: [u8], mut dx: [i16], mut dy: [i16], mut size: [i16]) {
+    let n = dx.len()
+    if tl.len() != n || t.len() != n || tr.len() != n || l.len() != n || r.len() != n { return }
+    if bl.len() != n || b.len() != n || br.len() != n || dy.len() != n || size.len() != n { return }
+    for i in 0..n {
+        let down = br[i].to_i16() - tl[i].to_i16()
+        let up = tr[i].to_i16() - bl[i].to_i16()
+        let x = down + up + 2 * (r[i].to_i16() - l[i].to_i16())
+        let y = down - up + 2 * (b[i].to_i16() - t[i].to_i16())
+        dx[i] = x
+        dy[i] = y
+        size[i] = (if x < 0 { -x } else { x }) + (if y < 0 { -y } else { y })
+    }
+}
+
+/// Marks edges of the one-channel frame `src` with 255 in `out`. A pixel starts an edge above
+/// `high` and continues one above `low`; the two may come in either order.
+@overflow(wrap)
+pub fn Canny.run(mut e: Canny, src: Frame, low: u32, high: u32) fails { Error } {
+    check(src)?
+    if src.c != 1 { fail Error.BadSize }
+    let lo = std.num.min(std.num.min(low, high), 30000).to_i16()
+    let hi = std.num.min(std.num.max(low, high), 30000).to_i16()
+    let w = src.w
+    let h = src.h
+    e.out.fit(w, h, 1)?
+    // `size` and `mark` have a border of zeros, so no neighbour needs a check.
+    let row = w + 2
+    let all = row * (h + 2)
+    grow<u8>(mut e.lines, 3 * row, 0)
+    grow<i16>(mut e.dx, w * h, 0)
+    grow<i16>(mut e.dy, w * h, 0)
+    grow<i16>(mut e.size, all, 0)
+    grow<u8>(mut e.mark, all, 0)
+    grow<u64>(mut e.stack, w * h, 0)
+    for i in 0..row {
+        e.size[i] = 0
+        e.size[all - 1 - i] = 0
+    }
+    for i in 0..all { e.mark[i] = 0 }
+    let ready: u64 = 0
+    for y in 0..h {
+        while ready < h && ready <= y + 1 {
+            pad_row(src.data[ready * w..(ready + 1) * w], 1, 1, 1, .Repeat, mut e.line)
+            put(mut e.lines, ready % 3 * row, e.line[0..row])
+            ready += 1
+        }
+        let up = (if y > 0 { y - 1 } else { 0 }) % 3 * row
+        let mid = y % 3 * row
+        let down = std.num.min(y + 1, h - 1) % 3 * row
+        let s: [u8] = e.lines.view_of()
+        let at = (y + 1) * row
+        e.size[at] = 0
+        e.size[at + row - 1] = 0
+        let dx = e.dx.slice_mut(y * w, (y + 1) * w)
+        let dy = e.dy.slice_mut(y * w, (y + 1) * w)
+        let size = e.size.slice_mut(at + 1, at + 1 + w)
+        slopes(s[up..up + w], s[up + 1..up + 1 + w], s[up + 2..up + 2 + w], s[mid..mid + w], s[mid + 2..mid + 2 + w],
+            s[down..down + w], s[down + 1..down + 1 + w], s[down + 2..down + 2 + w],
+            mut dx, mut dy, mut size)
+    }
+    let waiting: u64 = 0
+    for y in 0..h {
+        for x in 0..w {
+            let p = (y + 1) * row + x + 1
+            let v = e.size[p]
+            if v <= lo { continue }
+            let dx = e.dx[y * w + x].to_i32()
+            let dy = e.dy[y * w + x].to_i32()
+            let ax = if dx < 0 { -dx } else { dx }
+            let ay = (if dy < 0 { -dy } else { dy }) << 15
+            let flat = ax * 13573 // tan(22.5 degrees) in 32768ths
+            // The strongest pixel across the edge stays; of two equal ones, the first does.
+            let peak = if ay < flat { v > e.size[p - 1] && v >= e.size[p + 1] }
+                else if ay > flat + (ax << 16) { v > e.size[p - row] && v >= e.size[p + row] }
+                else if (dx ^ dy) < 0 { v > e.size[p - row + 1] && v > e.size[p + row - 1] }
+                else { v > e.size[p - row - 1] && v > e.size[p + row + 1] }
+            if !peak { continue }
+            if v > hi {
+                e.mark[p] = 2
+                e.stack[waiting] = p
+                waiting += 1
+            } else { e.mark[p] = 1 }
+        }
+    }
+    // Follow weak pixels that touch a strong one.
+    while waiting > 0 {
+        waiting -= 1
+        let p = e.stack[waiting]
+        for q in [p - row - 1, p - row, p - row + 1, p - 1, p + 1, p + row - 1, p + row, p + row + 1] {
+            if e.mark[q] == 1 {
+                e.mark[q] = 2
+                e.stack[waiting] = q
+                waiting += 1
+            }
+        }
+    }
+    let to = e.out.data.view_of_mut()
+    for y in 0..h {
+        for x in 0..w { to[y * w + x] = if e.mark[(y + 1) * row + x + 1] == 2 { 255 } else { 0 } }
+    }
+}

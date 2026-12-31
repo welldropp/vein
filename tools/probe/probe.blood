@@ -14,29 +14,86 @@ pub fn p_gray(src: [u8], w: u32, h: u32, c: u32, mut out: [u8]) -> i32 {
     if r is .Err(_) { -1 } else { copy(f.data, mut out) }
 }
 
-priv fn one(src: [u8], w: u32, h: u32) -> vein.cv.Frame {
-    vein.cv.Frame { w: w.to_u64(), h: h.to_u64(), c: 1, data: src.to_vec() }
+priv fn one(src: [u8], w: u32, h: u32, c: u32) -> vein.cv.Frame {
+    vein.cv.Frame { w: w.to_u64(), h: h.to_u64(), c: c.to_u64(), data: src.to_vec() }
 }
 
-@export("probe_blur5")
-pub fn p_blur(src: [u8], w: u32, h: u32, mut out: [u8]) -> i32 {
+/// One operation of `vein.cv` by number, with its settings in `a`. Writes the pixels to `out`.
+@export("probe_op")
+pub fn p_op(op: u32, src: [u8], w: u32, h: u32, c: u32, a: [f64], mut out: [u8]) -> i32 {
     let f = vein.cv.Frame.new()
-    let rows: Vec<u16> = []
-    let r: Result<(), vein.cv.Error> = try { vein.cv.blur5(one(src, w, h), mut rows, mut f)? }
-    if r is .Err(_) { -1 } else { copy(f.data, mut out) }
+    let done: Result<(), vein.cv.Error> = try { apply(op, one(src, w, h, c), a, mut f)? }
+    if done is .Err(_) { -1 } else { copy(f.data, mut out) }
 }
 
-@export("probe_sobel")
-pub fn p_sobel(src: [u8], w: u32, h: u32, mut out: [u8]) -> i32 {
-    let f = vein.cv.Frame.new()
-    let r: Result<(), vein.cv.Error> = try { vein.cv.sobel(one(src, w, h), mut f)? }
-    if r is .Err(_) { -1 } else { copy(f.data, mut out) }
+priv fn apply(op: u32, im: vein.cv.Frame, a: [f64], mut f: vein.cv.Frame) fails { vein.cv.Error } {
+    match op {
+        0 => {
+            let b = vein.cv.Blur.new(a[0].to_u64(), a[1])?
+            b.run(im, mut f)?
+        }
+        1 => vein.cv.sobel(im, mut f)?,
+        2 => {
+            let m = vein.cv.Median.new(a[0].to_u64())?
+            m.run(im, mut f)?
+        }
+        3 => {
+            let e = vein.cv.Canny.new()
+            e.run(im, a[0].to_u32(), a[1].to_u32())?
+            f.set(e.out.data, im.w, im.h, 1)?
+        }
+        4 | 5 => {
+            let m = vein.cv.Morph.new(a[0].to_u64(), a[1].to_u64())?
+            if op == 4 { m.erode(im, mut f)? } else { m.dilate(im, mut f)? }
+        }
+        6 => {
+            let kinds: [vein.cv.Threshold; 5] = [.Binary, .BinaryInv, .Truncate, .ToZero, .ToZeroInv]
+            vein.cv.threshold(im, a[0].to_u8(), kinds[a[1].to_u64()], mut f)?
+        }
+        7 => vein.cv.equalize(im, mut f)?,
+        8 => {
+            let limit = vein.cv.otsu(im)?
+            f.set([limit], 1, 1, 1)?
+        }
+        9 => {
+            let m = vein.cv.Matrix { m: [a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]] }
+            vein.cv.warp(im, m, a[9].to_u64(), a[10].to_u64(), if a[11] == 0.0 { .Nearest } else { .Bilinear }, a[12].to_u8(), mut f)?
+        }
+        _ => fail vein.cv.Error.BadSize,
+    }
+}
+
+/// Writes a region number per pixel and seven numbers per region; returns how many regions.
+@export("probe_labels")
+pub fn p_labels(src: [u8], w: u32, h: u32, diagonal: u32, mut map: [u32], mut stats: [f64]) -> i64 {
+    let l = vein.cv.Labels.new()
+    let r: Result<(), vein.cv.Error> = try { l.run(one(src, w, h, 1), diagonal != 0)? }
+    if r is .Err(_) || map.len() != l.map.len() || stats.len() < l.regions.len() * 7 { return -1 }
+    for i in 0..map.len() { map[i] = l.map[i] }
+    for i in 0..l.regions.len() {
+        let g = l.regions[i]
+        let row = [g.x.to_f64(), g.y.to_f64(), g.w.to_f64(), g.h.to_f64(), g.area.to_f64(), g.cx, g.cy]
+        for k in 0..7 { stats[i * 7 + k] = row[k] }
+    }
+    l.regions.len().to_i64()
+}
+
+/// Nine numbers of a matrix: rotation (4 inputs), inverse (9) or four corner pairs (16).
+@export("probe_matrix")
+pub fn p_matrix(a: [f64], mut out: [f64]) -> i32 {
+    let got: Option<vein.cv.Matrix> = if a.len() == 4 { .Some(vein.cv.Matrix.rotation(a[0], a[1], a[2], a[3])) }
+        else if a.len() == 9 { vein.cv.Matrix.invert(vein.cv.Matrix { m: [a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7], a[8]] }) }
+        else { vein.cv.Matrix.from_corners([(a[0], a[1]), (a[2], a[3]), (a[4], a[5]), (a[6], a[7])], [(a[8], a[9]), (a[10], a[11]), (a[12], a[13]), (a[14], a[15])]) }
+    let .Some(x) = got else { return -1 }
+    for i in 0..9 { out[i] = x.m[i] }
+    1
 }
 
 /// Runs the whole edge pipeline `reps` times; returns nanoseconds for the fastest run.
 @export("probe_edges_ns")
 pub fn p_edges(src: [u8], w: u32, h: u32, reps: u32) -> u64 {
-    let e = vein.cv.Edges.new()
+    let made: Result<vein.cv.Edges, vein.cv.Error> = try { vein.cv.Edges.new()? }
+    let .Ok(e) = move made else { return 0 }
     let best: u64 = std.u64.MAX
     for _ in 0..reps {
         let t = std.perf.now_ns()

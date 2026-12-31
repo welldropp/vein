@@ -1,8 +1,11 @@
 /// Filters whose results equal OpenCV's byte for byte. Borders mirror without repeating the edge
-/// pixel (`BORDER_REFLECT_101`), OpenCV's default.
+/// pixel (`BORDER_REFLECT_101`), OpenCV's default, unless a filter says otherwise.
+///
+/// Every filter keeps its scratch space in a struct and works one row at a time, so its rows stay
+/// in the processor's cache and steady video work never allocates.
 namespace vein.cv
 
-/// Mirrors an index that is at most two steps outside `0..n`.
+/// Mirrors an index that may lie outside `0..n`.
 @inline
 @overflow(wrap)
 priv fn mirror(i: i64, n: i64) -> u64 {
@@ -12,107 +15,332 @@ priv fn mirror(i: i64, n: i64) -> u64 {
     at.to_u64()
 }
 
-/// RGB or RGBA to grey: `cvtColor` with `COLOR_RGB2GRAY`.
+/// Makes `v` at least `n` long. Only the first use, or a larger one, allocates.
+priv fn grow<T: Copy>(mut v: Vec<T>, n: u64, zero: T) {
+    if v.len() < n {
+        v.reserve(n - v.len())
+        while v.len() < n { v.push(zero) }
+    }
+}
+
+/// What a row reads beyond its ends.
+@derive(Copy, Eq)
+priv enum Edge { Mirror, Repeat, Fill(u8) }
+
+/// Copies a row of `w` pixels into `line` with `before` and `after` extra pixels at its ends.
+priv fn pad_row(row: [u8], c: u64, before: u64, after: u64, edge: Edge, mut line: Vec<u8>) {
+    let w = row.len() / c
+    grow<u8>(mut line, (before + w + after) * c, 0)
+    let to = line.view_of_mut()
+    let _ = std.slice.copy_bytes(mut to[before * c..before * c + row.len()], row)
+    for i in 0..before + after {
+        let x = if i < before { i.to_i64() - before.to_i64() } else { (w + i - before).to_i64() }
+        let at = if i < before { i } else { w + i }
+        for k in 0..c {
+            to[at * c + k] = match edge {
+                .Mirror => row[mirror(x, w.to_i64()) * c + k],
+                .Repeat => row[(if x < 0 { 0 } else { w - 1 }) * c + k],
+                .Fill(v) => v,
+            }
+        }
+    }
+}
+
+// --- Grey ---
+
 @overflow(wrap)
+priv fn gray_row(src: [u8], c: u64, mut dst: [u8]) {
+    let w = dst.len()
+    let x: u64 = 0
+    // Two loads give eight pixels; `rg` holds their red and green, `b1` blue and the rounding term.
+    let step = 4 * c
+    let k3 = c == 3
+    let rg_lo = if k3 { std.simd.u8x16.from_array([0, 1, 3, 4, 6, 7, 9, 10, 16, 16, 16, 16, 16, 16, 16, 16]) }
+        else { std.simd.u8x16.from_array([0, 1, 4, 5, 8, 9, 12, 13, 16, 16, 16, 16, 16, 16, 16, 16]) }
+    let rg_hi = if k3 { std.simd.u8x16.from_array([16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 3, 4, 6, 7, 9, 10]) }
+        else { std.simd.u8x16.from_array([16, 16, 16, 16, 16, 16, 16, 16, 0, 1, 4, 5, 8, 9, 12, 13]) }
+    let b_lo = if k3 { std.simd.u8x16.from_array([2, 16, 5, 16, 8, 16, 11, 16, 16, 16, 16, 16, 16, 16, 16, 16]) }
+        else { std.simd.u8x16.from_array([2, 16, 6, 16, 10, 16, 14, 16, 16, 16, 16, 16, 16, 16, 16, 16]) }
+    let b_hi = if k3 { std.simd.u8x16.from_array([16, 16, 16, 16, 16, 16, 16, 16, 2, 16, 5, 16, 8, 16, 11, 16]) }
+        else { std.simd.u8x16.from_array([16, 16, 16, 16, 16, 16, 16, 16, 2, 16, 6, 16, 10, 16, 14, 16]) }
+    let one = std.simd.u8x16.from_array([0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1])
+    let w_rg = std.simd.i16x16.from_array([9798, 19235, 9798, 19235, 9798, 19235, 9798, 19235, 9798, 19235, 9798, 19235, 9798, 19235, 9798, 19235])
+    let w_b1 = std.simd.i16x16.from_array([3735, 16384, 3735, 16384, 3735, 16384, 3735, 16384, 3735, 16384, 3735, 16384, 3735, 16384, 3735, 16384])
+    let by = std.simd.i32x8.splat(15)
+    while x + 8 <= w && x * c + step + 16 <= src.len() {
+        let a = std.simd.u8x16.load(src, x * c)
+        let b = std.simd.u8x16.load(src, x * c + step)
+        let rg = std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(a, rg_lo) | std.simd.u8x16.swizzle(b, rg_hi))
+        let b1 = std.simd.i16x16.widen_u8(std.simd.u8x16.swizzle(a, b_lo) | std.simd.u8x16.swizzle(b, b_hi) | one)
+        let y = ((std.simd.i16x16.madd(rg, w_rg) + std.simd.i16x16.madd(b1, w_b1)) >> by).to_array()
+        for i in 0..8 { dst[x + i] = (y[i] & 255).to_u8() }
+        x += 8
+    }
+    while x < w {
+        let p = x * c
+        let sum = src[p].to_u32() * 9798 + src[p + 1].to_u32() * 19235 + src[p + 2].to_u32() * 3735
+        dst[x] = ((sum + 16384) >> 15).to_u8()
+        x += 1
+    }
+}
+
+/// RGB or RGBA to grey: `cvtColor` with `COLOR_RGB2GRAY`.
 pub fn gray(src: [u8], w: u64, h: u64, c: u64, mut out: Frame) fails { Error } {
     if c != 3 && c != 4 { fail Error.BadSize }
     out.fit(w, h, 1)?
     if src.len() != w * h * c { fail Error.BadBuffer }
     let dst = out.data.view_of_mut()
-    for i in 0..w * h {
-        let p = i * c
-        let sum = src[p].to_u32() * 9798 + src[p + 1].to_u32() * 19235 + src[p + 2].to_u32() * 3735
-        dst[i] = ((sum + 16384) >> 15).to_u8()
+    for y in 0..h { gray_row(src[y * w * c..(y + 1) * w * c], c, mut dst[y * w..(y + 1) * w]) }
+}
+
+// --- Gaussian blur ---
+
+@overflow(wrap)
+priv fn across5(a: [u8], b: [u8], c: [u8], d: [u8], e: [u8], mut to: [u16]) {
+    let n = to.len()
+    if a.len() != n || b.len() != n || c.len() != n || d.len() != n || e.len() != n { return }
+    for i in 0..n {
+        to[i] = a[i].to_u16() + e[i].to_u16() + 4 * (b[i].to_u16() + d[i].to_u16()) + 6 * c[i].to_u16()
     }
 }
 
-/// 5x5 Gaussian blur of one channel: `GaussianBlur` with a 5x5 kernel and sigma 0.
-/// `rows` is scratch space the caller keeps between frames.
 @overflow(wrap)
-pub fn blur5(src: Frame, mut rows: Vec<u16>, mut out: Frame) fails { Error } {
-    if src.c != 1 { fail Error.BadSize }
-    let w = src.w
-    let h = src.h
-    out.fit(w, h, 1)?
-    if rows.len() < w * h {
-        rows.reserve(w * h - rows.len())
-        while rows.len() < w * h { rows.push(0) }
+priv fn down5(a: [u16], b: [u16], c: [u16], d: [u16], e: [u16], mut to: [u8]) {
+    let n = to.len()
+    if a.len() != n || b.len() != n || c.len() != n || d.len() != n || e.len() != n { return }
+    // The largest sum, 256 * 255 + 128, still fits 16 bits.
+    for i in 0..n { to[i] = ((a[i] + e[i] + 4 * (b[i] + d[i]) + 6 * c[i] + 128) >> 8).to_u8() }
+}
+
+@overflow(wrap)
+priv fn add_across(from: [u8], weight: u16, mut to: [u16]) {
+    if from.len() != to.len() { return }
+    for i in 0..to.len() { to[i] = to[i] + from[i].to_u16() * weight }
+}
+
+@overflow(wrap)
+priv fn add_down(from: [u16], weight: u32, mut to: [u32]) {
+    if from.len() != to.len() { return }
+    for i in 0..to.len() { to[i] = to[i] + from[i].to_u32() * weight }
+}
+
+/// A Gaussian blur of one to four channels.
+pub struct Blur { priv kernel: Vec<u16>, priv plain5: bool, priv line: Vec<u8>, priv rows: Vec<u16>, priv sum: Vec<u32> }
+
+/// `GaussianBlur` with a `size` x `size` kernel, `size` odd and at most 255. A `sigma` of 0 picks
+/// one from the size, as OpenCV does.
+pub fn Blur.new(size: u64, sigma: f64) -> Blur fails { Error } {
+    if size % 2 == 0 || size > 255 || !(sigma >= 0.0) || sigma > 1.0e6 { fail Error.BadSize }
+    let kernel: Vec<u16> = if sigma == 0.0 && size == 1 { [256] }
+        else if sigma == 0.0 && size == 3 { [64, 128, 64] }
+        else if sigma == 0.0 && size == 5 { [16, 64, 96, 64, 16] }
+        else if sigma == 0.0 && size == 7 { [8, 28, 56, 72, 56, 28, 8] }
+        else { gauss(size, sigma) }
+    Blur { kernel: move kernel, plain5: sigma == 0.0 && size == 5, line: [], rows: [], sum: [] }
+}
+
+/// Weights in 256ths. Rounding errors carry over to the next weight and the centre takes the rest.
+priv fn gauss(size: u64, sigma: f64) -> Vec<u16> {
+    let s = if sigma > 0.0 { sigma } else { ((size - 1).to_f64() * 0.5 - 1.0) * 0.3 + 0.8 }
+    let exact: Vec<f64> = []
+    let total: f64 = 0.0
+    for i in 0..size {
+        let x = i.to_f64() - (size - 1).to_f64() / 2.0
+        let v = std.f64.exp(-x * x / (2.0 * s * s))
+        exact.push(v)
+        total += v
     }
-    let s: [u8] = src.data.view_of()
-    let mid = rows.view_of_mut()
-    for y in 0..h {
-        let line = s[y * w..y * w + w]
-        let to = y * w
-        for x in 0..w {
-            if x >= 2 && x + 2 < w { continue }
-            let i = x.to_i64()
-            let n = w.to_i64()
-            let a = line[mirror(i - 2, n)].to_u16() + line[mirror(i + 2, n)].to_u16()
-            let b = line[mirror(i - 1, n)].to_u16() + line[mirror(i + 1, n)].to_u16()
-            mid[to + x] = a + 4 * b + 6 * line[x].to_u16()
-        }
-        if w > 4 {
-            for x in 2..w - 2 {
-                mid[to + x] = line[x - 2].to_u16() + line[x + 2].to_u16()
-                    + 4 * (line[x - 1].to_u16() + line[x + 1].to_u16()) + 6 * line[x].to_u16()
-            }
-        }
+    let out: Vec<u16> = []
+    for _ in 0..size { out.push(0) }
+    let carry: f64 = 0.0
+    let used: u16 = 0
+    for i in 0..size / 2 {
+        let want = exact[i] / total * 256.0 + carry
+        let v = std.f64.round_ties_even(want)
+        carry = want - v
+        out[i] = v.to_u16()
+        out[size - 1 - i] = v.to_u16()
+        used += v.to_u16()
     }
-    let m: [u16] = rows.view_of()
-    let dst = out.data.view_of_mut()
-    let n = h.to_i64()
-    for y in 0..h {
-        let i = y.to_i64()
-        let r0 = m[mirror(i - 2, n) * w..mirror(i - 2, n) * w + w]
-        let r1 = m[mirror(i - 1, n) * w..mirror(i - 1, n) * w + w]
-        let r2 = m[y * w..y * w + w]
-        let r3 = m[mirror(i + 1, n) * w..mirror(i + 1, n) * w + w]
-        let r4 = m[mirror(i + 2, n) * w..mirror(i + 2, n) * w + w]
-        for x in 0..w {
-            let sum = r0[x].to_u32() + r4[x].to_u32() + 4 * (r1[x].to_u32() + r3[x].to_u32()) + 6 * r2[x].to_u32()
-            dst[y * w + x] = ((sum + 128) >> 8).to_u8()
-        }
+    out[size / 2] = 256 - 2 * used
+    out
+}
+
+priv fn Blur.across(mut b: Blur, row: [u8], c: u64, slot: u64) {
+    let n = row.len()
+    let k = b.kernel.len()
+    pad_row(row, c, k / 2, k / 2, .Mirror, mut b.line)
+    let line: [u8] = b.line.view_of()
+    let to = b.rows.slice_mut(slot * n, (slot + 1) * n)
+    if b.plain5 {
+        across5(line[0..n], line[c..c + n], line[2 * c..2 * c + n], line[3 * c..3 * c + n], line[4 * c..4 * c + n], mut to)
+        return
     }
+    for i in 0..n { to[i] = 0 }
+    for i in 0..k { add_across(line[i * c..i * c + n], b.kernel[i], mut to) }
+}
+
+/// Blurs `src` into `out`.
+@overflow(wrap)
+pub fn Blur.run(mut b: Blur, src: Frame, mut out: Frame) fails { Error } {
+    check(src)?
+    out.fit(src.w, src.h, src.c)?
+    let n = src.w * src.c
+    let k = b.kernel.len()
+    let r = k / 2
+    grow<u16>(mut b.rows, k * n, 0)
+    if !b.plain5 { grow<u32>(mut b.sum, n, 0) }
+    // Row `y` waits in slot `y % k` until no later output needs it.
+    let ready: u64 = 0
+    for y in 0..src.h {
+        while ready < src.h && ready <= y + r {
+            b.across(src.data[ready * n..(ready + 1) * n], src.c, ready % k)
+            ready += 1
+        }
+        let rows: [u16] = b.rows.view_of()
+        let to = out.data.slice_mut(y * n, (y + 1) * n)
+        if b.plain5 {
+            let at: [u64; 5] = [0; 5]
+            for i in 0..5 { at[i] = mirror((y + i).to_i64() - 2, src.h.to_i64()) % 5 * n }
+            down5(rows[at[0]..at[0] + n], rows[at[1]..at[1] + n], rows[at[2]..at[2] + n], rows[at[3]..at[3] + n], rows[at[4]..at[4] + n], mut to)
+            continue
+        }
+        let sum = b.sum.slice_mut(0, n)
+        for i in 0..n { sum[i] = 32768 }
+        for i in 0..k {
+            let s = mirror((y + i).to_i64() - r.to_i64(), src.h.to_i64()) % k * n
+            add_down(rows[s..s + n], b.kernel[i].to_u32(), mut sum)
+        }
+        for i in 0..n { to[i] = (sum[i] >> 16).to_u8() }
+    }
+}
+
+// --- Sobel ---
+
+@inline
+@overflow(wrap)
+priv fn strength(tl: u8, t: u8, tr: u8, l: u8, r: u8, bl: u8, b: u8, br: u8) -> u8 {
+    let down = br.to_i16() - tl.to_i16()
+    let up = tr.to_i16() - bl.to_i16()
+    let dx = down + up + 2 * (r.to_i16() - l.to_i16())
+    let dy = down - up + 2 * (b.to_i16() - t.to_i16())
+    let sum = (if dx < 0 { -dx } else { dx }) + (if dy < 0 { -dy } else { dy })
+    (if sum > 255 { 255 } else { sum }).to_u8()
+}
+
+priv fn sobel_middle(tl: [u8], t: [u8], tr: [u8], l: [u8], r: [u8], bl: [u8], b: [u8], br: [u8], mut to: [u8]) {
+    let n = to.len()
+    if tl.len() != n || t.len() != n || tr.len() != n || l.len() != n { return }
+    if r.len() != n || bl.len() != n || b.len() != n || br.len() != n { return }
+    for i in 0..n { to[i] = strength(tl[i], t[i], tr[i], l[i], r[i], bl[i], b[i], br[i]) }
 }
 
 /// 3x3 Sobel edge strength `min(255, |dx| + |dy|)` of one channel.
-@overflow(wrap)
 pub fn sobel(src: Frame, mut out: Frame) fails { Error } {
+    check(src)?
     if src.c != 1 { fail Error.BadSize }
+    out.fit(src.w, src.h, 1)?
+    for y in 0..src.h { sobel_row(src, y, mut out.data) }
+}
+
+priv fn sobel_row(src: Frame, y: u64, mut out: Vec<u8>) {
     let w = src.w
-    let h = src.h
-    out.fit(w, h, 1)?
-    let s: [u8] = src.data.view_of()
-    let dst = out.data.view_of_mut()
-    for y in 0..h {
-        let up = mirror(y.to_i64() - 1, h.to_i64()) * w
-        let down = mirror(y.to_i64() + 1, h.to_i64()) * w
-        let a = s[up..up + w]
-        let b = s[y * w..y * w + w]
-        let d = s[down..down + w]
-        for x in 0..w {
-            let l = if x > 0 { x - 1 } else { mirror(-1, w.to_i64()) }
-            let r = if x + 1 < w { x + 1 } else { mirror(w.to_i64(), w.to_i64()) }
-            let tl = a[l].to_i32()
-            let tr = a[r].to_i32()
-            let bl = d[l].to_i32()
-            let br = d[r].to_i32()
-            let dx = tr - tl + 2 * (b[r].to_i32() - b[l].to_i32()) + br - bl
-            let dy = bl - tl + 2 * (d[x].to_i32() - a[x].to_i32()) + br - tr
-            let sum = (if dx < 0 { -dx } else { dx }) + (if dy < 0 { -dy } else { dy })
-            dst[y * w + x] = if sum > 255 { 255 } else { sum.to_u8() }
-        }
+    let up = mirror(y.to_i64() - 1, src.h.to_i64()) * w
+    let down = mirror(y.to_i64() + 1, src.h.to_i64()) * w
+    let a = src.data[up..up + w]
+    let b = src.data[y * w..y * w + w]
+    let d = src.data[down..down + w]
+    let to = out.slice_mut(y * w, y * w + w)
+    if w > 2 {
+        let n = w - 2
+        sobel_middle(a[0..n], a[1..n + 1], a[2..w], b[0..n], b[2..w], d[0..n], d[1..n + 1], d[2..w], mut to[1..n + 1])
+    }
+    for x in [0u64, w - 1] {
+        let l = mirror(x.to_i64() - 1, w.to_i64())
+        let r = mirror(x.to_i64() + 1, w.to_i64())
+        to[x] = strength(a[l], a[x], a[r], b[l], b[r], d[l], d[x], d[r])
     }
 }
 
-/// Grey, blur, edges, with every buffer kept between frames.
-pub struct Edges { priv gray: Frame, priv blur: Frame, priv rows: Vec<u16>, pub out: Frame }
+// --- Median ---
 
-pub fn Edges.new() -> Edges { Edges { gray: Frame.new(), blur: Frame.new(), rows: [], out: Frame.new() } }
+/// A median filter over a square, for one to four channels. Pixels beyond the border repeat the
+/// edge, as in OpenCV's `medianBlur`.
+pub struct Median { priv size: u64, priv lines: Vec<u8>, priv line: Vec<u8>, priv spare: Vec<u8> }
+
+/// `size` is 3 or 5.
+pub fn Median.new(size: u64) -> Median fails { Error } {
+    if size != 3 && size != 5 { fail Error.BadSize }
+    Median { size, lines: [], line: [], spare: [] }
+}
+
+/// The middle of the first `count` vectors, lane by lane. Throws away the smallest and largest of a
+/// working set just over half the size, then lets the next value in, until three are left.
+@inline
+priv fn middle(mut v: [simd<u8, 32>; 25], count: u64) -> simd<u8, 32> {
+    let last = count / 2 + 1
+    let next = last + 1
+    let first: u64 = 0
+    loop {
+        for i in first + 1..=last {
+            let lo = std.simd.u8x32.min(v[first], v[i])
+            v[i] = std.simd.u8x32.max(v[first], v[i])
+            v[first] = lo
+        }
+        for i in first + 1..last {
+            let hi = std.simd.u8x32.max(v[last], v[i])
+            v[i] = std.simd.u8x32.min(v[last], v[i])
+            v[last] = hi
+        }
+        if last - first == 2 { break }
+        first += 1
+        if next < count { v[last] = v[next]; next += 1 } else { last -= 1 }
+    }
+    v[first + 1]
+}
+
+pub fn Median.run(mut m: Median, src: Frame, mut out: Frame) fails { Error } {
+    check(src)?
+    out.fit(src.w, src.h, src.c)?
+    let k = m.size
+    let r = k / 2
+    let n = src.w * src.c
+    let wide = n + 2 * r * src.c + 32 // room for whole vectors at the end of a line
+    grow<u8>(mut m.lines, k * wide, 0)
+    grow<u8>(mut m.spare, n + 32, 0)
+    let ready: u64 = 0
+    for y in 0..src.h {
+        while ready < src.h && ready <= y + r {
+            pad_row(src.data[ready * n..(ready + 1) * n], src.c, r, r, .Repeat, mut m.line)
+            let to = ready % k * wide
+            put(mut m.lines, to, m.line[0..n + 2 * r * src.c])
+            ready += 1
+        }
+        let lines: [u8] = m.lines.view_of()
+        let v: [simd<u8, 32>; 25] = [std.simd.u8x32.splat(0); 25]
+        let x: u64 = 0
+        while x < n {
+            for j in 0..k {
+                let row = if y + j < r { 0 } else { std.num.min(y + j - r, src.h - 1) }
+                for i in 0..k { v[j * k + i] = std.simd.u8x32.load(lines, row % k * wide + x + i * src.c) }
+            }
+            middle(mut v, k * k).store(mut m.spare, x)
+            x += 32
+        }
+        put(mut out.data, y * n, m.spare[0..n])
+    }
+}
+
+// --- Edges on video ---
+
+/// Grey, blur, edges, with every buffer kept between frames.
+pub struct Edges { priv gray: Frame, priv soft: Frame, priv blur: Blur, pub out: Frame }
+
+pub fn Edges.new() -> Edges fails { Error } { Edges { gray: Frame.new(), soft: Frame.new(), blur: Blur.new(5, 0.0)?, out: Frame.new() } }
 
 /// Processes one frame into `out`. Allocates only when a frame is larger than any before it.
 pub fn Edges.run(mut e: Edges, src: [u8], w: u64, h: u64, c: u64) fails { Error } {
     gray(src, w, h, c, mut e.gray)?
-    blur5(e.gray, mut e.rows, mut e.blur)?
-    sobel(e.blur, mut e.out)?
+    e.blur.run(e.gray, mut e.soft)?
+    sobel(e.soft, mut e.out)?
 }

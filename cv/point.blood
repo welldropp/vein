@@ -1,0 +1,88 @@
+/// Operations on single pixels and histograms, equal to OpenCV's.
+namespace vein.cv
+
+/// What `threshold` writes for a pixel above the limit, and for the others.
+@derive(Copy, Eq, Show)
+pub enum Threshold { Binary, BinaryInv, Truncate, ToZero, ToZeroInv }
+
+/// `cv2.threshold` with maximum value 255.
+pub fn threshold(src: Frame, limit: u8, kind: Threshold, mut out: Frame) fails { Error } {
+    check(src)?
+    out.fit(src.w, src.h, src.c)?
+    let lut = [0u8; 256]
+    for i in 0..256 {
+        let v = i.to_u8()
+        let above = v > limit
+        lut[i] = match kind {
+            .Binary => if above { 255 } else { 0 },
+            .BinaryInv => if above { 0 } else { 255 },
+            .Truncate => if above { limit } else { v },
+            .ToZero => if above { v } else { 0 },
+            .ToZeroInv => if above { 0 } else { v },
+        }
+    }
+    look_up(src.data, lut, mut out.data)
+}
+
+priv fn look_up(src: [u8], lut: [u8; 256], mut to: [u8]) {
+    if src.len() != to.len() { return }
+    for i in 0..to.len() { to[i] = lut[src[i].to_u64()] }
+}
+
+/// How often each value occurs in a one-channel frame.
+pub fn histogram(src: Frame) -> [u64; 256] fails { Error } {
+    check(src)?
+    if src.c != 1 { fail Error.BadSize }
+    let bins = [0u64; 256]
+    for v in src.data { bins[v.to_u64()] += 1 }
+    bins
+}
+
+/// Otsu's threshold: the limit that best separates dark from bright pixels.
+pub fn otsu(src: Frame) -> u8 fails { Error } {
+    let bins = histogram(src)?
+    let scale = 1.0 / (src.w * src.h).to_f64()
+    let mean: f64 = 0.0
+    for i in 0u64..256 { mean += i.to_f64() * bins[i].to_f64() }
+    mean *= scale
+    let q1: f64 = 0.0
+    let m1: f64 = 0.0
+    let best: f64 = 0.0
+    let limit: u8 = 0
+    for i in 0u64..256 {
+        let p = bins[i].to_f64() * scale
+        m1 *= q1
+        q1 += p
+        let q2 = 1.0 - q1
+        if std.f64.min(q1, q2) < 1.1920928955078125e-7 || std.f64.max(q1, q2) > 1.0 - 1.1920928955078125e-7 { continue }
+        m1 = (m1 + i.to_f64() * p) / q1
+        let m2 = (mean - q1 * m1) / q2
+        let between = q1 * q2 * (m1 - m2) * (m1 - m2)
+        if between > best {
+            best = between
+            limit = i.to_u8()
+        }
+    }
+    limit
+}
+
+/// Spreads the grey levels of one channel evenly: `equalizeHist`.
+pub fn equalize(src: Frame, mut out: Frame) fails { Error } {
+    let bins = histogram(src)?
+    out.fit(src.w, src.h, 1)?
+    let total = src.w * src.h
+    let first: u64 = 0
+    while bins[first] == 0 { first += 1 }
+    let lut = [0u8; 256]
+    if bins[first] == total {
+        lut[first] = first.to_u8()
+    } else {
+        let scale = 255.0f32 / (total - bins[first]).to_f32()
+        let sum: u64 = 0
+        for i in first + 1..256 {
+            sum += bins[i]
+            lut[i] = std.f32.min(255.0, std.f32.round_ties_even(sum.to_f32() * scale)).to_u8()
+        }
+    }
+    look_up(src.data, lut, mut out.data)
+}
