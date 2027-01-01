@@ -121,6 +121,7 @@ build/vein info build/detector.safetensors
 |---|---|
 | `vein_abi_version` ● | Version of the interface: major in the high 16 bits |
 | `vein_model_load` ● | Loads a file from memory |
+| `vein_model_load_device` ● | Loads a model with automatic or CPU execution. Explicit GPU requests return an unsupported status. |
 | `vein_model_load_engine` | The same with a chosen engine |
 | `vein_model_engine` | Which engine runs it |
 | `vein_model_shape` ● | Input and output size |

@@ -228,7 +228,7 @@ def test_the_reference_is_complete():
 
     page = (ROOT / "docs/manual/07-api-reference.md").read_text(encoding="utf-8")
     functions = set(re.findall(r"^(?:int32_t|uint32_t) (vein_\w+)\(", (ROOT / "sdk/include/vein.h").read_text(), re.M))
-    assert len(functions) == 32
+    assert len(functions) == 33
     assert set(re.findall(r"^\| `(vein_\w+)`", page, re.M)) == functions
     exported = (ROOT / "sdk/wasm/exports.blood").read_text()
     assert set(re.findall(r"`(vein_\w+)` ●", page)) == set(re.findall(r'@export\("(vein_\w+)"\)', exported))

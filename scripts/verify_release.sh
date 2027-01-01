@@ -84,13 +84,33 @@ secrets() {
         -e '\bsk-[A-Za-z0-9_-]{32}' -e 'eyJ[A-Za-z0-9_-]{15,}\.eyJ[A-Za-z0-9_-]{15,}\.'
 }
 
-# GitHub itself committed the first README when the repository was made.
+# Both identities belong to the owner. Only the two historical web edits used
+# GitHub as committer. Reject other authors, committers and credit trailers.
+owner_records() {
+    local sha author committer seen=0
+    local local_id='Durgamani S <durgamani.d.e.c.e.50@gmail.com>'
+    local app_id='Durgamani Sasikumar <213774615+tedo001@users.noreply.github.com>'
+    while IFS=$'\t' read -r sha author committer; do
+        seen=1
+        if [[ "$author" == "$local_id" && "$committer" == "$local_id" ]]; then continue; fi
+        if [[ "$author" == "$app_id" ]]; then
+            if [[ "$committer" == "$app_id" ]]; then continue; fi
+            if [[ "$committer" == 'GitHub <noreply@github.com>' ]]; then
+                case "$sha" in
+                    9ad25b384ef848912aa35b2ed2e6327ddbb706c0|6fe001db813cdd45d4561cad20dde351e0daf14c) continue ;;
+                esac
+            fi
+        fi
+        echo "Unexpected author or committer at $sha"
+        return 1
+    done
+    [ "$seen" -eq 1 ]
+}
+
 one_author() {
-    local people
-    people=$(git log --all --min-parents=1 --format='%an <%ae>%n%cn <%ce>' | sort -u)
-    echo "$people"
-    [ "$(wc -l <<<"$people")" -eq 1 ] || return 1
-    ! git log --all --format=%B | grep -iE '^[a-z-]+-by: '
+    git log --all --format='%H%x09%an <%ae>%x09%cn <%ce>' | owner_records || return 1
+    git log --all --format=%B >"$work/messages" || return 1
+    if grep -iE '^[a-z-]+-by: ' "$work/messages"; then return 1; else [ "$?" -eq 1 ]; fi
 }
 
 no_local_files() {
