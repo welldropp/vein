@@ -38,6 +38,13 @@ versions() {
     grep -q "name: \"vein\", version: \"$v\"" sdk/cli/main.blood || { echo "sdk/cli/main.blood has another version"; return 1; }
     grep -q "^Vein $v " docs/manual/00-index.md || { echo "the manual has another version"; return 1; }
     grep -q "Version $v," docs/llms.txt || { echo "docs/llms.txt has another version"; return 1; }
+    [ "$v" = "0.0.1" ] || return 1
+    grep -Fq "#define VEIN_VERSION \"$v\"" sdk/include/vein.h || return 1
+    grep -Fq 'name = "vein-cv"' sdk/python/pyproject.toml || return 1
+    local manifest
+    while IFS= read -r manifest; do
+        grep -Fq "version: \"$v\"" "$manifest" || { echo "$manifest has another version"; return 1; }
+    done < <(git ls-files '*package.blood' | grep -v '^third_party/')
     # On a tag, the tag must say the same.
     if [ "${GITHUB_REF_TYPE:-}" = tag ] && [ "$GITHUB_REF_NAME" != "v$v" ]; then echo "tag $GITHUB_REF_NAME, version $v"; return 1; fi
 }
@@ -56,7 +63,7 @@ wheel() {
     [ -f "$work/$name" ] || blood build vein.native --emit cdylib -o "$work/$name" || return 1
     VEIN_LIB=$work/$name python3 -m pip wheel -q --no-deps --no-build-isolation -w "$work/wheel" sdk/python || return 1
     python3 -m venv --system-site-packages "$home" || return 1
-    "$home/bin/python" -m pip install -q --no-deps --no-index "$work/wheel"/vein_cv-*.whl || return 1
+    env -u PYTHONPATH "$home/bin/python" -m pip install -q --force-reinstall --no-deps --no-index "$work/wheel"/vein_cv-*.whl || return 1
     (cd "$work" && env -u VEIN_LIB -u PYTHONPATH "$home/bin/python" -c "
 import sys, numpy as np, vein
 assert vein.__file__.startswith(sys.prefix), vein.__file__

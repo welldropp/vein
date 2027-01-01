@@ -25,7 +25,7 @@ Every test also passes on GitHub's Linux machines, except the two that need down
 | Works | Proof |
 |---|---|
 | **One photo gives the same detections** from C, Python, WebAssembly and the `vein` command: same classes and order, scores within 1e-5, boxes within 1e-4 pixels | `pytest tests/python/test_gate.py` |
-| C interface 1.0, 32 functions: picture or video frame in, answer out; several outputs; fine-tuning; export. Header, compiler and Python agree on every function and struct; wrong handles, sizes and buffers get an error | `pytest tests/python/test_bridge.py`, `blood test sdk/cabi` |
+| C interface 1.0, 33 functions: picture or video frame in, answer out; several outputs; fine-tuning; export. Header, compiler and Python agree on every function and struct; wrong handles, sizes and buffers get an error | `pytest tests/python/test_bridge.py`, `blood test sdk/cabi` |
 | A video takes no new memory after its first frames, on one thread | `blood test sdk/cabi` |
 | Python: `load`, `predict`, `video`, `DataLoader`, `Trainer`, `FineTuner`, `export`, `convert`; NumPy, PyTorch and DLPack arrays are read without a copy | `pytest tests/python/test_sdk.py` |
 | A detector trained from nothing through the Python package finds the objects in made-up pictures | same |
@@ -87,7 +87,7 @@ Sizes include 1x1, 1xN, Nx1 and odd ones; contents are random, extreme and flat.
 | 5,000 damaged label files and 9,000 damaged archives are refused or read, and none traps | `blood test cv`, `pytest tests/python/test_data.py` |
 | Every filter, preprocessing, augmentation, detection and tracking stage allocates nothing once its buffers have grown, and a used buffer gives the answer of a fresh one | `blood test cv` |
 | The next batch is prepared on another thread with two buffers that go back and forth | `blood test cv` |
-| The edge pipeline takes less time than single-threaded OpenCV; see `BENCHMARKS.md` | `pytest -s tests/python/test_cv.py -k report_speed` |
+| Single-threaded edge processing times are recorded; see `BENCHMARKS.md` | `pytest -s tests/python/test_cv.py -k report_speed` |
 
 ## Manual and release
 
@@ -117,7 +117,6 @@ Nothing is published: no package index, no GitHub release. `docs/RELEASING.md` h
 - `prefetch` can't be called directly inside a loop with Blood 0.0.28. Put one pass over the data in its own function.
 - Heme stops on matrices with more than 1,000,000 columns, so Vein gives it large batches in slices.
 - `raster`, `ndimage` and `skimage` from blood-numerics could not be opened from here, so the filters are Vein's own.
-- ONNX Runtime runs networks 2.6 to 7 times faster on the machine measured; see `BENCHMARKS.md`.
 - C and Python reach pictures, networks, videos and training. The filters and warps of `vein.cv` are for Blood programs.
 - Training runs on the CPU only, and PyTorch's is 2 to 4.5 times faster; see `BENCHMARKS.md`.
 - `vein finetune` and `FineTuner` give classifiers a new last layer. A detector keeps its classes.

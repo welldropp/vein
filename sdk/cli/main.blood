@@ -30,7 +30,7 @@ pub struct Plan {
 }
 
 @derive(cli.Command)
-@cli.Command(name: "vein", version: "0.1.0", about: "Computer vision models: look inside, use, train, check, convert and time them", after_help: "DATA is a folder with one folder of pictures for each class, or a COCO JSON file with --images.")
+@cli.Command(name: "vein", version: "0.0.1", about: "Computer vision models: look inside, use, train, check, convert and time them", after_help: "DATA is a folder with one folder of pictures for each class, or a COCO JSON file with --images.")
 pub enum Verb {
     @cli.Command(help: "Say what a model file holds")
     Info {
@@ -95,6 +95,8 @@ pub enum Verb {
         out: str,
         @cli.Command(short: "k", help: "f32, f16, onnx, gguf or vein; by default the ending decides", default: "")
         kind: str,
+        @cli.Command(help: "Import an already exported LOFOP model file", default: "")
+        adapter: str,
     },
     @cli.Command(help: "Time a model on this computer")
     Bench {
@@ -130,7 +132,10 @@ priv fn obey(v: Verb) needs { std.sys.Stdio, std.sys.Fs, std.tasks.Tasks, vein.C
         .Train { data, out, net, size, plan } => train(data, out, net, size, plan)?,
         .Finetune { model, data, out, all, lora, plan } => finetune(model, data, out, all, lora, plan)?,
         .Eval { model, data, images, min_score } => score(model, data, images, min_score)?,
-        .Export { model, out, kind } => export(model, out, kind)?,
+        .Export { model, out, kind, adapter } => {
+            if adapter.len() > 0 && adapter != "lofop" { fail Stop { why: "unknown model adapter" } }
+            export(model, out, kind)?
+        },
         .Bench { model, seconds, batch } => bench(model, seconds, batch)?,
     }
 }

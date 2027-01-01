@@ -17,6 +17,8 @@ You build Vein from its source. It takes a few minutes, and the later pages star
 
 Windows isn't supported.
 
+The intended package-manager command after the owner publishes the verified tag is `blood pkg add github:welldropp/vein@v0.0.1`. Package-manager compatibility is still being verified. Until then, follow the source installation below.
+
 ## 1. Get the source
 
 ```sh
@@ -67,7 +69,7 @@ python -c "import vein; vein.Library(); print('vein', vein.__version__)"
 ```
 
 ```text
-vein 0.1.0
+vein 0.0.1
 ```
 
 ## 5. Build the command
@@ -78,7 +80,7 @@ build/vein --version
 ```
 
 ```text
-...0.1.0...
+...0.0.1...
 ```
 
 It is one file that needs nothing else. Copy it to a folder on your `PATH` if you like.

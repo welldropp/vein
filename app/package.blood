@@ -1,5 +1,6 @@
 Package {
     name: "vis"
+    version: "0.0.1"
     entry: "vis.main"
     deps: [Dep { name: "image" }, Dep { name: "vein" }]
     ffi: Ffi { symbols: ["vis_classify"] }

@@ -156,3 +156,79 @@ class DataLoader:
             return int(target)
         rows[:, :4] = boxes
         return rows[(boxes[:, 2] > boxes[:, 0]) & (boxes[:, 3] > boxes[:, 1])]
+
+
+class Dataset:
+    """A dataset of image sources and classification or detection targets.
+
+    For imported annotations, classes follow the source dataset's category
+    order and boxes use absolute pixel coordinates.
+    """
+
+    def __init__(self, items, classes, *, annotations=None):
+        self.items = list(items)
+        self.classes = list(classes)
+        self.annotations = annotations
+
+    def __len__(self):
+        return len(self.items)
+
+    def __getitem__(self, i):
+        return self.items[i]
+
+    @classmethod
+    def from_lofop(cls, dataset, *, task="detect", format=None, **options):
+        """Adapt a LOFOP dataset after its format reader has loaded it.
+
+        The original source samples remain available in annotations. Detection
+        training uses box labels; dense mask and pose training are unavailable.
+        """
+        if task not in ("detect", "classify"):
+            raise ValueError("task must be detect or classify")
+        if format in ("csv", "jsonl", "webdataset"):
+            from .adapters.records import records
+
+            classes = options.pop("classes", ())
+            return cls(records(dataset, format, task, **options), classes)
+        if format == "imagefolder":
+            if task != "classify" or options:
+                raise ValueError("imagefolder requires task=classify and no reader options")
+            images = ImageFolder(dataset)
+            return cls(images, images.classes)
+        if format is not None:
+            from lofop.data.manager import load_dataset
+
+            dataset = load_dataset(format, dataset, **options)
+        elif options:
+            raise ValueError("format is required with reader options")
+        categories = list(dataset.categories)
+        classes = [cat.name for cat in categories]
+        ids = {cat.id: i for i, cat in enumerate(categories)}
+        if len(ids) != len(categories) or len(set(classes)) != len(classes):
+            raise ValueError("dataset categories must be unique")
+        root = Path(dataset.image_root).resolve() if dataset.image_root is not None else None
+        items = []
+        for sample in dataset.samples:
+            path = Path(dataset.image_path(sample)).resolve()
+            if root is not None and root not in path.parents:
+                raise ValueError("image is outside the dataset root")
+            rows = []
+            for ann in sample.annotations:
+                if ann.is_crowd:
+                    continue
+                x0, y0, x1, y1 = ann.bbox
+                if not np.isfinite([x0, y0, x1, y1]).all():
+                    raise ValueError("invalid bounding box")
+                if ann.category_id not in ids:
+                    raise ValueError("unknown category")
+                if x1 > x0 and y1 > y0:
+                    rows.append((x0, y0, x1, y1, ids[ann.category_id]))
+            if task == "classify":
+                labels = {int(row[4]) for row in rows}
+                if len(labels) != 1:
+                    raise ValueError("classification requires exactly one class per image")
+                target = labels.pop()
+            else:
+                target = np.asarray(rows, dtype=np.float32).reshape(-1, 5)
+            items.append((path, target))
+        return cls(items, classes, annotations=dataset)

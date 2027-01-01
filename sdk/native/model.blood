@@ -11,6 +11,14 @@ priv struct HemeModel { net: vein.Model, engine: Option<vein.heme.Engine>, batch
 @export("vein_abi_version")
 pub fn c_abi_version() -> u32 { vein.cabi.ABI_VERSION }
 
+@export("vein_model_load_device")
+pub fn c_model_load_device(file: [u8], device: u32, mut model: u64) -> i32 {
+    model = 0
+    if device == 2 { return vein.cabi.E_UNSUPPORTED }
+    if device > 2 { return vein.cabi.E_ARGUMENT }
+    c_model_load(file, mut model)
+}
+
 @export("vein_model_load")
 pub fn c_model_load(file: [u8], mut model: u64) -> i32 { c_model_load_engine(file, 1, mut model) }
 

@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: MIT
 from . import hub
+from .adapters import Adapter
+from .data import Dataset
 from .bridge import Item, Library, Model, Result, VeinError, Video, load
 from .data import CocoObjects, DataLoader, ImageFolder
 from .train import FineTuner, Trainer, accuracy, convert, reference
 
-__version__ = "0.1.0"
+VideoStream = Video
+
+__version__ = "0.0.1"
 __all__ = [
-    "CocoObjects", "DataLoader", "ExportError", "FineTuner", "ImageFolder", "Item", "Library", "Model", "Result",
-    "Trainer", "VeinError", "Video", "accuracy", "convert", "export", "export_model", "hub", "load", "reference",
+    "Adapter", "Dataset", "CocoObjects", "DataLoader", "ExportError", "FineTuner", "ImageFolder", "Item", "Library", "Model", "Result",
+    "Trainer", "VeinError", "Video", "VideoStream", "accuracy", "convert", "export", "export_model", "hub", "load", "reference",
 ]
 
 

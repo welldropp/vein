@@ -2,6 +2,7 @@
 /// about 1.4 MB to the WebAssembly module.
 Package {
     name: "vein.heme"
+    version: "0.0.1"
     src: "."
     caps: []
     test_caps: [.Scheduler]

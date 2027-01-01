@@ -1,0 +1,13 @@
+/// Device selection for a model.
+namespace vein
+
+pub enum Device { Auto, Edge, Gpu }
+
+/// The current build supports CPU inference. Explicit GPU requests fail.
+pub fn Model.load_device(bytes: [u8], device: Device) -> Model needs { CustomBlock } fails { Error } {
+    match device {
+        .Auto => Model.load(bytes)?,
+        .Edge => Model.load(bytes)?,
+        .Gpu => fail Error.Unsupported,
+    }
+}

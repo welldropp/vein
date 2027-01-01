@@ -1,6 +1,7 @@
 /// Exported C and WebAssembly ABI entry points over pure `pkg/image`.
 Package {
     name: "image.cabi"
+    version: "0.0.1"
     src: "."
     caps: []
     deps: [

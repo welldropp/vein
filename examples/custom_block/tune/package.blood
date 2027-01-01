@@ -1,6 +1,7 @@
 /// Trains the example network, then teaches it something else.
 Package {
     name: "tune"
+    version: "0.0.1"
     entry: "tune.main"
     test_caps: [.Scheduler]
     deps: [Dep { name: "vein" }, Dep { name: "convnext" }]

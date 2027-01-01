@@ -1,6 +1,7 @@
 /// `vein.wasm`: the WebAssembly module: model functions only.
 Package {
     name: "vein.wasm"
+    version: "0.0.1"
     src: "."
     caps: [.Scheduler]
     deps: [Dep { name: "vein", caps: [.Scheduler] }, Dep { name: "vein.cabi", caps: [.Scheduler] }, Dep { name: "vein.models", caps: [.Scheduler] }]

@@ -4,11 +4,12 @@
 
 <br>
 
-[quick start](#quick-start) | [manual](docs/manual/00-index.md) | [what works](docs/STATUS.md) | [benchmarks](docs/BENCHMARKS.md) | [model format](docs/FORMAT.md) | [plan](docs/BLUEPRINT.md)
+[quick start](#quick-start) | [manual](docs/manual/00-index.md) | [what works](docs/STATUS.md) | [benchmarks](docs/BENCHMARKS.md) | [model format](docs/FORMAT.md)
 
 [![ci](https://github.com/welldropp/vein/actions/workflows/ci.yml/badge.svg)](https://github.com/welldropp/vein/actions/workflows/ci.yml)
 [![licence](https://img.shields.io/badge/licence-MIT-green)](#licence)
 [![blood](https://img.shields.io/badge/blood-0.0.28-c4183c)](https://github.com/anomalyco/blood)
+[![Blood package status](https://img.shields.io/badge/bloodpkg.org-release%20pending-lightgrey)](https://bloodpkg.org)
 
 </div>
 
@@ -16,19 +17,21 @@
 
 A computer-vision SDK written in [Blood](https://github.com/anomalyco/blood). Train in PyTorch, fine-tune in PyTorch or Vein, then ship image decoding, the network and what turns its output into an answer as one library for C, Python, Node.js, the browser and the command line.
 
-> **Early stage.** ResNet, MobileNet, Vision Transformers and the FCOS detector run and train today. See [what works](docs/STATUS.md) and [what is planned](docs/BLUEPRINT.md). Blood itself is pre-alpha, so the compiler version is pinned to 0.0.28.
+> **Early stage.** ResNet, MobileNet, Vision Transformers and the FCOS detector run and train today. See [what works](docs/STATUS.md). Blood itself is pre-alpha, so the compiler version is pinned to 0.0.28.
 
 - **One model file.** Vein reads a safetensors file that keeps PyTorch's names and layout, so the same file still loads in PyTorch.
 - **Fine-tuning built in.** Frozen layers, new heads and LoRA, with results that load back in PyTorch.
 - **Reads and writes ONNX and GGUF** as well.
-- **Checked against PyTorch.** Gradients of every layer are tested to 1e-5.
-- **Checked against OpenCV.** Filters, thresholds, Canny, morphology, labelling and warps give the same bytes.
+- **Gradient checks.** Gradients of every layer are tested to 1e-5.
+- **Image processing.** Filters, thresholds, Canny, morphology, labelling and warps have byte-level regression tests.
 - **Made for video.** Filters, preprocessing, detection and tracking make no heap allocation once their buffers have grown.
 - **No C dependencies.** Codecs, filters, engines and model reader are all Blood.
 - **Same answer everywhere.** One photo gives the same detections from C, Python, WebAssembly and the command line.
 - **Small on the web.** The WebAssembly module is 495 KB, detection and tracking included.
 
-See [measured speed, including where Vein is slower](docs/BENCHMARKS.md).
+See [measured speed and memory use](docs/BENCHMARKS.md).
+
+The intended Blood package install command after release is `blood pkg add github:welldropp/vein@v0.0.1`. The tagged package and registry index are not verified yet. Use the source checkout instructions below until they are.
 
 ## Quick start
 
@@ -264,16 +267,10 @@ pub fn Watcher.next(mut s: Watcher, boxes: [vein.cv.Box2], scores: [f32], classe
 
 To use your own architecture, write a `layer` for `vein.CustomBlock`. A block built from tape operations gets its gradients for free; [`examples/custom_block`](examples/custom_block) has a complete one, with a gradient check, a fine-tuning loop and a template for your own repository.
 
-## PyTorch and Vein together
+## Deployment
 
-| Job | Use |
-|---|---|
-| Training large models on GPUs | PyTorch |
-| Moving weights | safetensors |
-| Decoding images, inference, small-scale training on a CPU | Vein |
-| Shipping to C, Python, Node.js and browsers | Vein |
-
-There is no GPU support yet; [GPU_HANDOVER.md](docs/GPU_HANDOVER.md) is the plan. On a CPU, ONNX Runtime and PyTorch run networks faster than Vein: see [the benchmarks](docs/BENCHMARKS.md).
+Vein supports CPU inference and fine-tuning, plus browser inference. GPU execution
+is unavailable in this build. See the [CPU measurements](docs/BENCHMARKS.md).
 
 ## Development
 

@@ -87,6 +87,7 @@ class Library:
         for name, result, args in (
             ("vein_abi_version", u32, []),
             ("vein_model_load", i32, [u8p, size, ct.POINTER(u64)]),
+            ("vein_model_load_device", i32, [u8p, size, u32, ct.POINTER(u64)]),
             ("vein_model_load_engine", i32, [u8p, size, u32, ct.POINTER(u64)]),
             ("vein_model_engine", i32, [u64]),
             ("vein_model_shape", i32, [u64, u32p, size]),
@@ -146,16 +147,23 @@ class Library:
             raise VeinError(name, 0, "trapped: " + (msg.decode(errors="replace") if msg else "unknown"))
         raise VeinError(name, status, _ERRORS.get(status, "unknown error"))
 
-    def load(self, source: Union[str, os.PathLike, _BytesLike], engine: str = "auto") -> "Model":
+    def load(self, source: Union[str, os.PathLike, _BytesLike], engine: str = "auto", *, device: str = "auto") -> "Model":
         """Loads a model from a path or from the bytes of a model file.
 
         ``engine`` is "auto", "core" or "heme". ``Model.engine`` tells which one is used.
         """
+        if device not in ("auto", "edge", "gpu"):
+            raise ValueError("device must be auto, edge or gpu")
+        if device == "gpu":
+            raise RuntimeError("GPU execution is unavailable")
         if engine not in _ENGINES:
             raise ValueError(f"engine must be one of {', '.join(_ENGINES)}")
         buf = _file(source)
         handle = ct.c_uint64()
-        self._call("vein_model_load_engine", _u8(buf), buf.size, _ENGINES.index(engine), ct.byref(handle))
+        if engine == "auto":
+            self._call("vein_model_load_device", _u8(buf), buf.size, int(device == "edge"), ct.byref(handle))
+        else:
+            self._call("vein_model_load_engine", _u8(buf), buf.size, _ENGINES.index(engine), ct.byref(handle))
         return Model(self, handle.value)
 
     def image_size(self, data: _BytesLike) -> tuple[int, int]:
@@ -185,9 +193,9 @@ def library() -> Library:
     return _default
 
 
-def load(source: _Source, engine: str = "auto") -> "Model":
+def load(source: _Source, engine: str = "auto", *, device: str = "auto") -> "Model":
     """Loads a model file. See ``Library.load``."""
-    return library().load(source, engine)
+    return library().load(source, engine, device=device)
 
 
 def _file(source: _Source) -> np.ndarray:
@@ -256,9 +264,9 @@ class _Handle:
 
     def close(self) -> None:
         with self._lock:
-            handle, self._handle = self._handle, 0
-            if handle:
-                self._lib._call(self._free, handle)
+            if self._handle:
+                self._lib._call(self._free, self._handle)
+                self._handle = 0
 
     def __enter__(self):
         return self
@@ -296,6 +304,7 @@ class Model(_Handle):
         self.input_shape: tuple[int, int, int] = tuple(dims[:3])
         self.output_shape: tuple[int, int, int] = tuple(dims[3:])
         self.engine = _ENGINES[lib._c.vein_model_engine(handle)]
+        self.device = "edge"
         #: The shapes of all outputs, ``output_shape`` first.
         self.output_shapes: "list[tuple[int, int, int]]" = []
         while len(self.output_shapes) < max(count.value, 1):

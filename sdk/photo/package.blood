@@ -2,6 +2,7 @@
 /// training. Kept apart from `vein.cv` because the image codecs are too large for WebAssembly.
 Package {
     name: "vein.photo"
+    version: "0.0.1"
     src: "."
     caps: []
     test_caps: [.Fs]

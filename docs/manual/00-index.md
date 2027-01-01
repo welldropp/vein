@@ -1,6 +1,6 @@
 # The Vein manual
 
-Vein 0.1.0 · Python 3.9 or newer · Blood 0.0.28 · Linux x86-64 and arm64, macOS on Apple silicon
+Vein 0.0.1 · Python 3.9 or newer · Blood 0.0.28 · Linux x86-64 and arm64, macOS on Apple silicon
 
 Vein runs and trains vision models. One library decodes the picture, prepares it, runs the network and turns the output into classes or boxes, with the same answer from Python, C, the command line, Node.js and the browser.
 
@@ -46,3 +46,5 @@ The model file holds more than the weights. It says how a picture must be prepar
 | The shortest time for one picture on an Intel CPU | ONNX Runtime; see [BENCHMARKS.md](../BENCHMARKS.md) |
 
 There is no GPU support yet. [STATUS.md](../STATUS.md) lists what works, what doesn't, and the command that proves each line.
+
+- [LOFOP integration](09-lofop-integration.md)

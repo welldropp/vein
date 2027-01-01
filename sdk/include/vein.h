@@ -22,6 +22,10 @@ extern "C" {
 
 /* The version this header describes: major in the high 16 bits, minor in the low 16. A library
  * works with this header if the majors are equal and its minor is not lower. */
+#define VEIN_VERSION_MAJOR 0
+#define VEIN_VERSION_MINOR 0
+#define VEIN_VERSION_PATCH 1
+#define VEIN_VERSION "0.0.1"
 #define VEIN_ABI_VERSION UINT32_C(0x00010000)
 
 typedef enum vein_status {
@@ -51,6 +55,17 @@ uint32_t vein_abi_version(void);
  * entries vein.input ("H W C") and vein.graph describe the network. The bytes are copied, so
  * `file` may be freed afterwards. On failure *model is 0. */
 int32_t vein_model_load(const uint8_t *file, size_t file_len, vein_model *model);
+
+/* Device selection for native and edge clients. GPU requests are unsupported
+ * in this build. Auto and edge run the model on the CPU. */
+typedef enum vein_device {
+    VEIN_DEVICE_AUTO = 0,
+    VEIN_DEVICE_EDGE = 1,
+    VEIN_DEVICE_GPU = 2
+} vein_device;
+
+int32_t vein_model_load_device(const uint8_t *file, size_t file_len, uint32_t device,
+                               vein_model *model);
 
 /* Which engine runs a model. Both give the same answers to about 1e-4. Core is the default. Heme is
  * faster for some networks on several threads; see docs/BENCHMARKS.md. A network Heme can't run, such

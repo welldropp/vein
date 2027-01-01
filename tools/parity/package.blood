@@ -3,6 +3,7 @@
 /// trap, because `core/` may not use C.
 Package {
     name: "vein.parity"
+    version: "0.0.1"
     src: "."
     entry: "vein.parity.main"
     deps: [Dep { name: "vein" }, Dep { name: "vein.io" }, Dep { name: "vein.models" }, Dep { name: "convnext" }, Dep { name: "vein.cv" }]

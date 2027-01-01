@@ -1,6 +1,7 @@
 /// `vein.io`: bounds-checked model file readers. Pure Blood, no host access, no C code.
 Package {
     name: "vein.io"
+    version: "0.0.1"
     src: "."
     caps: []
 }

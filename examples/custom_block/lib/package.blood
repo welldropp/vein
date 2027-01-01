@@ -1,6 +1,7 @@
 /// A `libvein` that knows the custom block, for C and for WebAssembly.
 Package {
     name: "convnext.lib"
+    version: "0.0.1"
     src: "."
     caps: [.Scheduler]
     deps: [Dep { name: "vein", caps: [.Scheduler] }, Dep { name: "vein.cabi", caps: [.Scheduler] }, Dep { name: "vein.models", caps: [.Scheduler] }, Dep { name: "convnext", caps: [.Scheduler] }]

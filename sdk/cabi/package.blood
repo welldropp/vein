@@ -1,6 +1,7 @@
 /// `vein.cabi`: argument checks, handles and status codes shared by the C and WebAssembly builds.
 Package {
     name: "vein.cabi"
+    version: "0.0.1"
     src: "."
     caps: []
     test_caps: [.Scheduler]

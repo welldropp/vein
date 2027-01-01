@@ -32,7 +32,6 @@ priv fn left_len(rows: u64, k: u64) -> u64 { std.num.min(BLOCK, (rows + MR - 1) 
 /// `multiply` with memory of the caller, `left_len` or more.
 priv fn multiply_in(rows: u64, a: [f32], m: Packed, mut c: [f32], mut left: [f32]) {
     let n = m.n
-    let wide = (n + NR - 1) / NR * NR
     let p0: u64 = 0
     while p0 < m.k {
         let kc = std.num.min(KC, m.k - p0)
@@ -40,26 +39,7 @@ priv fn multiply_in(rows: u64, a: [f32], m: Packed, mut c: [f32], mut left: [f32
         while from < rows {
             let count = std.num.min(BLOCK, rows - from)
             pack_rows(a, m.k, from, count, p0, kc, mut left)
-            let j: u64 = 0
-            while j < n {
-                let panel = wide * p0 + j * kc
-                let right = m.data[panel..panel + kc * NR]
-                let i: u64 = 0
-                while i < count {
-                    let strip = left[i * kc..(i + MR) * kc]
-                    if i + MR <= count && j + NR <= n {
-                        kernel(kc, strip, right, mut c, (from + i) * n + j, n)
-                    } else {
-                        let t: [f32; 96] = [0.0; 96]
-                        kernel(kc, strip, right, mut t, 0, NR)
-                        for r in 0..std.num.min(MR, count - i) {
-                            for x in 0..std.num.min(NR, n - j) { c[(from + i + r) * n + j + x] += t[r * NR + x] }
-                        }
-                    }
-                    i += MR
-                }
-                j += NR
-            }
+            apply_panel(m, p0, kc, count, left, mut c[from * n..(from + count) * n])
             from += count
         }
         p0 += kc
@@ -91,6 +71,7 @@ priv enum Plan {
     Depthwise,
     /// The input rows are the matrix rows already.
     Pointwise,
+    Narrow,
     Patches,
 }
 
@@ -199,6 +180,9 @@ pub fn Infer.new(move m: Model) -> Infer {
                 let s = shapes[w]
                 if groups == in_sizes[0].c && s.c == groups {
                     plan = .Depthwise
+                } else if groups == 1 && s.c <= 4 && in_sizes[0].len() <= 20480 && win.kh * win.kw > 1 {
+                    plan = .Narrow
+                    packed.push(Packed { k: s.w, n: s.c, data: columns(params[w], s.c, 0, s.c) })
                 } else {
                     if groups == 1 && win == (Window { kh: 1, kw: 1 }) { plan = .Pointwise }
                     let each = s.c / groups
@@ -279,6 +263,7 @@ priv fn step(s: Step, slots: [Vec<f32>], params: [Vec<f32>], shapes: [Shape], n:
         .Conv2d { win, groups, w, b } => {
             match s.plan {
                 .Depthwise => depthwise(x, a, win, params[w], params[b], s.size, mut out, mut room),
+                .Narrow => narrow(x, a, win, s.packed[0].data, params[b], s.size, mut out),
                 .Pointwise => dense(x, s.packed[0], params[b], mut out, mut room),
                 .Patches => patches(x, a, win, groups, s.packed, params[b], s.size, mut out, mut room),
             }
@@ -400,7 +385,6 @@ priv fn chunk_lines(lines: u64, work: u64) -> u64 needs { std.tasks.Tasks } {
 /// Memory a part of a step works in. A step on one thread uses the network's own for all its parts.
 /// Starting threads takes memory anyway, so there each part brings its own.
 priv struct Room {
-    rows: Vec<f32> = []
     some: Vec<f32> = []
     left: Vec<f32> = []
     /// Where each kernel position that lies inside the image reads from, and its weights.
@@ -430,37 +414,89 @@ priv fn dense_part(x: [f32], m: Packed, b: [f32], mut part: [f32], mut room: Roo
     multiply_in(count, x[0..count * m.k], m, mut part, mut room.left)
 }
 
-/// Copies the window at output `(y, z)` of the image starting at `base` into `row`: channels
-/// `from..to` of every pixel, zeros outside the image.
-@overflow(wrap)
-priv fn gather(x: [f32], base: u64, s: Shape, win: Window, y: u64, z: u64, from: u64, to: u64, mut row: [f32]) {
-    let c = to - from
-    let at: u64 = 0
-    for dy in 0..win.kh {
-        let iy = y * win.sh + dy * win.dh
-        if iy < win.ph || iy - win.ph >= s.h {
-            for k in 0..win.kw * c { row[at + k] = 0.0 }
-            at += win.kw * c
-            continue
-        }
-        let line = base + (iy - win.ph) * s.w * s.c
-        let left = z * win.sw
-        if win.dw == 1 && c == s.c && left >= win.pw && left - win.pw + win.kw <= s.w {
-            let src = line + (left - win.pw) * c
-            for k in 0..win.kw * c { row[at + k] = x[src + k] }
-            at += win.kw * c
-            continue
-        }
-        for dx in 0..win.kw {
-            let ix = left + dx * win.dw
-            if ix < win.pw || ix - win.pw >= s.w {
-                for k in 0..c { row[at + k] = 0.0 }
-            } else {
-                let src = line + (ix - win.pw) * s.c + from
-                for k in 0..c { row[at + k] = x[src + k] }
+/// Small prediction maps with few outputs waste most lanes of a wide kernel.
+/// Start with the bias and visit all spatial taps of each channel in order.
+priv fn narrow(x: [f32], s: Shape, win: Window, w: [f32], b: [f32], o: Shape, mut out: [f32]) {
+    spread(b, mut out)
+    for pixel in 0..out.len() / o.c {
+        let line = pixel / o.w
+        let base = line / o.h * s.len()
+        let y = line % o.h * win.sh
+        let z = pixel % o.w * win.sw
+        for ch in 0..s.c {
+            for r in 0..win.kh {
+                let iy = y + r * win.dh
+                if iy < win.ph || iy - win.ph >= s.h { continue }
+                for col in 0..win.kw {
+                    let ix = z + col * win.dw
+                    if ix < win.pw || ix - win.pw >= s.w { continue }
+                    let v = x[base + ((iy - win.ph) * s.w + ix - win.pw) * s.c + ch]
+                    let at = ((r * win.kw + col) * s.c + ch) * o.c
+                    for j in 0..o.c { out[pixel * o.c + j] += v * w[at + j] }
+                }
             }
-            at += c
         }
+    }
+}
+
+priv fn apply_panel(m: Packed, p0: u64, kc: u64, count: u64, left: [f32], mut c: [f32]) {
+    let n = m.n
+    let wide = (n + NR - 1) / NR * NR
+    let j: u64 = 0
+    while j < n {
+        let panel = wide * p0 + j * kc
+        let right = m.data[panel..panel + kc * NR]
+        let i: u64 = 0
+        while i < count {
+            let strip = left[i * kc..(i + MR) * kc]
+            if i + MR <= count && j + NR <= n {
+                kernel(kc, strip, right, mut c, i * n + j, n)
+            } else {
+                let t: [f32; 96] = [0.0; 96]
+                kernel(kc, strip, right, mut t, 0, NR)
+                for r in 0..std.num.min(MR, count - i) {
+                    for x in 0..std.num.min(NR, n - j) { c[(i + r) * n + j + x] += t[r * NR + x] }
+                }
+            }
+            i += MR
+        }
+        j += NR
+    }
+}
+
+/// Gather directly into the interleaved matrix panel, including partial rows.
+@overflow(wrap)
+priv fn gather_panel(x: [f32], s: Shape, win: Window, o: Shape, first: u64, count: u64, ic: u64, group: u64, p0: u64, kc: u64, mut left: [f32]) {
+    let i: u64 = 0
+    while i < count {
+        for r in 0..MR {
+            let dst = i * kc + r
+            if i + r >= count {
+                for k in 0..kc { left[dst + k * MR] = 0.0 }
+                continue
+            }
+            let pixel = first + i + r
+            let line = pixel / o.w
+            let base = line / o.h * s.len()
+            let y = line % o.h * win.sh
+            let z = pixel % o.w * win.sw
+            let k: u64 = 0
+            while k < kc {
+                let tap = (p0 + k) / ic
+                let ch = (p0 + k) % ic
+                let take = std.num.min(kc - k, ic - ch)
+                let iy = y + tap / win.kw * win.dh
+                let ix = z + tap % win.kw * win.dw
+                if iy < win.ph || iy - win.ph >= s.h || ix < win.pw || ix - win.pw >= s.w {
+                    for t in 0..take { left[dst + (k + t) * MR] = 0.0 }
+                } else {
+                    let src = base + ((iy - win.ph) * s.w + ix - win.pw) * s.c + group * ic + ch
+                    for t in 0..take { left[dst + (k + t) * MR] = x[src + t] }
+                }
+                k += take
+            }
+        }
+        i += MR
     }
 }
 
@@ -483,23 +519,25 @@ priv fn patches_part(x: [f32], s: Shape, win: Window, groups: u64, m: [Packed], 
     let count = part.len() / o.c
     let most = std.num.min(BLOCK, count)
     spread(b, mut part)
-    grow(mut room.rows, most * cols)
     grow(mut room.left, left_len(most, cols))
     if groups > 1 { grow(mut room.some, most * oc) }
     let at: u64 = 0
     while at < count {
         let n = std.num.min(BLOCK, count - at)
         for q in 0..groups {
-            for r in 0..n {
-                let pixel = first + at + r
-                let line = pixel / o.w
-                gather(x, line / o.h * s.len(), s, win, line % o.h, pixel % o.w, q * ic, (q + 1) * ic, mut room.rows.slice_mut(r * cols, (r + 1) * cols))
+            if groups > 1 { for i in 0..n * oc { room.some[i] = 0.0 } }
+            let p0: u64 = 0
+            while p0 < cols {
+                let kc = std.num.min(KC, cols - p0)
+                gather_panel(x, s, win, o, first + at, n, ic, q, p0, kc, mut room.left)
+                if groups == 1 {
+                    apply_panel(m[q], p0, kc, n, room.left, mut part[at * oc..(at + n) * oc])
+                } else {
+                    apply_panel(m[q], p0, kc, n, room.left, mut room.some.slice_mut(0, n * oc))
+                }
+                p0 += kc
             }
-            if groups == 1 {
-                multiply_in(n, room.rows, m[0], mut part[at * oc..(at + n) * oc], mut room.left)
-            } else {
-                for i in 0..n * oc { room.some[i] = 0.0 }
-                multiply_in(n, room.rows[0..n * cols], m[q], mut room.some.slice_mut(0, n * oc), mut room.left)
+            if groups > 1 {
                 for r in 0..n { for k in 0..oc { part[(at + r) * o.c + q * oc + k] += room.some[r * oc + k] } }
             }
         }

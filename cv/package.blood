@@ -1,6 +1,7 @@
 /// `vein.cv`: classical vision and detection helpers. Pure Blood, no host access, no C code.
 Package {
     name: "vein.cv"
+    version: "0.0.1"
     src: "."
     caps: []
     test_caps: [.Scheduler]

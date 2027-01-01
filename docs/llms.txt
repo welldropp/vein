@@ -1,6 +1,6 @@
 # Vein
 
-> Vein is a computer-vision SDK written in Blood. One library (libvein) decodes a picture, prepares it, runs the network and returns classes or boxes, from Python, C, the `vein` command, JavaScript (WebAssembly) and Blood. It also trains and fine-tunes small networks on the CPU. Licence: MIT. Version 0.1.0, early stage.
+> Vein is a computer-vision SDK written in Blood. One library (libvein) decodes a picture, prepares it, runs the network and returns classes or boxes, from Python, C, the `vein` command, JavaScript (WebAssembly) and Blood. It also trains and fine-tunes small networks on the CPU. Licence: MIT. Version 0.0.1, early stage.
 
 Facts that are easy to get wrong:
 
@@ -53,3 +53,5 @@ Python in short:
 - [Benchmarks](BENCHMARKS.md): speed, memory and size, where Vein wins and where it loses
 - [Skill](SKILL.md): how to work with Vein as a coding assistant
 - [vein.h](../sdk/include/vein.h): the C interface
+
+- [LOFOP integration](manual/09-lofop-integration.md)

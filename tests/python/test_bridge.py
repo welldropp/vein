@@ -154,7 +154,7 @@ def test_header_matches_the_library(built, tmp_path):
     theirs = (out / "generated.h").read_text()
     names = [l.split("(")[0].split()[-1] for l in theirs.splitlines() if l.startswith("extern") and " vein_" in l]
     ours = (ROOT / "sdk/include/vein.h").read_text()
-    assert len(names) == 32 and all(f" {n}(" in ours for n in names)
+    assert len(names) == 33 and all(f" {n}(" in ours for n in names)
     assert set(re.findall(r"^\w[\w ]*\*?(vein_\w+)\(", ours, re.M)) == set(names)
     # The structs have the same fields in the same places; the prototypes then take ours.
     checks = []
@@ -169,6 +169,9 @@ def test_header_matches_the_library(built, tmp_path):
         f'#include "{ROOT}/sdk/include/vein.h"\n#include "{tmp_path}/generated.h"\n'
         "int main(void) { vein_model m = 9; uint32_t d[6];\n"
         f"  if (!({' && '.join(checks)})) return 2;\n"
+        "  if (vein_model_load_device(0, 0, VEIN_DEVICE_GPU, &m) != VEIN_E_UNSUPPORTED || m) return 3;\n"
+        "  if (vein_model_load_device(0, 0, 99, &m) != VEIN_E_ARGUMENT || m) return 4;\n"
+        "  if (vein_model_load_device(0, 0, VEIN_DEVICE_EDGE, &m) != VEIN_E_WEIGHTS || m) return 5;\n"
         "  return vein_abi_version() == VEIN_ABI_VERSION && vein_model_load(0, 0, &m) == VEIN_E_WEIGHTS\n"
         "    && m == 0 && vein_model_shape(m, d, 6) == VEIN_E_HANDLE ? 0 : 1; }\n")
     subprocess.run([cc, "-std=c99", "-Wall", "-Wextra", "-Werror", "-pedantic", tmp_path / "t.c", so,

@@ -1,6 +1,7 @@
 /// Lets the Python tests call `vein.cv` and each engine directly. Not part of the SDK.
 Package {
     name: "probe"
+    version: "0.0.1"
     src: "."
     caps: [.Scheduler]
     deps: [Dep { name: "vein.cv" }, Dep { name: "vein.models" }, Dep { name: "vein", caps: [.Scheduler] }, Dep { name: "vein.heme", caps: [.Scheduler] }, Dep { name: "heme" }, Dep { name: "image" }]

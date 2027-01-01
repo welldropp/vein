@@ -2,6 +2,7 @@
 /// the loss and the boxes of the detector. Pure Blood: no host access and no C code.
 Package {
     name: "vein.models"
+    version: "0.0.1"
     src: "."
     caps: []
     test_caps: [.Scheduler]

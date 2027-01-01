@@ -191,3 +191,13 @@ build/vein info build/detector.safetensors
 | `vein.models` (`models/`) | Reference networks and the FCOS detector |
 
 `blood map core --docs` lists a package with its documentation, and `blood show --docs vein.cv.nms` prints one definition. The [README](../../README.md#in-blood) has examples.
+
+
+### LOFOP interoperability
+
+- `Adapter.from_lofop` accepts a compatible model and returns a `Model`.
+- `Dataset.from_lofop` accepts a loaded LOFOP dataset for box detection or classification.
+- `load` accepts `device="auto"` or `device="edge"`. Explicit GPU requests currently fail.
+
+- `VideoStream` is the public alias for `Video`.
+- The C header provides `vein_model_load_device`. Blood provides `Model.load_device`. Both reject explicit GPU requests in the current build.

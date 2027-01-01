@@ -203,7 +203,7 @@ def test_page(installed, tmp_path, page):
 
 def test_every_block_is_one_the_tests_understand():
     pages = [*PAGES, ROOT / "docs/SKILL.md"]
-    assert len(PAGES) == 8
+    assert len(PAGES) == 9
     for page in pages:
         for language, text, skipped, line in blocks(page):
             assert language in ("sh", "python", "c", "js", "html", "blood", "text"), f"{page.name}:{line}"

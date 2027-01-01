@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "vein-cv"
 dynamic = ["version"]
 description = "Run and train vision models with libvein"
+readme = {text = "Vein is an MIT-licensed SDK for running and training vision models. Install the wheel as vein-cv and import vein.", content-type = "text/markdown"}
 requires-python = ">=3.9"
 license = "MIT"
 dependencies = ["numpy>=1.22"]
@@ -15,7 +16,11 @@ export = ["torch>=2.0", "safetensors>=0.4"]
 test = ["torch>=2.0", "safetensors>=0.4", "pillow", "pytest"]
 
 [tool.setuptools]
-packages = ["vein"]
+packages = ["vein", "vein.adapters"]
+
+[tool.setuptools.package-data]
+vein = ["py.typed"]
+"vein.adapters" = ["*.pyi"]
 
 [tool.setuptools.dynamic]
 version = { attr = "vein.__version__" }

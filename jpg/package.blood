@@ -1,1 +1,1 @@
-Package { name: "jpg", entry: "jpg.main", deps: [Dep { name: "image" }] }
+Package { name: "jpg", version: "0.0.1", entry: "jpg.main", deps: [Dep { name: "image" }] }

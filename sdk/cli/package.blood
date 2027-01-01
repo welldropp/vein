@@ -1,6 +1,7 @@
 /// `vein.cli`: the `vein` program. It uses the packages directly, not the C interface.
 Package {
     name: "vein.cli"
+    version: "0.0.1"
     src: "."
     entry: "vein.cli.main"
     test_caps: [.Fs]

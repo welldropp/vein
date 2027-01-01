@@ -1,6 +1,7 @@
 /// The example block. An outside repository keeps this package and replaces what is in it.
 Package {
     name: "convnext"
+    version: "0.0.1"
     src: "."
     caps: []
     test_caps: [.Scheduler]

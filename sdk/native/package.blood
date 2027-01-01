@@ -1,6 +1,7 @@
 /// `vein.native`: the full `libvein` for desktop and server: model and image functions.
 Package {
     name: "vein.native"
+    version: "0.0.1"
     src: "."
     caps: [.Scheduler]
     deps: [Dep { name: "vein", caps: [.Scheduler] }, Dep { name: "vein.cabi", caps: [.Scheduler] }, Dep { name: "vein.heme", caps: [.Scheduler] }, Dep { name: "heme" }, Dep { name: "image" }, Dep { name: "vein.cv" }, Dep { name: "vein.models", caps: [.Scheduler] }, Dep { name: "vein.photo" }]
