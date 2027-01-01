@@ -2,7 +2,11 @@
 
 Train in PyTorch, export once, and run the same file from Python, C, the command line and the browser. The exporter checks every layer: if Vein can't reproduce one, you get an error instead of a file with different answers.
 
-You need PyTorch, torchvision and safetensors: `pip install torch torchvision safetensors`.
+In the environment from the installation guide, install the packages used by the export examples.
+
+```sh
+pip install torch torchvision safetensors
+```
 
 ## 1. Export a network with its preparation
 
