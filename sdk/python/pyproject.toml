@@ -3,7 +3,7 @@ requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "vein"
+name = "vein-cv"
 dynamic = ["version"]
 description = "Run and train vision models with libvein"
 requires-python = ">=3.9"

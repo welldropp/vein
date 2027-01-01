@@ -4,7 +4,7 @@
 
 Facts that are easy to get wrong:
 
-- Do not run `pip install vein`: on PyPI that name belongs to another project. Build the wheel from source and install the file: `pip install dist/vein-*.whl`. The import is `vein`.
+- The Python package is `vein-cv`, the import is `vein`. It isn't on PyPI yet: build the wheel from source and install the file, `pip install dist/vein_cv-*.whl`. Do not run `pip install vein`: that is another project.
 - Vein takes images as N, H, W, C (float32 for `run`, uint8 for `predict`). PyTorch tensors need `.permute(0, 2, 3, 1)`. Only `vein.export` takes the shape as C, H, W.
 - In C, success is `VEIN_OK == 1` and 0 means the call was abandoned. Write `status == VEIN_OK`.
 - The model file is safetensors with extra metadata (`vein.input`, `vein.graph`, `vein.pre`, `vein.post`, `vein.labels`). Pickle files (.pt, .pth) are never read.
@@ -22,7 +22,7 @@ Build, from a clone with Blood 0.0.28 and Clang:
     blood build vein.native --emit cdylib -o build/libvein.so
     blood build vein.cli.main -o build/vein
     blood build vein.wasm --target wasm32-unknown-unknown --emit cdylib -o build/vein.wasm
-    pip wheel --no-deps -w dist sdk/python && pip install dist/vein-*.whl
+    pip wheel --no-deps -w dist sdk/python && pip install dist/vein_cv-*.whl
 
 Python in short:
 

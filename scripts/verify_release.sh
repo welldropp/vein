@@ -50,13 +50,13 @@ wasm() {
     [ "$n" -lt 500000 ]
 }
 
-wheel() { # DIST-NAME
-    local name=libvein.so home=$work/env-$1
+wheel() {
+    local name=libvein.so home=$work/env
     [ "$(uname -s)" = Darwin ] && name=libvein.dylib
     [ -f "$work/$name" ] || blood build vein.native --emit cdylib -o "$work/$name" || return 1
-    VEIN_LIB=$work/$name VEIN_DIST_NAME=$1 python3 -m pip wheel -q --no-deps --no-build-isolation -w "$work/$1" sdk/python || return 1
+    VEIN_LIB=$work/$name python3 -m pip wheel -q --no-deps --no-build-isolation -w "$work/wheel" sdk/python || return 1
     python3 -m venv --system-site-packages "$home" || return 1
-    "$home/bin/python" -m pip install -q --no-deps --no-index "$work/$1"/*.whl || return 1
+    "$home/bin/python" -m pip install -q --no-deps --no-index "$work/wheel"/vein_cv-*.whl || return 1
     (cd "$work" && env -u VEIN_LIB -u PYTHONPATH "$home/bin/python" -c "
 import sys, numpy as np, vein
 assert vein.__file__.startswith(sys.prefix), vein.__file__
@@ -105,8 +105,7 @@ check "every component and file has its licence recorded" python3 tools/check_li
 check "README.md with its banner" readme
 check "one version everywhere" versions
 check "vein.wasm is below 500,000 bytes" wasm
-check "the wheel installs and runs as vein" wheel vein
-check "the wheel installs and runs as vein-cv" wheel vein-cv
+check "the vein-cv wheel installs and runs" wheel
 check "the history is complete here" whole_history
 check "no secrets in the history" secrets
 check "one author, and nobody else credited" one_author

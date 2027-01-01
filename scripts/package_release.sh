@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds the files of a release for this machine into dist/:
 #
-#   vein-VERSION-py3-none-PLATFORM.whl      the Python package
+#   vein_cv-VERSION-py3-none-PLATFORM.whl   the Python package
 #   vein-VERSION-SYSTEM.tar.gz              the command, libvein, vein.h and the C example
 #   vein-VERSION-wasm.tar.gz                vein.wasm, vein.mjs and its types (made on Linux x86-64)
 #

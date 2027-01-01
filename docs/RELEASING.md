@@ -15,10 +15,4 @@ Nothing in this repository publishes by itself. The owner does it with these ste
 
 ## The name on PyPI
 
-`vein` on PyPI is another project (checked on 31 December 2026), so an upload under that name will be refused until its owner gives it to you: ask them, or use [PEP 541](https://peps.python.org/pep-0541/). `vein-cv` was free on that day. The same package under that name:
-
-```sh
-VEIN_DIST_NAME=vein-cv pip wheel --no-deps -w dist sdk/python
-```
-
-It is the same wheel with another name, and the import stays `vein`. It isn't a small package that depends on `vein`, because that would install the other project.
+The Python package is `vein-cv`; the import is `vein`. `vein` on PyPI is another project. `vein-cv` was free on 1 January 2027, but only an upload reserves a name, so check again before you publish. Once the package is there, change the installation steps in the README, `docs/manual/01-installation.md`, `docs/llms.txt` and `docs/SKILL.md` to `pip install vein-cv`.

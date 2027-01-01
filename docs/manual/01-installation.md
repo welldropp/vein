@@ -2,7 +2,7 @@
 
 You build Vein from its source. It takes a few minutes, and the later pages start where this one ends.
 
-> **Don't run `pip install vein`.** That name on PyPI belongs to another project. Vein hasn't been released to any package index; you install the wheel you build in step 4.
+> **Don't run `pip install vein`.** That name on PyPI belongs to another project. Vein's Python package is called `vein-cv` and imported as `vein`. It hasn't been released to any package index yet; you install the wheel you build in step 4.
 
 ## What you need
 
@@ -51,7 +51,7 @@ python3 -m venv .venv
 
 ```sh
 pip wheel --no-deps -w dist sdk/python
-pip install dist/vein-*.whl
+pip install dist/vein_cv-*.whl
 ```
 
 The wheel holds the library, so it also works on machines without Blood. Only NumPy is needed beside it. To export networks from PyTorch, install that too:
@@ -69,8 +69,6 @@ python -c "import vein; vein.Library(); print('vein', vein.__version__)"
 ```text
 vein 0.1.0
 ```
-
-To publish the package under a name that is still free on PyPI, build the same wheel with `VEIN_DIST_NAME=vein-cv`. The import stays `vein`. Don't install both.
 
 ## 5. Build the command
 

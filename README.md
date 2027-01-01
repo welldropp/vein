@@ -40,10 +40,10 @@ git submodule update --init
 mkdir -p build
 blood build vein.native --emit cdylib -o build/libvein.so    # libvein.dylib on macOS
 pip wheel --no-deps -w dist sdk/python
-pip install dist/vein-*.whl torch torchvision safetensors
+pip install dist/vein_cv-*.whl torch torchvision safetensors
 ```
 
-> `pip install vein` on its own installs another project that has this name on PyPI. Vein isn't on any package index yet, so install the wheel you built.
+> The package is called `vein-cv` and imported as `vein`. It isn't on any package index yet, so install the wheel you built. `pip install vein` installs another project.
 
 **[The manual](docs/manual/00-index.md)** goes on from here, step by step: [a photo to detections](docs/manual/02-quickstart.md) from Python, C, the command line and the browser, [exporting from PyTorch](docs/manual/03-pytorch-to-vein.md), [data and video](docs/manual/04-dataloaders-video.md), [training](docs/manual/05-training-finetuning.md), [WebAssembly](docs/manual/06-webassembly-edge.md) and [a reference](docs/manual/07-api-reference.md). A test runs every block of it. Coding assistants read [llms.txt](docs/llms.txt) and [SKILL.md](docs/SKILL.md).
 

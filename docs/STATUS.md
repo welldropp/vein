@@ -31,7 +31,7 @@ Every test also passes on GitHub's Linux machines, except the two that need down
 | A detector trained from nothing through the Python package finds the objects in made-up pictures | same |
 | Networks with several outputs, exported as safetensors and ONNX: within 1e-5 of PyTorch and ONNX Runtime | same |
 | `vein info`, `predict`, `train`, `finetune`, `eval`, `export` and `bench`; the same seed writes the same file; a saved run goes on; mistakes get a reason, not a crash | `pytest tests/python/test_cli.py` |
-| The Linux x86-64 wheel, as `vein` and as `vein-cv`, holds the library and all licence texts, and runs away from the repository without PyTorch | `pytest tests/python/test_wheel.py` |
+| The Linux x86-64 wheel of `vein-cv` holds the library and all licence texts, and runs away from the repository without PyTorch | `pytest tests/python/test_wheel.py` |
 | On GitHub's arm64 Linux (Ubuntu 24.04) and macOS 15 (Apple silicon) machines: the wheel, the Python package, the photo test above, both engines, and the Blood tests of `core`, `cv`, `models` and `sdk` | `.github/workflows/ci.yml`, job `wheel`: `test_wheel.py`, `test_sdk.py`, `test_gate.py`, `test_engines.py` |
 | The camera demo in Chromium, with a made-up camera: finds and follows the objects, and asks no other server for anything | `pytest tests/python/test_demo.py` |
 
