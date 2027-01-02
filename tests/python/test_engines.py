@@ -1,5 +1,7 @@
 """Both engines must give PyTorch's answers. Also prints the table in docs/BENCHMARKS.md."""
 import ctypes as ct
+import os
+import subprocess
 import sys
 import time
 
@@ -15,10 +17,15 @@ CASES = [(1, 28, 8, 16, 1), (1, 28, 8, 16, 64), (3, 64, 32, 64, 1), (3, 64, 32, 
 
 
 @pytest.fixture(scope="module")
-def engine(tmp_path_factory):
+def probe_path(tmp_path_factory):
     path = tmp_path_factory.mktemp("probe") / ("p.dylib" if sys.platform == "darwin" else "p.so")
     blood("probe", "--emit", "cdylib", "-o", path)
-    f = ct.CDLL(str(path)).probe_engine_ns
+    return path
+
+
+@pytest.fixture(scope="module")
+def engine(probe_path):
+    f = ct.CDLL(str(probe_path)).probe_engine_ns
     f.argtypes = [U8, ct.c_size_t, F32, ct.c_size_t, ct.c_uint32, ct.c_uint32, ct.c_uint32, F32, ct.c_size_t]
     f.restype = ct.c_uint64
     return f
@@ -50,3 +57,27 @@ def test_engine_matches_pytorch(engine, tmp_path, capsys, c, side, a, b, n):
         row.append(f"{ns / 1e6:.2f}")
     with capsys.disabled():
         print(f"\n{c}x{side}x{side}, batch {n}: PyTorch {row[0]} ms, core {row[1]} ms, Heme {row[2]} ms ({torch.get_num_threads()} threads)")
+
+
+def test_mobilenet_four_thread_allocations(probe_path, lib, tmp_path):
+    """Measure in a fresh process so the pool sees BLOOD_THREADS before startup."""
+    from vein import reference
+
+    model = tmp_path / "mobile"
+    model.write_bytes(reference("mobilenet_v2", 1000, (224, 224), lib=lib))
+    program = """
+import ctypes as ct
+from pathlib import Path
+import sys
+import numpy as np
+
+data = Path(sys.argv[1]).read_bytes()
+x = np.full((1, 224, 224, 3), .3, np.float32)
+probe = ct.CDLL(sys.argv[2]).probe_run_allocs
+probe.argtypes = [ct.c_char_p, ct.c_size_t, ct.c_void_p, ct.c_size_t, ct.c_uint32]
+probe.restype = ct.c_double
+print(probe(data, len(data), x.ctypes.data, x.size, 1))
+"""
+    result = subprocess.check_output([sys.executable, "-c", program, model, probe_path],
+                                     env={**os.environ, "BLOOD_THREADS": "4"}, text=True)
+    assert float(result.strip()) == 0.0

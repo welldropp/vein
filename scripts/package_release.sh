@@ -32,7 +32,7 @@ native=$work/vein-$version-$system
 mkdir -p "$native/bin" "$native/lib" "$native/include"
 cp build/vein "$native/bin"
 cp "build/$library" "$native/lib"
-cp sdk/include/vein.h "$native/include"
+cp sdk/include/vein.h sdk/include/vein_queries.h "$native/include"
 cp examples/c/detect.c "$native"
 licences "$native"
 tar -C "$work" -czf "dist/vein-$version-$system.tar.gz" "vein-$version-$system"

@@ -379,11 +379,11 @@ priv fn spread(b: [f32], mut out: [f32]) {
 
 /// Splits `lines` equal lines of `out` over the task pool; small jobs stay on this thread.
 priv fn chunk_lines(lines: u64, work: u64) -> u64 needs { std.tasks.Tasks } {
-    if work < ALONE || std.tasks.Tasks.width() == 1 { lines } else { std.num.max(1, lines / (4 * std.tasks.Tasks.width())) }
+    if work < ALONE || std.tasks.Tasks.width() == 1 { lines } else { (lines + std.tasks.Tasks.width() - 1) / std.tasks.Tasks.width() }
 }
 
 /// Memory a part of a step works in. A step on one thread uses the network's own for all its parts.
-/// Starting threads takes memory anyway, so there each part brings its own.
+/// Common parallel kernels use bounded worker-local storage.
 priv struct Room {
     some: Vec<f32> = []
     left: Vec<f32> = []
@@ -402,8 +402,10 @@ priv fn dense(x: [f32], m: Packed, b: [f32], mut out: [f32], mut room: Room) nee
     let each = std.num.max(chunk_lines((rows + 5) / 6, rows * m.k * m.n), BLOCK / MR) * MR
     if rows <= each { return dense_part(x, m, b, mut out, mut room) }
     std.tasks.par_for_chunks_mut<f32>(mut out, each * m.n, { g: u64, mut part: [f32] => {
-        let own = Room {}
-        dense_part(x[g * each * m.k..], m, b, mut part, mut own)
+        let left: [f32; 24576] = [0.0; 24576]
+        let count = part.len() / m.n
+        spread(b, mut part)
+        multiply_in(count, x[g * each * m.k..(g * each + count) * m.k], m, mut part, mut left)
     } })
 }
 
@@ -506,39 +508,49 @@ priv fn patches(x: [f32], s: Shape, win: Window, groups: u64, m: [Packed], b: [f
     let each = std.num.min(lines, std.num.max(chunk_lines(lines, out.len() * m[0].k), (BLOCK + o.w - 1) / o.w))
     if lines <= each { return patches_part(x, s, win, groups, m, b, o, 0, mut out, mut room) }
     std.tasks.par_for_chunks_mut<f32>(mut out, each * o.w * o.c, { g: u64, mut part: [f32] => {
-        let own = Room {}
-        patches_part(x, s, win, groups, m, b, o, g * each * o.w, mut part, mut own)
+        if groups == 1 {
+            let left: [f32; 24576] = [0.0; 24576]
+            let some: [f32; 1] = [0.0; 1]
+            patch_blocks(x, s, win, groups, m, b, o, g * each * o.w, mut part, mut left, mut some)
+        } else {
+            let own = Room {}
+            patches_part(x, s, win, groups, m, b, o, g * each * o.w, mut part, mut own)
+        }
     } })
 }
 
 /// The results from pixel `first` on.
 priv fn patches_part(x: [f32], s: Shape, win: Window, groups: u64, m: [Packed], b: [f32], o: Shape, first: u64, mut part: [f32], mut room: Room) {
+    let most = std.num.min(BLOCK, part.len() / o.c)
+    grow(mut room.left, left_len(most, m[0].k))
+    if groups > 1 { grow(mut room.some, most * (o.c / groups)) }
+    patch_blocks(x, s, win, groups, m, b, o, first, mut part, mut room.left, mut room.some)
+}
+
+priv fn patch_blocks(x: [f32], s: Shape, win: Window, groups: u64, m: [Packed], b: [f32], o: Shape, first: u64, mut part: [f32], mut left: [f32], mut some: [f32]) {
     let ic = s.c / groups
     let oc = o.c / groups
     let cols = m[0].k
     let count = part.len() / o.c
-    let most = std.num.min(BLOCK, count)
-    spread(b, mut part)
-    grow(mut room.left, left_len(most, cols))
-    if groups > 1 { grow(mut room.some, most * oc) }
+    if b.len() > 0 { spread(b, mut part) }
     let at: u64 = 0
     while at < count {
         let n = std.num.min(BLOCK, count - at)
         for q in 0..groups {
-            if groups > 1 { for i in 0..n * oc { room.some[i] = 0.0 } }
+            if groups > 1 { for i in 0..n * oc { some[i] = 0.0 } }
             let p0: u64 = 0
             while p0 < cols {
                 let kc = std.num.min(KC, cols - p0)
-                gather_panel(x, s, win, o, first + at, n, ic, q, p0, kc, mut room.left)
+                gather_panel(x, s, win, o, first + at, n, ic, q, p0, kc, mut left)
                 if groups == 1 {
-                    apply_panel(m[q], p0, kc, n, room.left, mut part[at * oc..(at + n) * oc])
+                    apply_panel(m[q], p0, kc, n, left, mut part[at * oc..(at + n) * oc])
                 } else {
-                    apply_panel(m[q], p0, kc, n, room.left, mut room.some.slice_mut(0, n * oc))
+                    apply_panel(m[q], p0, kc, n, left, mut some[0..n * oc])
                 }
                 p0 += kc
             }
             if groups > 1 {
-                for r in 0..n { for k in 0..oc { part[(at + r) * o.c + q * oc + k] += room.some[r * oc + k] } }
+                for r in 0..n { for k in 0..oc { part[(at + r) * o.c + q * oc + k] += some[r * oc + k] } }
             }
         }
         at += n
@@ -557,22 +569,33 @@ priv fn depthwise(x: [f32], s: Shape, win: Window, w: [f32], b: [f32], o: Shape,
 
 /// The results from line `first` on.
 priv fn depthwise_part(x: [f32], s: Shape, win: Window, w: [f32], b: [f32], o: Shape, first: u64, mut part: [f32], mut room: Room) {
+    let taps = win.kh * win.kw
+    if taps <= 49 {
+        let from: [u64; 49] = [0; 49]
+        let kernel: [u64; 49] = [0; 49]
+        return depth_rows(x, s, win, w, b, o, first, mut part, mut from, mut kernel)
+    }
+    while room.from.len() < taps { room.from.push(0); room.kernel.push(0) }
+    depth_rows(x, s, win, w, b, o, first, mut part, mut room.from, mut room.kernel)
+}
+
+priv fn depth_rows(x: [f32], s: Shape, win: Window, w: [f32], b: [f32], o: Shape, first: u64, mut part: [f32], mut from: [u64], mut kernel: [u64]) {
     for q in 0..part.len() / o.c {
         let line = first + q / o.w
         let base = line / o.h * s.len()
-        room.from.clear()
-        room.kernel.clear()
+        let used: u64 = 0
         for dy in 0..win.kh {
             let iy = line % o.h * win.sh + dy * win.dh
             if iy < win.ph || iy - win.ph >= s.h { continue }
             for dx in 0..win.kw {
                 let ix = q % o.w * win.sw + dx * win.dw
                 if ix < win.pw || ix - win.pw >= s.w { continue }
-                room.from.push(base + ((iy - win.ph) * s.w + ix - win.pw) * s.c)
-                room.kernel.push((dy * win.kw + dx) * s.c)
+                from[used] = base + ((iy - win.ph) * s.w + ix - win.pw) * s.c
+                kernel[used] = (dy * win.kw + dx) * s.c
+                used += 1
             }
         }
-        depth_pixel(x, w, b, room.from, room.kernel, mut part[q * o.c..(q + 1) * o.c])
+        depth_pixel(x, w, b, from[0..used], kernel[0..used], mut part[q * o.c..(q + 1) * o.c])
     }
 }
 

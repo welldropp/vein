@@ -14,6 +14,32 @@ from ..bridge import library
 from ..export_fx import export_model
 
 
+class _RFInput(nn.Module):
+    def __init__(self, source):
+        super().__init__()
+        self.model = source.rf_model.model.model
+        for name in ("mean", "std"):
+            self.register_buffer(name, torch.as_tensor(getattr(source, name)).reshape(1, 3, 1, 1))
+
+    def forward(self, images):
+        return self.model((images - self.mean) / self.std)
+
+
+def prediction_module(source):
+    if isinstance(source, nn.Module):
+        return source
+    if isinstance(getattr(source, "model", None), nn.Module):
+        return source.model
+    if callable(getattr(source, "export_module", None)):
+        module = source.export_module()
+        if isinstance(module, nn.Module):
+            return module
+    context = getattr(getattr(source, "rf_model", None), "model", None)
+    if isinstance(getattr(context, "model", None), nn.Module):
+        return _RFInput(source)
+    raise TypeError("expected a PyTorch model or LOFOP detector")
+
+
 class _Conv(nn.Module):
     def __init__(self, layer, owner):
         super().__init__()
@@ -26,7 +52,7 @@ class _Conv(nn.Module):
             raise ValueError("expected a batch of float32 CPU images")
         shape = tuple(x.shape[1:])
         # Keep partial spatial tiles and multi-panel reductions in the host runtime.
-        if x.shape[2] * x.shape[3] < 16 or x.shape[1] > 256 or not x.is_contiguous():
+        if x.shape[2] * x.shape[3] < 16 or x.shape[1] > 256:
             return self.source(x)
         if shape not in self.models:
             with tempfile.TemporaryDirectory() as folder:
@@ -63,6 +89,16 @@ class Pipeline:
                         and not child._forward_pre_hooks):
                     setattr(parent, key, _Conv(child, self))
                     self.layers += 1
+        if not self.layers:
+            # Models with patch embeddings or spatial filters and no pointwise layers.
+            for parent in list(self.model.modules()):
+                for key, child in list(parent.named_children()):
+                    if (type(child) is nn.Conv2d and child.in_channels == self.shape[0]
+                            and child.groups == 1 and child.padding_mode == "zeros"
+                            and not isinstance(child.padding, str)
+                            and not child._forward_hooks and not child._forward_pre_hooks):
+                        setattr(parent, key, _Conv(child, self))
+                        self.layers += 1
         if not self.layers:
             raise ValueError("no compatible convolution layers")
 

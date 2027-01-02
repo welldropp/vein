@@ -19,3 +19,7 @@ class Adapter:
 
 def decode_queries(logits: Any, boxes: Any, *, size: tuple[int, int], top_k: int = ...,
                    min_score: float = ..., activation: str = ..., background: Optional[int] = ...) -> ndarray: ...
+
+def decode_instances(logits: Any, boxes: Any, *, size: tuple[int, int], masks: Any = ...,
+                     keypoints: Any = ..., top_k: int = ..., min_score: float = ...,
+                     activation: str = ..., background: Optional[int] = ...) -> dict[str, ndarray]: ...

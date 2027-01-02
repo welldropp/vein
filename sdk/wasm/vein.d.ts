@@ -48,3 +48,16 @@ export interface Vein {
   load(file: Uint8Array): Model;
 }
 export function instantiate(source: BufferSource | WebAssembly.Module): Promise<Vein>;
+
+export interface Instance {
+  query: number;
+  classId: number;
+  score: number;
+  box: [number, number, number, number];
+  mask?: Float32Array;
+  keypoints?: Float32Array;
+}
+export function decodeInstances(scores: Float32Array, boxes: Float32Array, options: {
+  width: number; height: number; classes: number; topK?: number; minScore?: number;
+  probabilities?: boolean; masks?: Float32Array; keypoints?: Float32Array;
+}): Instance[];

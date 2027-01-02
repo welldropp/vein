@@ -22,7 +22,7 @@ are rejected. Model-family compatibility has to be verified individually.
 For a loaded LOFOP dataset, `vein.Dataset.from_lofop(dataset)` returns a sequence suitable
 for `vein.DataLoader`. The source's COCO, YOLO and VOC readers can be used before the adapter.
 Detection targets preserve category order and pixel coordinates. The source annotations remain
-available separately. Dense mask and keypoint training are not available through this loader.
+available separately. For instance masks and keypoints, see the batch examples below.
 
 Query scores and normalized boxes can be decoded using `vein.adapters.decode_queries`.
 The function supports sigmoid and softmax scores. It does not suppress overlapping boxes.
@@ -39,8 +39,8 @@ and call `pipeline.predict(batch)` in the block. The batch must be float32 on th
 with dimensions NCHW matching the configured image size. Set the size for your detector.
 The first call prepares the model. Reuse the pipeline for subsequent batches.
 
-This experimental mode uses Vein for compatible stride-one 1×1 convolutions on
-contiguous CPU inputs with at most 256 channels and at least 16 spatial positions.
+The pipeline accepts CPU tensors, NumPy arrays and DLPack inputs. It supports compatible
+convolutions, including image input filters in classifiers with no pointwise layers.
 PyTorch runs the remaining operations. Prediction raises an error if no operation
 ran in Vein. The pipeline requires both packages and safetensors. It makes a private copy of the source
 model and can copy inputs when changing layouts. It does not produce a standalone model.
@@ -62,3 +62,36 @@ For detection batches, `vein.adapters.mosaic(images, targets)` combines four ima
 clips the boxes to their tiles. `vein.adapters.mixup(images, targets)` blends two images
 and returns image, labels and separate per-box weights. These NumPy helpers allocate
 their results. Use a training loop that accepts weights to preserve the MixUp shares.
+
+
+## Instance masks and poses
+
+For COCO JSON with polygons or run-length masks, use
+`vein.Dataset.from_lofop(path, format="coco", task="segment", image_root=folder)`.
+For keypoint JSON use `task="pose"`. Use the result with
+`vein.DataLoader(dataset, (320, 640), "resize 320 640")`.
+Each batch contains NHWC images and one dictionary per image. Each dictionary has
+pixel `boxes`, integer `labels`, and either boolean `masks` or `keypoints` in
+x, y, visibility order. The loader decodes masks on demand and uses nearest-neighbor
+sampling. Use an exact resize. Random transforms and cropping are rejected for these
+targets. The classifier and box trainer do not train mask or pose heads.
+
+For a directory of class-ID masks, pass the mask folder as the source and use
+`format="masks", task="segment", image_root=images`. Use matching relative paths
+with a .png extension for each mask. Install Pillow for this reader. It returns
+`mask` as a two-dimensional integer array for each image.
+
+## Query detections
+
+Pass one image's scores, normalized center/size boxes and optional mask or pose arrays
+to `vein.adapters.decode_instances(scores, boxes, size=(height, width), masks=masks)`.
+Select `activation="probabilities"` for scores already in the range zero to one.
+The returned arrays follow score order, including repeated queries for different classes.
+Mask resolution and keypoint coordinates are preserved.
+
+For C11 include `vein_queries.h` and link the math library. Supply a buffer of
+`vein_instance` values to `vein_select_instances`. Each result's `query` selects the
+corresponding mask and pose in the model outputs. The WebAssembly SDK's
+`decodeInstances(scores, boxes, {width, height, classes, masks, keypoints})` returns
+views of those same per-query arrays. Keep the backing arrays alive while using the views.
+Both interfaces accept independent class logits or probabilities.

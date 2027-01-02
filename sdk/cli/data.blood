@@ -70,7 +70,7 @@ pub fn Batches.new(size: u64, steps: str, want: vein.Shape, vary: vein.photo.Var
         let loader = vein.photo.Loader.new(steps, want) catch { _ => fail Stop { why: "the model file doesn't say how to prepare a picture" } }
         slots.push(Slot { loader: move loader, bytes: [], x: Vec.filled<f32>(want.len(), 0.0), boxes: [], seed: 0, trouble: .None })
     }
-    Batches { slots: move slots, vary, x: [], classes: [], objects: [] }
+    Batches { slots: move slots, vary, x: Vec.with_capacity<f32>(size * want.len()), classes: Vec.with_capacity<u32>(size), objects: Vec.with_capacity<Vec<vein.models.Object>>(size) }
 }
 
 /// Fills `x` with the pictures numbered `picks`, and `classes` or `objects` with their labels.

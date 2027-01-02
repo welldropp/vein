@@ -161,7 +161,9 @@ priv fn conv_forward(q: Geometry, x: [f32], w: [f32], b: [f32]) -> Vec<f32> need
     let line = q.ow * q.oc
     let each = q.h * q.w * q.c
     let packed: Vec<Packed> = []
-    if !is_depthwise(q) {
+    if q.groups == 1 {
+        packed.push(pack(w, patch_len(q), q.oc))
+    } else if !is_depthwise(q) {
         for g in 0..q.groups { packed.push(pack(group_weight(q, w, g), patch_len(q), group_out(q))) }
     }
     let rows = q.task_rows()
@@ -195,18 +197,11 @@ priv fn conv_rows(q: Geometry, x: [f32], packed: [Packed], y0: u64, y1: u64, mut
         multiply(m, x[y0 * q.w * q.c..y1 * q.w * q.c], packed[0], mut out)
         return
     }
-    let og = group_out(q)
-    for g in 0..q.groups {
-        let patches = Vec.filled<f32>(m * patch_len(q), 0.0)
-        unfold(q, x, g, y0, y1, mut patches)
-        if q.groups == 1 {
-            multiply(m, patches, packed[g], mut out)
-        } else {
-            let part = Vec.filled<f32>(m * og, 0.0)
-            multiply(m, patches, packed[g], mut part)
-            add_group(part, q.oc, g, og, mut out)
-        }
-    }
+    let s = Shape { n: 1, h: q.h, w: q.w, c: q.c }
+    let o = Shape { n: 1, h: q.oh, w: q.ow, c: q.oc }
+    let win = Window { kh: q.kh, kw: q.kw, sh: q.sh, sw: q.sw, ph: q.ph, pw: q.pw, dh: q.dh, dw: q.dw }
+    let room = Room {}
+    patches_part(x, s, win, q.groups, packed, [], o, y0 * q.ow, mut out, mut room)
 }
 
 @inline(always)
@@ -236,6 +231,11 @@ priv fn batch_weight_grad(q: Geometry, x: [f32], g: [f32]) -> Vec<f32> needs { s
     let cols = patch_len(q)
     let pixels = q.oh * q.ow
     let each = q.h * q.w * q.c
+    if is_pointwise(q) {
+        let direct = Vec.filled<f32>(cols * q.oc, 0.0)
+        gemm(true, cols, q.oc, q.n * pixels, x, g, mut direct)
+        return direct
+    }
     let patches = Vec.filled<f32>(q.n * pixels * cols, 0.0)
     std.tasks.par_for_chunks_mut<f32>(mut patches, pixels * cols, { i: u64, mut part: [f32] => {
         unfold(q, x[i * each..(i + 1) * each], 0, 0, q.oh, mut part)

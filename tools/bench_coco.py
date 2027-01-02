@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Compare pretrained FCOS on a fixed subset of COCO val2017."""
+"""Compare pretrained FCOS on COCO val2017 in ascending image ID order."""
 import argparse
 import hashlib
 import tempfile
@@ -35,6 +35,8 @@ def evaluate(root, count, side):
         net = vein.load(file, engine="core")
     print("FCOS loaded", net.input_shape, net.output_shape, flush=True)
     coco = COCO(str(root / "annotations/instances_val2017.json"))
+    if count < 1 or count > len(coco.imgs):
+        raise ValueError("requested image count outside validation set")
     ids = sorted(coco.imgs)[:count]
     results = [[], []]
     with net:

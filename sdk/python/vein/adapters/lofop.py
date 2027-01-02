@@ -38,13 +38,9 @@ class Adapter:
                 raise ValueError("pipeline mode requires backend='vein' and no export settings")
             if input_shape is None or len(input_shape) != 3 or any(not isinstance(x, int) or x <= 0 for x in input_shape):
                 raise ValueError("expected positive CHW dimensions")
-            from .pipeline import Pipeline
-            from torch import nn
+            from .pipeline import Pipeline, prediction_module
 
-            module = model if isinstance(model, nn.Module) else getattr(model, "model", None)
-            if not isinstance(module, nn.Module):
-                raise TypeError("expected a PyTorch model or LOFOP detector")
-            return Pipeline(module, input_shape, native)
+            return Pipeline(prediction_module(model), input_shape, native)
         if isinstance(model, (str, os.PathLike)):
             if notes:
                 raise ValueError("export settings require a Python model")
@@ -129,6 +125,11 @@ def decode_queries(logits, boxes, *, size, top_k=300, min_score=0.0, activation=
     specified background index. The coordinates are clipped to image bounds.
     No suppression is performed.
     """
+    rows, _ = _select(logits, boxes, size, top_k, min_score, activation, background)
+    return rows
+
+
+def _select(logits, boxes, size, top_k, min_score, activation, background):
     logits = np.asarray(logits, dtype=np.float32)
     boxes = np.asarray(boxes, dtype=np.float32)
     if logits.ndim != 2 or logits.shape[1] == 0 or boxes.shape != (logits.shape[0], 4):
@@ -138,10 +139,15 @@ def decode_queries(logits, boxes, *, size, top_k=300, min_score=0.0, activation=
     h, w = size
     if h <= 0 or w <= 0 or not isinstance(top_k, int) or top_k < 0 or not 0 <= min_score <= 1:
         raise ValueError("invalid detection settings")
-    if activation == "sigmoid":
+    if activation in ("sigmoid", "probabilities"):
         if background is not None:
-            raise ValueError("sigmoid does not have a background class")
-        scores = np.exp(-np.logaddexp(0, -logits)).reshape(-1)
+            raise ValueError("background is only valid with softmax")
+        if activation == "probabilities":
+            if np.any((logits < 0) | (logits > 1)):
+                raise ValueError("probabilities must be in [0, 1]")
+            scores = logits.reshape(-1)
+        else:
+            scores = np.exp(-np.logaddexp(0, -logits)).reshape(-1)
         order = np.argsort(-scores, kind="stable")[:top_k]
         query, classes = np.divmod(order, logits.shape[1])
         selected = scores[order]
@@ -157,9 +163,31 @@ def decode_queries(logits, boxes, *, size, top_k=300, min_score=0.0, activation=
         query = np.argsort(-scores, kind="stable")[:top_k]
         classes, selected = cls[query], scores[query]
     else:
-        raise ValueError("activation must be sigmoid or softmax")
+        raise ValueError("expected sigmoid, probabilities or softmax")
     keep = selected >= min_score
     b = boxes[query[keep]]
     corners = np.concatenate((b[:, :2] - b[:, 2:] / 2, b[:, :2] + b[:, 2:] / 2), axis=1)
     corners = np.clip(corners, 0, 1) * np.array([w, h, w, h], dtype=np.float32)
-    return np.column_stack((corners, selected[keep], classes[keep])).astype(np.float32, copy=False)
+    rows = np.column_stack((corners, selected[keep], classes[keep])).astype(np.float32, copy=False)
+    return rows, query[keep]
+
+
+def decode_instances(logits, boxes, *, size, masks=None, keypoints=None, top_k=300,
+                     min_score=0.0, activation="sigmoid", background=None):
+    """Select query predictions for one image, preserving mask and keypoint coordinates.
+
+    Boxes are normalized cxcywh. Extra outputs have one entry per query.
+    Masks are returned at their original resolution without thresholding.
+    """
+    rows, indices = _select(logits, boxes, size, top_k, min_score, activation, background)
+    result = {"boxes": rows[:, :4], "scores": rows[:, 4], "labels": rows[:, 5].astype(np.int64)}
+    for name, value in (("masks", masks), ("keypoints", keypoints)):
+        if value is None:
+            continue
+        array = np.asarray(value)
+        if array.ndim != 3 or len(array) != len(boxes) or not np.isfinite(array).all():
+            raise ValueError(f"invalid {name} for query outputs")
+        if name == "keypoints" and array.shape[-1] not in (2, 3):
+            raise ValueError("keypoints require x, y and optional confidence")
+        result[name] = array[indices]
+    return result

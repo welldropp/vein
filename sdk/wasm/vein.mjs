@@ -180,3 +180,47 @@ class Video {
     this.#size = 0;
   }
 }
+
+/** Select one image's best query/class pairs without suppressing overlapping boxes.
+ * Index masks and keypoints by query, using their per-query element counts. */
+export function decodeInstances(scores, boxes, {width, height, classes, topK = 300,
+  minScore = 0, probabilities = false, masks, keypoints}) {
+  const n = boxes.length / 4;
+  if (![width, height, classes].every(x => Number.isSafeInteger(x) && x > 0) ||
+      !Number.isSafeInteger(topK) || topK < 0 || !(minScore >= 0 && minScore <= 1) ||
+      !Number.isInteger(n) || scores.length !== n * classes ||
+      typeof probabilities !== "boolean") throw new RangeError("invalid query settings");
+  for (const data of [masks, keypoints]) {
+    if (data != null && (n ? !data.length || data.length % n : data.length))
+      throw new RangeError("invalid query output dimensions");
+  }
+  const selected = [];
+  for (let q = 0; q < n; q++) {
+    const [x, y, w, h] = boxes.subarray(q * 4, q * 4 + 4);
+    if (![x, y, w, h].every(Number.isFinite) || w < 0 || h < 0)
+      throw new RangeError("invalid box");
+    for (let c = 0; c < classes; c++) {
+      const raw = scores[q * classes + c];
+      if (!Number.isFinite(raw) || (probabilities && (raw < 0 || raw > 1)))
+        throw new RangeError("invalid query score");
+      const score = probabilities ? raw : 1 / (1 + Math.exp(-raw));
+      if (score < minScore || !topK ||
+          (selected.length === topK && score <= selected[topK - 1].score)) continue;
+      let low = 0, high = selected.length;
+      while (low < high) {
+        const mid = Math.floor((low + high) / 2);
+        if (selected[mid].score < score) high = mid;
+        else low = mid + 1;
+      }
+      const clip = v => Math.max(0, Math.min(1, v));
+      const box = [clip(x - w / 2) * width, clip(y - h / 2) * height,
+                   clip(x + w / 2) * width, clip(y + h / 2) * height];
+      const item = {query: q, classId: c, score, box};
+      if (masks) item.mask = masks.subarray(q * (masks.length / n), (q + 1) * (masks.length / n));
+      if (keypoints) item.keypoints = keypoints.subarray(q * (keypoints.length / n), (q + 1) * (keypoints.length / n));
+      selected.splice(low, 0, item);
+      if (selected.length > topK) selected.pop();
+    }
+  }
+  return selected;
+}

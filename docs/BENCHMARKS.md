@@ -131,29 +131,61 @@ Two photos of 640×426 and 586×640 in turns, 100 pictures, same machine. The us
 
 | | Bytes |
 |---|---|
-| `vein.wasm`: network, detection, tracking and preparation | 495,011 |
-| `libvein.so`: both engines, image codecs and training | 4,915,520 |
-| `vein`, the command | 2,733,456 |
-| Python wheel, Linux x86-64 | 2,310,610 |
+| `vein.wasm`: network, detection, tracking and preparation | 495,149 |
+| `libvein.so`: both engines, image codecs and training | 5,012,248 |
+| `vein`, the command | 2,754,976 |
+| Python wheel, Linux x86-64 | 2,376,739 |
 | A trial module with the Heme engine instead | 1,644,931 |
 
 
-## Pretrained FCOS on COCO photos
+## Pretrained FCOS on COCO val2017
 
-The baseline at b199120 and the revised 0.0.1 CPU runtime (Linux x86-64, AMD EPYC 9V74, CPU only) gave identical results. The pretrained
-FCOS ResNet-50 checkpoint was evaluated using the first 100 validation image IDs,
-with a 256-pixel maximum side and padding to 256×256. Both runs used the reference model’s
-preparation and detection decoding, with the network itself running in either
-the reference model or Vein. COCO AP at IoU 0.50–0.95 was 0.25535547225493904 for each,
-an absolute difference of 0.0. This is a subset inference comparison; full validation
-and independent Vein preprocessing/decoding remain to be tested.
+We evaluated all 5,000 validation images with the pretrained FCOS ResNet-50
+checkpoint. Both CPU runs used the same input preparation and detection
+decoding. Images were resized to a maximum side of 256 pixels and padded
+to 256×256. The evaluation includes each image ID once. Detections were
+collected in batches of 25 and scored together over the entire validation set.
 
-The checkpoint and COCO data are not distributed with Vein. To reproduce, place
-the official checkpoint at `fcos.pth` and unpack COCO validation images and annotations
-in a data directory. Run `python tools/bench_coco.py DATA --count 100 --side 256`
-with the Vein SDK and its evaluation dependencies installed.
+| Box AP at IoU 0.50–0.95 | Result |
+| --- | ---: |
+| Reference | 0.1656066369 |
+| Vein | 0.1656066372 |
+| Absolute difference | 0.0000000003 |
 
-On the same CPU, MobileNetV2 at 224×224 (batch 1, warmed up,
-ten calls) recorded 0 heap allocations per run with one thread and 502.4
-allocations per run with four threads using the existing allocation probe.
-This is a baseline measurement. The four-thread allocation target is still open.
+The reference returned 195,337 detections and Vein 195,336. The AP gap
+is below 0.001. This comparison measures the models with shared
+preprocessing and decoding. The full run used the CPU library from e073561.
+The updated build reproduced every detection on a 25-image replay. No
+full-set score for the new binary is claimed.
+
+To reproduce, place the official checkpoint at `DATA/fcos.pth` and unpack
+the images and annotations under `DATA/val2017` and `DATA/annotations`.
+Run `python tools/bench_coco.py DATA --count 5000 --side 256` with the SDK
+and evaluation dependencies installed. Images and weights are not distributed.
+
+### CPU memory measurements
+
+On Linux x86-64, the MobileNetV2 allocation probe used batch one at 224×224,
+three warm-up frames and ten measured frames. With four threads, this run
+measured 377.2 heap allocations per frame before the changes and zero in
+four repeated trials after the changes. The probe counts allocations on
+the calling thread. It does not track every worker's heap or OS allocations.
+Run `python -m pytest tests/python/test_engines.py -k four_thread` to repeat
+the regression check.
+
+Fine-tuning a 32×32 ResNet-18 with rank two, 12 generated RGB pictures,
+three classes, batch six and three epochs gave the following whole-process
+measurements. These include loading and saving. All three output files were
+byte-identical.
+
+| Four-thread run | Minor page faults | Peak RSS (KiB) |
+| --- | ---: | ---: |
+| Before | 1,084,437 | 284,812 |
+| Updated | 963,286 | 282,012 |
+| Updated with extra allocator retention | 113,892 | 329,128 |
+
+The first two runs used `MALLOC_ARENA_MAX=2` and `MALLOC_TRIM_THRESHOLD_=131072`.
+The third kept the arena limit and used `MALLOC_MMAP_THRESHOLD_=33554432` and
+`MALLOC_TRIM_THRESHOLD_=67108864`. This glibc experiment traded higher peak
+memory for fewer faults. It is optional. Page faults measure one aspect of
+memory activity, and vary with the host and the workload.

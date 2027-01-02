@@ -137,7 +137,7 @@ def test_import_model_file(tmp_path):
     assert (tmp_path / "converted.safetensors").is_file()
 
 
-@pytest.mark.parametrize("name", ["lofop-n", "lofop-seg", "lofop-pos", "lf-detr-n"])
+@pytest.mark.parametrize("name", ["lofop-n", "lofop-seg", "lofop-pos", "lf-detr-n", "lf-detr-seg"])
 def test_lofop_pipeline(name):
     lofop = pytest.importorskip("lofop")
     torch.manual_seed(17)
@@ -213,3 +213,165 @@ def test_batch_transforms():
     np.testing.assert_array_equal(rows, [[0, 0, 2, 2, 0], [2, 0, 4, 2, 1],
                                          [0, 2, 2, 4, 2], [2, 2, 4, 4, 3]])
     assert mosaic(x, targets, least=0.3)[1].shape == (0, 5)
+
+
+@pytest.mark.parametrize("task", ["pose", "segment"])
+def test_dense_coco_batch(tmp_path, task):
+    import json
+    from PIL import Image
+
+    pytest.importorskip("lofop")
+    Image.new("RGB", (8, 4)).save(tmp_path / "image.png")
+    path = tmp_path / "annotations.json"
+    path.write_text(json.dumps({
+        "images": [{"id": 1, "file_name": "image.png", "width": 8, "height": 4}],
+        "categories": [{"id": 4, "name": "object", "keypoints": ["a", "b"]}],
+        "annotations": [{"id": 2, "image_id": 1, "category_id": 4, "bbox": [1, 1, 3, 2],
+                         "iscrowd": 0, "area": 6, "keypoints": [1, 2, 2, 3, 2, 1], "num_keypoints": 2,
+                         "segmentation": [[1, 1, 4, 1, 4, 3, 1, 3]]}],
+    }))
+    dataset = vein.Dataset.from_lofop(path, format="coco", image_root=tmp_path, task=task)
+    loader = vein.DataLoader(dataset, (8, 24), "resize 8 24", workers=2, batch_size=1)
+    images, (target,) = next(iter(loader))
+    assert images.shape == (1, 8, 24, 3)
+    np.testing.assert_array_equal(target["boxes"], [[3, 2, 12, 6]])
+    np.testing.assert_array_equal(target["labels"], [0])
+    if task == "pose":
+        np.testing.assert_array_equal(target["keypoints"], [[[3, 4, 2], [9, 4, 1]]])
+    else:
+        mask = np.zeros((1, 8, 24), bool)
+        mask[:, 2:6, 3:12] = True
+        np.testing.assert_array_equal(target["masks"], mask)
+    with pytest.raises(ValueError, match="exact resize"):
+        next(iter(vein.DataLoader(dataset, (8, 24), "resize 8 24", vary=["flip"])))
+
+
+def test_query_outputs_stay_aligned():
+    from vein.adapters import decode_instances
+
+    masks = np.arange(18).reshape(2, 3, 3)
+    points = np.arange(12).reshape(2, 2, 3)
+    result = decode_instances([[.4, .3], [.8, .9]], [[.5, .5, .2, .2]] * 2,
+                              masks=masks, keypoints=points, activation="probabilities",
+                              size=(32, 64), top_k=3)
+    np.testing.assert_array_equal(result["labels"], [1, 0, 0])
+    np.testing.assert_array_equal(result["masks"], masks[[1, 1, 0]])
+    np.testing.assert_array_equal(result["keypoints"], points[[1, 1, 0]])
+    np.testing.assert_allclose(result["scores"], [.9, .8, .4], rtol=0, atol=1e-5)
+
+
+@pytest.mark.parametrize("family", ["resnet18", "mobilenet_v2", "mobilenet_v3_small",
+                                    "efficientnet_b0", "convnext", "vit", "swin"])
+def test_classifier_pipeline(family):
+    import torchvision.models as tv
+    from torchvision.models.convnext import CNBlockConfig
+
+    torch.manual_seed(11)
+    if family == "vit":
+        net = tv.VisionTransformer(32, 8, 2, 2, 32, 64, num_classes=3)
+        nn.init.normal_(net.heads.head.weight, std=.01)
+    elif family == "swin":
+        net = tv.SwinTransformer([4, 4], 16, [2, 2], [2, 4], [4, 4], num_classes=3)
+    elif family == "convnext":
+        net = tv.ConvNeXt([CNBlockConfig(16, 32, 1), CNBlockConfig(32, None, 1)], num_classes=3)
+    else:
+        net = getattr(tv, family)(num_classes=3)
+    x = torch.rand(2, 3, 32, 32)
+    with torch.inference_mode():
+        expected = net.eval()(x)
+    with vein.Adapter.from_lofop(net, (3, 32, 32), backend="vein") as pipeline:
+        actual = pipeline.predict(x)
+        assert pipeline.calls > 0
+        torch.testing.assert_close(actual, expected, rtol=0, atol=1e-5)
+
+
+def test_c_and_wasm_query_selection(tmp_path):
+    import json
+    import subprocess
+    from conftest import ROOT
+
+    source = tmp_path / "query.c"
+    source.write_text("""// SPDX-License-Identifier: MIT
+#include "vein_queries.h"
+#include <assert.h>
+#include <stdio.h>
+int main(void) {
+    float s[] = {0, 0, 1, 2}, b[] = {.5,.5,1,1, .75,.75,1,1};
+    float masks[] = {7, 8}, pose[] = {3, 4};
+    vein_instance items[3];
+    assert(vein_select_instances(s,b,2,2,32,16,0,0,items,3) == 3);
+    for (int i=0; i<3; i++) {
+        vein_instance t=items[i];
+        printf("%.9g %.9g %.9g %.9g %.9g %zu %g %g\\n",
+               t.x0,t.y0,t.x1,t.y1,t.score,t.label,masks[t.query],pose[t.query]);
+    }
+    assert(vein_select_instances(s,b,2,2,32,16,0,0,NULL,0) == 0);
+    assert(vein_select_instances(s,b,2,2,32,16,1,0,items,3) == SIZE_MAX);
+}
+""")
+    exe = tmp_path / "query"
+    subprocess.run(["cc", "-std=c11", "-Wall", "-Werror", "-I", ROOT / "sdk/include",
+                    source, "-lm", "-o", exe], check=True)
+    c = np.fromstring(subprocess.check_output([exe], text=True), sep=" ").reshape(3, 8)
+    script = tmp_path / "test.mjs"
+    script.write_text(f"""// SPDX-License-Identifier: MIT
+import {{decodeInstances}} from {json.dumps((ROOT / 'sdk/wasm/vein.mjs').as_uri())};
+const f = a => Float32Array.from(a);
+const r = decodeInstances(f([0,0,1,2]), f([.5,.5,1,1,.75,.75,1,1]),
+  {{width:32,height:16,classes:2,topK:3,masks:f([7,8]),keypoints:f([3,4])}});
+console.log(JSON.stringify(r.map(t => [...t.box,t.score,t.classId,...t.mask,...t.keypoints])));
+""")
+    js = json.loads(subprocess.check_output(["node", script], text=True))
+    expected = decode_queries([[0, 0], [1, 2]], [[.5, .5, 1, 1], [.75, .75, 1, 1]], size=(16, 32), top_k=3)
+    for output in (c, js):
+        np.testing.assert_allclose(output, np.column_stack((expected, [8, 8, 7], [4, 4, 3])), rtol=0, atol=1e-5)
+
+
+def test_semantic_labels(tmp_path):
+    from PIL import Image
+
+    for folder in ("images", "labels"):
+        (tmp_path / folder).mkdir()
+    Image.new("RGB", (3, 2)).save(tmp_path / "images/a.png")
+    source = np.array([[0, 1, 2], [8, 255, 1024]], np.uint16)
+    Image.fromarray(source).save(tmp_path / "labels/a.png")
+    data = vein.Dataset.from_lofop(tmp_path / "labels", format="masks", task="segment",
+                                   image_root=tmp_path / "images")
+    _, (target,) = next(iter(vein.DataLoader(data, (4, 6), "resize 4 6")))
+    np.testing.assert_array_equal(target["mask"], source.repeat(2, axis=0).repeat(2, axis=1))
+
+
+def test_unet_skip_connection():
+    class UNet(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.down = nn.Conv2d(3, 8, 3, padding=1)
+            self.middle = nn.Conv2d(8, 8, 3, padding=1)
+            self.head = nn.Conv2d(16, 2, 1)
+
+        def forward(self, x):
+            skip = self.down(x).relu()
+            low = self.middle(nn.functional.max_pool2d(skip, 2)).relu()
+            return self.head(torch.cat([skip, nn.functional.interpolate(low, scale_factor=2)], 1))
+
+    torch.manual_seed(14)
+    model = UNet().eval()
+    x = torch.rand(2, 3, 32, 32)
+    with vein.Adapter.from_lofop(model, (3, 32, 32)) as net:
+        actual = net.run_all(x.permute(0, 2, 3, 1))[0]
+    np.testing.assert_allclose(actual, model(x).detach().permute(0, 2, 3, 1), atol=1e-5, rtol=0)
+
+
+@pytest.mark.parametrize("source", ["export_module", "rf_model"])
+def test_detector_module_contract(source):
+    torch.manual_seed(2)
+    model = nn.Sequential(nn.Conv2d(3, 6, 1), nn.AdaptiveAvgPool2d(1), nn.Flatten()).eval()
+    images = torch.randn(2, 3, 32, 32)
+    if source == "export_module":
+        wrapped, expected = Wrapped(model), model(images)
+    else:
+        wrapped = SimpleNamespace(mean=(.5,) * 3, std=(.25,) * 3,
+                                  rf_model=SimpleNamespace(model=SimpleNamespace(model=model)))
+        expected = model((images - .5) / .25)
+    with vein.Adapter.from_lofop(wrapped, (3, 32, 32), backend="vein") as pipeline:
+        torch.testing.assert_close(pipeline.predict(images), expected, atol=1e-5, rtol=0)

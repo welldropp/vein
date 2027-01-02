@@ -17,6 +17,7 @@ from typing import Iterator, Optional, Sequence, Union
 
 import numpy as np
 
+from .adapters.dense import DenseTarget, SemanticTarget, dense_target
 from .bridge import Library, _f32, _u8, library
 
 ENDINGS = (".jpg", ".jpeg", ".png", ".bmp", ".webp", ".gif", ".ppm", ".tif", ".tiff", ".tga", ".qoi")
@@ -138,11 +139,18 @@ class DataLoader:
 
     def _finish(self, images, jobs):
         targets = [j.result() for j in jobs]
-        return images, targets if isinstance(targets[0], np.ndarray) else np.array(targets, np.uint32)
+        return images, targets if isinstance(targets[0], (np.ndarray, dict)) else np.array(targets, np.uint32)
 
     def _one(self, i: int, seed: int, out: np.ndarray):
         source, target = self.samples[i]
         data = np.frombuffer(source if isinstance(source, bytes) else Path(source).read_bytes(), np.uint8)
+        dense = target if isinstance(target, (DenseTarget, SemanticTarget)) else None
+        if dense is not None:
+            steps = [step.split() for step in self.steps.split(";") if step.strip()]
+            geometry = [step for step in steps if step[0] not in ("mean", "std", "bgr")]
+            if self._vary or geometry != [["resize", *map(str, self.size)]]:
+                raise ValueError("mask and pose batches require exact resize without random transforms")
+            target = dense.objects if isinstance(dense, DenseTarget) else []
         whole = isinstance(target, (int, np.integer))
         rows = np.zeros((0, 5), np.float32) if whole else np.array(target, np.float32).reshape(-1, 5)
         boxes = np.ascontiguousarray(rows[:, :4])
@@ -155,7 +163,8 @@ class DataLoader:
         if whole:
             return int(target)
         rows[:, :4] = boxes
-        return rows[(boxes[:, 2] > boxes[:, 0]) & (boxes[:, 3] > boxes[:, 1])]
+        keep = (boxes[:, 2] > boxes[:, 0]) & (boxes[:, 3] > boxes[:, 1])
+        return dense.prepare(self.size, rows, keep) if dense is not None else rows[keep]
 
 
 class Dataset:
@@ -181,11 +190,30 @@ class Dataset:
         """Adapt a LOFOP dataset after its format reader has loaded it.
 
         The original source samples remain available in annotations. Detection
-        training uses box labels; dense mask and pose training are unavailable.
+        batches use box labels. Use segment or pose for per-instance targets.
         """
-        if task not in ("detect", "classify"):
-            raise ValueError("task must be detect or classify")
+        if task not in ("detect", "classify", "pose", "segment"):
+            raise ValueError("task must be detect, classify, pose or segment")
+        if format == "masks":
+            if task != "segment" or "image_root" not in options:
+                raise ValueError("masks require task=segment and image_root")
+            root = Path(options.pop("image_root")).resolve()
+            masks = Path(dataset).resolve()
+            classes = options.pop("classes", ())
+            if options or not root.is_dir() or not masks.is_dir() or root == masks:
+                raise ValueError("expected separate image and mask directories")
+            pairs = []
+            for image in sorted(root.rglob("*")):
+                if not image.is_file() or image.suffix.lower() not in ENDINGS:
+                    continue
+                mask = (masks / image.relative_to(root).with_suffix(".png")).resolve()
+                if root not in image.resolve().parents or masks not in mask.parents or not mask.is_file():
+                    raise ValueError("invalid or missing mask pair")
+                pairs.append((image, SemanticTarget(mask)))
+            return cls(pairs, classes)
         if format in ("csv", "jsonl", "webdataset"):
+            if task in ("pose", "segment"):
+                raise ValueError("dense targets require annotated samples or COCO JSON")
             from .adapters.records import records
 
             classes = options.pop("classes", ())
@@ -213,6 +241,7 @@ class Dataset:
             if root is not None and root not in path.parents:
                 raise ValueError("image is outside the dataset root")
             rows = []
+            accepted = []
             for ann in sample.annotations:
                 if ann.is_crowd:
                     continue
@@ -222,6 +251,7 @@ class Dataset:
                 if ann.category_id not in ids:
                     raise ValueError("unknown category")
                 if x1 > x0 and y1 > y0:
+                    accepted.append(ann)
                     rows.append((x0, y0, x1, y1, ids[ann.category_id]))
             if task == "classify":
                 labels = {int(row[4]) for row in rows}
@@ -230,5 +260,7 @@ class Dataset:
                 target = labels.pop()
             else:
                 target = np.asarray(rows, dtype=np.float32).reshape(-1, 5)
+                if task in ("pose", "segment"):
+                    target = dense_target(task, sample, target, accepted)
             items.append((path, target))
         return cls(items, classes, annotations=dataset)
