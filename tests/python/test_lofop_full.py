@@ -10,6 +10,8 @@ from torch import nn
 import vein
 from vein.adapters import decode_queries
 
+pytestmark = pytest.mark.usefixtures("default_library")
+
 
 class Wrapped:
     def __init__(self, module):

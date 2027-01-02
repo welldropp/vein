@@ -13,13 +13,7 @@ from safetensors import safe_open
 from tiny import KINDS, SIDE, STEPS, png, scene
 from torch import nn
 
-@pytest.fixture(scope="module", autouse=True)
-def default_library(lib):
-    from vein import bridge
-
-    before, bridge._default = bridge._default, lib
-    yield
-    bridge._default = before
+pytestmark = pytest.mark.usefixtures("default_library")
 
 
 class Branches(nn.Module):

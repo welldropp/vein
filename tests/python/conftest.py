@@ -32,6 +32,16 @@ def lib(built):
     return Library(built[1])
 
 
+@pytest.fixture(scope="module")
+def default_library(lib):
+    """Use this session's native build for SDK calls without an explicit library."""
+    from vein import bridge
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(bridge, "_default", lib)
+        yield
+
+
 @pytest.fixture(scope="session")
 def wasm(tmp_path_factory):
     if not (shutil.which("node") and shutil.which("wasm-ld")):
