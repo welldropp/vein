@@ -122,13 +122,21 @@ def test_torchvision_fcos_adapter():
     from torchvision.models.detection import fcos_resnet50_fpn
     torch.manual_seed(4)
     model = fcos_resnet50_fpn(weights=None, weights_backbone=None, num_classes=3).eval()
-    x = torch.randn(1, 3, 128, 128)
-    with torch.no_grad():
-        parts = model.head(list(model.backbone(x).values()))
-        want = torch.cat([parts[key] for key in ("cls_logits", "bbox_regression", "bbox_ctrness")], 2).numpy()
+    x = torch.randn(1, 3, 128, 128).contiguous(memory_format=torch.channels_last)
+
+    @torch.no_grad()
+    def outputs(images):
+        parts = model.head(list(model.backbone(images).values()))
+        return torch.cat([parts[key] for key in ("cls_logits", "bbox_regression", "bbox_ctrness")], 2).numpy()
+
+    # Compare the same pixel layout on both sides. Also check against float64
+    # so matching float32 accumulation errors cannot mask a regression.
+    want = outputs(x)
     with vein.Adapter.from_lofop(model, (3, 128, 128)) as net:
-        got = net.run(x.permute(0, 2, 3, 1).contiguous()).reshape(want.shape)
+        got = net.run(x.permute(0, 2, 3, 1)).reshape(want.shape)
     np.testing.assert_allclose(got, want, rtol=0, atol=1e-5)
+    model.double()
+    np.testing.assert_allclose(got, outputs(x.double()), rtol=0, atol=1e-5)
 
 
 def test_import_model_file(tmp_path):

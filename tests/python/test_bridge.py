@@ -205,3 +205,15 @@ def test_engines_agree(lib, tmp_path):
     export_model(padded, (1, 8, 8), tmp_path / "p")
     with lib.load(tmp_path / "p", engine="heme") as c:
         assert c.engine == "core"  # left to the core engine
+
+
+def test_small_convolution_retains_sub_ulp_terms(lib, tmp_path):
+    # Each product is too small to change 1.0 in float32. Their sum is exact.
+    with torch.random.fork_rng(devices=[]), torch.no_grad():
+        model = nn.Sequential(nn.Conv2d(128, 3, 3)).eval()
+        model[0].weight.fill_(2.0 ** -25)
+        model[0].bias.fill_(1.0)
+        export_model(model, (128, 3, 3), tmp_path / "small")
+    with lib.load(tmp_path / "small", engine="core") as net:
+        actual = net.run(np.ones((1, 3, 3, 128), np.float32))
+    np.testing.assert_array_equal(actual, np.full((1, 3), 1 + 1152 * 2.0 ** -25, np.float32))

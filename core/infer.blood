@@ -71,7 +71,6 @@ priv enum Plan {
     Depthwise,
     /// The input rows are the matrix rows already.
     Pointwise,
-    Narrow,
     Patches,
 }
 
@@ -180,9 +179,6 @@ pub fn Infer.new(move m: Model) -> Infer {
                 let s = shapes[w]
                 if groups == in_sizes[0].c && s.c == groups {
                     plan = .Depthwise
-                } else if groups == 1 && s.c <= 4 && in_sizes[0].len() <= 20480 && win.kh * win.kw > 1 {
-                    plan = .Narrow
-                    packed.push(Packed { k: s.w, n: s.c, data: columns(params[w], s.c, 0, s.c) })
                 } else {
                     if groups == 1 && win == (Window { kh: 1, kw: 1 }) { plan = .Pointwise }
                     let each = s.c / groups
@@ -263,7 +259,6 @@ priv fn step(s: Step, slots: [Vec<f32>], params: [Vec<f32>], shapes: [Shape], n:
         .Conv2d { win, groups, w, b } => {
             match s.plan {
                 .Depthwise => depthwise(x, a, win, params[w], params[b], s.size, mut out, mut room),
-                .Narrow => narrow(x, a, win, s.packed[0].data, params[b], s.size, mut out),
                 .Pointwise => dense(x, s.packed[0], params[b], mut out, mut room),
                 .Patches => patches(x, a, win, groups, s.packed, params[b], s.size, mut out, mut room),
             }
@@ -414,31 +409,6 @@ priv fn dense_part(x: [f32], m: Packed, b: [f32], mut part: [f32], mut room: Roo
     spread(b, mut part)
     grow(mut room.left, left_len(count, m.k))
     multiply_in(count, x[0..count * m.k], m, mut part, mut room.left)
-}
-
-/// Small prediction maps with few outputs waste most lanes of a wide kernel.
-/// Start with the bias and visit all spatial taps of each channel in order.
-priv fn narrow(x: [f32], s: Shape, win: Window, w: [f32], b: [f32], o: Shape, mut out: [f32]) {
-    spread(b, mut out)
-    for pixel in 0..out.len() / o.c {
-        let line = pixel / o.w
-        let base = line / o.h * s.len()
-        let y = line % o.h * win.sh
-        let z = pixel % o.w * win.sw
-        for ch in 0..s.c {
-            for r in 0..win.kh {
-                let iy = y + r * win.dh
-                if iy < win.ph || iy - win.ph >= s.h { continue }
-                for col in 0..win.kw {
-                    let ix = z + col * win.dw
-                    if ix < win.pw || ix - win.pw >= s.w { continue }
-                    let v = x[base + ((iy - win.ph) * s.w + ix - win.pw) * s.c + ch]
-                    let at = ((r * win.kw + col) * s.c + ch) * o.c
-                    for j in 0..o.c { out[pixel * o.c + j] += v * w[at + j] }
-                }
-            }
-        }
-    }
 }
 
 priv fn apply_panel(m: Packed, p0: u64, kc: u64, count: u64, left: [f32], mut c: [f32]) {
